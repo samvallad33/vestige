@@ -245,7 +245,11 @@ pub(super) fn attach_system_message_for_dialect(
     if matches!(rt_lower, "antigravity" | "agy") {
         if matches!(
             canonical_ev,
-            "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PostInvocation" | "Stop"
+            "PreToolUse"
+                | "PostToolUse"
+                | "PostToolUseFailure"
+                | "PostInvocation"
+                | "Stop"
                 | "SubagentStop"
         ) {
             return out_val;

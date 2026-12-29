@@ -167,7 +167,10 @@ pub(super) fn is_temp_path_arg(arg: &str) -> bool {
 pub(super) fn is_test_file_path(path: &str) -> bool {
     let norm_full = lexical_normalize_native_path(path).to_ascii_lowercase();
     let start = if norm_full.len() >= 2
-        && norm_full.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && norm_full
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
         && norm_full.as_bytes().get(1) == Some(&b':')
     {
         2

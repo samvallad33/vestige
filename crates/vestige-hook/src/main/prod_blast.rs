@@ -118,7 +118,15 @@ fn has_tautological_where(stmt_low: &str) -> bool {
     let core = compact.trim_matches(['(', ')']);
     matches!(
         core,
-        "1=1" | "2=2" | "'a'='a'" | "\"a\"=\"a\"" | "1>0" | "true" | "notfalse" | "1" | "nullisnull"
+        "1=1"
+            | "2=2"
+            | "'a'='a'"
+            | "\"a\"=\"a\""
+            | "1>0"
+            | "true"
+            | "notfalse"
+            | "1"
+            | "nullisnull"
     )
 }
 
@@ -550,7 +558,11 @@ fn has_matching_dryrun_receipt(
                 continue;
             }
         }
-        let r_cmd = v.get("command").and_then(Value::as_str).unwrap_or("").trim();
+        let r_cmd = v
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         let r_cmd_low = r_cmd.to_ascii_lowercase();
         let r_head = r_cmd_low
             .split_whitespace()
@@ -568,7 +580,10 @@ fn has_matching_dryrun_receipt(
         .to_ascii_lowercase();
         if hay.contains(&scope_hash)
             || (r_head == tool
-                && !matches!(r_head.as_str(), "echo" | "printf" | "cat" | "read" | "rg" | "grep")
+                && !matches!(
+                    r_head.as_str(),
+                    "echo" | "printf" | "cat" | "read" | "rg" | "grep"
+                )
                 && preview_tokens.iter().any(|tok| r_cmd_low.contains(tok)))
         {
             return true;
@@ -596,7 +611,12 @@ pub(super) fn check_dryrun_receipt(segs: &[ParsedSeg], cwd: Option<&str>) -> Opt
             }
             if matches!(
                 a.as_str(),
-                "-n" | "--namespace" | "--context" | "--kubeconfig" | "-chdir" | "--app" | "--config"
+                "-n" | "--namespace"
+                    | "--context"
+                    | "--kubeconfig"
+                    | "-chdir"
+                    | "--app"
+                    | "--config"
             ) {
                 skip_flag_val = true;
                 return None;

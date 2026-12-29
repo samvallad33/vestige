@@ -102,7 +102,11 @@ pub(super) fn pre_tool_decision(
     if !inp.no_enforce && is_mutating_edit_or_write {
         let now_sec = Utc::now().timestamp();
         let cur_agent = inp.agent.trim();
-        let effective_agent = if cur_agent.is_empty() { "main" } else { cur_agent };
+        let effective_agent = if cur_agent.is_empty() {
+            "main"
+        } else {
+            cur_agent
+        };
         let held = held_ids(g, &inp.session, cur_agent);
         let retired = storage.superseded_node_ids().unwrap_or_default(); // SILENT-OK: fail-safe keeps old incident nodes guarded
         let mut candidate_paths = extract_all_candidate_paths(&inp.file, &inp.tool_input);

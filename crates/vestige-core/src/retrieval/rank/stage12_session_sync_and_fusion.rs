@@ -1081,10 +1081,14 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         };
         let head_s = final_session_indices.first().copied();
         let head_dominant = final_session_indices.len() >= 2
-            && to_q16_u128(s_score[final_session_indices[0]] + bridge_boost[final_session_indices[0]])
-                .saturating_mul(Q16_SCALE_U128)
-                > to_q16_u128(s_score[final_session_indices[1]] + bridge_boost[final_session_indices[1]])
-                    .saturating_mul(NAMED_HEAD_DOM_Q16);
+            && to_q16_u128(
+                s_score[final_session_indices[0]] + bridge_boost[final_session_indices[0]],
+            )
+            .saturating_mul(Q16_SCALE_U128)
+                > to_q16_u128(
+                    s_score[final_session_indices[1]] + bridge_boost[final_session_indices[1]],
+                )
+                .saturating_mul(NAMED_HEAD_DOM_Q16);
         let q_toks_t64 = raw_tokens(&q.text);
         let mut q_sp_t64: Vec<String> = Vec::new();
         for tr in ix.turns.iter().take(64) {

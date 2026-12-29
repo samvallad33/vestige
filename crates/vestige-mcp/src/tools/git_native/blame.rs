@@ -129,7 +129,9 @@ pub fn blame_lines_native(
     let clean_rev = rev_spec.trim();
     if clean_rev.is_empty()
         || clean_rev.starts_with('-')
-        || clean_rev.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+        || clean_rev
+            .bytes()
+            .any(|b| b == 0 || b == b'\n' || b == b'\r')
     {
         return Err(format!("invalid git blame revision spec: `{rev_spec}`"));
     }
@@ -225,7 +227,9 @@ pub(super) fn blame_via_git_fallback(
     let clean_rev = rev_spec.trim();
     if clean_rev.is_empty()
         || clean_rev.starts_with('-')
-        || clean_rev.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+        || clean_rev
+            .bytes()
+            .any(|b| b == 0 || b == b'\n' || b == b'\r')
     {
         return Err(format!("invalid git blame revision spec: `{rev_spec}`"));
     }

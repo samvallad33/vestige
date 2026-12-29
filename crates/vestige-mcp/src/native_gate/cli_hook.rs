@@ -132,7 +132,7 @@ pub(super) fn query_daemon_tag_nodes_sync(
     let call_owned = call.clone();
     let exchange = move |reader: &mut dyn BufRead,
                          writer: &mut dyn Write|
-     -> Result<Vec<(String, String)>, String> {
+          -> Result<Vec<(String, String)>, String> {
         writer
             .write_all(format!("vestige-attach/1 {token_owned}\n").as_bytes())
             .map_err(|e| format!("write handshake: {e}"))?;

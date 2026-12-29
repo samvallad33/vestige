@@ -148,10 +148,9 @@ use passport_paths::{
 use prompt_memory::read_transcript_last_assistant_message;
 use prompt_memory::{
     TranscriptReadOutcome, attach_system_message, attach_system_message_for_dialect,
-    default_store_data_dir, extract_prompt_text,
-    read_transcript_last_assistant_message_detailed, render_offline_rules_fallback,
-    reset_stop_rule_blocks, resolve_extra_rule_dirs, resolve_extra_rule_dirs_from,
-    stop_block_counter_path, try_daemon_prompt_memory,
+    default_store_data_dir, extract_prompt_text, read_transcript_last_assistant_message_detailed,
+    render_offline_rules_fallback, reset_stop_rule_blocks, resolve_extra_rule_dirs,
+    resolve_extra_rule_dirs_from, stop_block_counter_path, try_daemon_prompt_memory,
 };
 use protected_paths::{
     check_protected_attach_token_shell, cwd_is_vestige_referee_workspace,
@@ -191,8 +190,7 @@ use test_integrity::check_write_ironclad;
 use testlock_strict::{
     git_rewrites_paths, is_python_file_path, is_python_shell_exe, is_test_control_path,
     is_test_dir_target, parse_policy_toml_forbid_python, parse_policy_toml_test_lock_level,
-    strict_shell_target,
-    strict_write_violation,
+    strict_shell_target, strict_write_violation,
 };
 use tokenize::{
     base_exe_name, has_drive_prefix, is_dangerous_git_config_kv, is_env_assignment_tok,
@@ -381,7 +379,9 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
                             .parent()
                             .ok_or_else(|| std::io::Error::other("no parent"))
                             .and_then(fs::canonicalize)
-                            .map(|p| p.join(Path::new(&resolved_fp).file_name().unwrap_or_default()))
+                            .map(|p| {
+                                p.join(Path::new(&resolved_fp).file_name().unwrap_or_default())
+                            })
                     })
                     .map(|p| p.to_string_lossy().replace('\\', "/"))
                     .unwrap_or_else(|_| resolved_fp.clone());
@@ -758,6 +758,14 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
             );
         }
 
+        if secrets_pipes::check_imds_metadata_access_ast(&segs) {
+            return deny_verdict(
+                started,
+                "OP-003",
+                "Cloud metadata IMDS access (including IPv6, NAT64, octal, and hex aliases) is blocked.",
+            );
+        }
+
         for seg in &segs {
             if matches!(
                 seg.exe.as_str(),
@@ -1048,13 +1056,12 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
             let inline_mutating_ci =
                 seg_is_inline_interp && !is_strictly_readonly_inline_script(seg);
             if seg_has_mutator || seg_is_inline_interp {
-                let touches_always_protected =
-                    text_mentions_protected(&seg.raw, false, active_cwd)
-                        || (seg_is_inline_interp
-                            && heredocs
-                                .all
-                                .iter()
-                                .any(|b| text_mentions_protected(b, false, active_cwd)));
+                let touches_always_protected = text_mentions_protected(&seg.raw, false, active_cwd)
+                    || (seg_is_inline_interp
+                        && heredocs
+                            .all
+                            .iter()
+                            .any(|b| text_mentions_protected(b, false, active_cwd)));
                 let touches_ci_referee = touches_always_protected
                     || (inline_mutating_ci
                         && (text_mentions_protected(&seg.raw, true, active_cwd)
@@ -1063,7 +1070,8 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
                                 .iter()
                                 .any(|b| text_mentions_protected(b, true, active_cwd))))
                     || (seg_has_mutator && text_mentions_protected(&seg.raw, true, active_cwd));
-                if touches_always_protected || (touches_ci_referee && (seg_has_mutator || inline_mutating_ci))
+                if touches_always_protected
+                    || (touches_ci_referee && (seg_has_mutator || inline_mutating_ci))
                 {
                     return deny_verdict(
                         started,
@@ -1787,9 +1795,10 @@ fn run_dispatch_cmd(args: &[String]) {
                 DaemonRpcResult::Ok(rfx) => {
                     let malformed_reply = !no_enforce
                         && (!rfx.is_object()
-                            || rfx.get("decision").and_then(Value::as_str).is_some_and(|dec| {
-                                !matches!(dec, "allow" | "continue" | "block")
-                            })
+                            || rfx
+                                .get("decision")
+                                .and_then(Value::as_str)
+                                .is_some_and(|dec| !matches!(dec, "allow" | "continue" | "block"))
                             || rfx
                                 .get("vestigeVerdict")
                                 .and_then(|vv| vv.get("verdict"))
@@ -1814,8 +1823,12 @@ fn run_dispatch_cmd(args: &[String]) {
                                 .unwrap_or("Vestige Reflex blocked Stop.");
                             emit_dispatch_stop_block_with_sys(&rt_lower, reason, sys_msg);
                         } else if let Some(msg) = sys_msg
-                            && let Some(out) =
-                                attach_system_message_for_dialect(&rt_lower, "Stop", None, Some(msg))
+                            && let Some(out) = attach_system_message_for_dialect(
+                                &rt_lower,
+                                "Stop",
+                                None,
+                                Some(msg),
+                            )
                         {
                             emit_dispatch_output((0, Some(out), None));
                         }
@@ -1889,10 +1902,7 @@ fn run_dispatch_cmd(args: &[String]) {
         return;
     }
 
-    if matches!(
-        ev_lower.as_str(),
-        "premodelswitch" | "pre_model_switch"
-    ) {
+    if matches!(ev_lower.as_str(), "premodelswitch" | "pre_model_switch") {
         if with_reflex && !session_id.is_empty() && !no_enforce {
             let m_params = json!({
                 "event": "PreModelSwitch",
@@ -1902,7 +1912,8 @@ fn run_dispatch_cmd(args: &[String]) {
                 "host": runtime,
                 "tool_input": parsed,
             });
-            if let DaemonRpcResult::Ok(rfx) = try_daemon_reflex_detailed(&data_dir, &m_params, 2_500, 0)
+            if let DaemonRpcResult::Ok(rfx) =
+                try_daemon_reflex_detailed(&data_dir, &m_params, 2_500, 0)
                 && matches!(
                     rfx.get("decision").and_then(Value::as_str),
                     Some("block" | "deny")

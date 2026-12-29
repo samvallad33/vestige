@@ -130,8 +130,22 @@ pub(super) fn prompt_handles(prompt: &str) -> Vec<String> {
         let trimmed = token.trim_matches(|c: char| {
             matches!(
                 c,
-                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | '.' | ';'
-                    | '?' | '!' | '*'
+                '"' | '\''
+                    | '`'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | ','
+                    | '.'
+                    | ';'
+                    | '?'
+                    | '!'
+                    | '*'
             )
         });
         let trimmed = trimmed.trim_end_matches(':');

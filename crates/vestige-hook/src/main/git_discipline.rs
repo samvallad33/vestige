@@ -288,7 +288,10 @@ fn dangerous_hook_env(tok: &str) -> Option<&'static str> {
                     | "git_config_nosystem",
                 "1" | "true"
             )
-            | ("git_config_global" | "git_config_system", "/dev/null" | "nul" | "")
+            | (
+                "git_config_global" | "git_config_system",
+                "/dev/null" | "nul" | ""
+            )
     ) {
         return Some("Git hook bypass environment override");
     }

@@ -78,7 +78,8 @@ fn is_ephemeral_temp_path(path: &Path) -> bool {
     {
         return true;
     }
-    (norm_key.contains("tmp") && (norm_key.contains("vestige-test") || norm_key.contains("bounty-")))
+    (norm_key.contains("tmp")
+        && (norm_key.contains("vestige-test") || norm_key.contains("bounty-")))
         || norm_key.contains("vestige-live-test")
 }
 

@@ -501,9 +501,9 @@ fn check_hang_cmd(seg: &ParsedSeg) -> Option<String> {
                 "Foreground dev server `{exe} {sub}` blocked; background it or wrap in `timeout`."
             ))
         }
-        "vite" if !matches!(first_pos, Some("build" | "preview" | "optimize")) => Some(
-            "Foreground `vite` dev server blocked; background it or wrap in `timeout`.".into(),
-        ),
+        "vite" if !matches!(first_pos, Some("build" | "preview" | "optimize")) => {
+            Some("Foreground `vite` dev server blocked; background it or wrap in `timeout`.".into())
+        }
         "next" if first_pos == Some("dev") => {
             Some("Foreground `next dev` server blocked; background it or wrap in `timeout`.".into())
         }

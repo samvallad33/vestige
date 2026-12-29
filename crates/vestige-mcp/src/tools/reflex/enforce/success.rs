@@ -474,9 +474,8 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
                 .get("links")
                 .and_then(Value::as_array)
                 .is_some_and(|a| {
-                    a.iter().any(|l| {
-                        l.get("kind").and_then(Value::as_str) == Some("supersedes")
-                    })
+                    a.iter()
+                        .any(|l| l.get("kind").and_then(Value::as_str) == Some("supersedes"))
                 });
         if has_supersedes {
             s.ledger
@@ -525,9 +524,15 @@ fn is_contract_drift_edit(norm: &str, tool_input: &Value) -> bool {
             "diff",
         ] {
             if let Some(txt) = tool_input.get(key).and_then(Value::as_str)
-                && ["pub fn ", "pub async fn ", "pub struct ", "pub enum ", "pub trait "]
-                    .iter()
-                    .any(|kw| txt.contains(kw))
+                && [
+                    "pub fn ",
+                    "pub async fn ",
+                    "pub struct ",
+                    "pub enum ",
+                    "pub trait ",
+                ]
+                .iter()
+                .any(|kw| txt.contains(kw))
             {
                 return true;
             }

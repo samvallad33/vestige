@@ -361,8 +361,17 @@ pub(super) fn evaluate_proxy_data_dir_gates(
                 let tool_low = req.tool_name.to_ascii_lowercase();
                 let is_known_read = matches!(
                     tool_low.as_str(),
-                    "read" | "read_file" | "view_file" | "glob" | "grep" | "ls" | "list_dir"
-                        | "recall" | "causal_walk" | "find_by_name" | "grep_search"
+                    "read"
+                        | "read_file"
+                        | "view_file"
+                        | "glob"
+                        | "grep"
+                        | "ls"
+                        | "list_dir"
+                        | "recall"
+                        | "causal_walk"
+                        | "find_by_name"
+                        | "grep_search"
                 );
                 let is_mut = !is_known_read || req.command.is_some();
                 let now_ms = SystemTime::now()

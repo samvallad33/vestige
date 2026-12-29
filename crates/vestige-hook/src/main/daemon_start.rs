@@ -313,7 +313,8 @@ fn check_reload_cooldown(data_dir: &Path, reply_sha: &str) -> Result<(), String>
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    if hook_sha == GIT_SHA && old_sha == reply_sha && now.saturating_sub(ts) < RELOAD_COOLDOWN_SECS {
+    if hook_sha == GIT_SHA && old_sha == reply_sha && now.saturating_sub(ts) < RELOAD_COOLDOWN_SECS
+    {
         return Err(format!(
             "daemon reload cooldown active for mismatched binary (hook {GIT_SHA}, daemon {reply_sha})"
         ));
@@ -405,8 +406,8 @@ pub(super) fn reload_stale_daemon(data_dir: &Path, reply_sha: &str) -> Result<bo
     check_reload_cooldown(data_dir, reply_sha)?;
 
     let ep_path = data_dir.join(".serve.endpoint");
-    let ep_raw = fs::read_to_string(&ep_path)
-        .map_err(|e| format!("failed to read stale endpoint: {e}"))?;
+    let ep_raw =
+        fs::read_to_string(&ep_path).map_err(|e| format!("failed to read stale endpoint: {e}"))?;
     let parts: Vec<&str> = ep_raw.split_whitespace().collect();
     let [_, _, pid_part] = parts.as_slice() else {
         return Err("malformed .serve.endpoint during reload".to_string());

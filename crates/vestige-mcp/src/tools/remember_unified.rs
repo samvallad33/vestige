@@ -948,7 +948,9 @@ pub async fn execute_with_authority(
                 }
             };
             if retired_ok {
-                if let Err(err) = vestige_hook::rules::remove_memory_rules(storage.data_dir(), old_id) {
+                if let Err(err) =
+                    vestige_hook::rules::remove_memory_rules(storage.data_dir(), old_id)
+                {
                     tracing::error!(old_id = %old_id, error = %err, "remove_memory_rules failed");
                 }
                 crate::cognitive_kernel::on_node_suppressed(storage.as_ref(), old_id);

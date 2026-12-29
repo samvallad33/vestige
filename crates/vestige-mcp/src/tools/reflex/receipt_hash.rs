@@ -126,10 +126,7 @@ pub(in crate::tools::reflex) fn compute_workspace_digests(
             while (b & 0x80) != 0 {
                 b = *index_bytes.get(name_off)?;
                 name_off += 1;
-                strip_len = strip_len
-                    .checked_add(1)?
-                    .checked_shl(7)?
-                    | (b & 0x7f) as usize;
+                strip_len = strip_len.checked_add(1)?.checked_shl(7)? | (b & 0x7f) as usize;
             }
             let nul_rel = index_bytes
                 .get(name_off..)?

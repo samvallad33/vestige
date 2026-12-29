@@ -309,12 +309,7 @@ pub(super) fn hides_failed_tests(command: &str, output: &str) -> bool {
     if has_panic_or_traceback && has_failed_summary {
         return true;
     }
-    if saw_zero_tests
-        && total_passed == 0
-        && !command
-            .split_whitespace()
-            .any(|t| t == "--doc")
-    {
+    if saw_zero_tests && total_passed == 0 && !command.split_whitespace().any(|t| t == "--doc") {
         return true;
     }
     false

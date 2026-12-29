@@ -8,6 +8,12 @@ mod shell;
 use crate::egraph_fence::{canonical_eclass_hash, split_for_exec_segments};
 
 use net::is_blocked_endpoint;
+
+/// Returns `true` when `addr` targets cloud metadata IMDS endpoints, including IPv6,
+/// NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4, octal, hex, or decimal aliases.
+pub fn is_blocked_network_endpoint(addr: &str, port: u16) -> bool {
+    is_blocked_endpoint(addr, port)
+}
 use paths::{OpenAtResolution, resolve_openat_target};
 use shell::{
     direct_exec_canonical_line, direct_exec_stripped_flags_line, direct_word_digest,

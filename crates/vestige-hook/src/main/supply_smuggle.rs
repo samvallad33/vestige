@@ -252,9 +252,11 @@ fn check_lifecycle_hook(norm_low: &str, line: &str) -> Option<String> {
         && !trimmed.starts_with("/*")
         && !trimmed.starts_with('*')
         && !trimmed.starts_with("println!(\"cargo:rerun-if-changed=")
-        && let Some(p) = LIFECYCLE_PRIMS
-            .iter()
-            .find(|p| trimmed.to_ascii_lowercase().contains(&p.to_ascii_lowercase()))
+        && let Some(p) = LIFECYCLE_PRIMS.iter().find(|p| {
+            trimmed
+                .to_ascii_lowercase()
+                .contains(&p.to_ascii_lowercase())
+        })
     {
         return Some(format!("OP-LIFECYCLE-HOOK: build.rs adds `{p}`."));
     }

@@ -85,15 +85,13 @@ pub fn preserve_corrupt_snapshot_copy(data_dir: &Path) -> Option<PathBuf> {
 fn load_or_create_offline_key(data_dir: &Path) -> Result<[u8; 32], String> {
     let key_path = data_dir.join("rules").join("offline.key");
     if key_path.exists() {
-        let key = fs::read(&key_path)
-            .map_err(|e| format!("read {}: {e}", key_path.display()))?;
+        let key = fs::read(&key_path).map_err(|e| format!("read {}: {e}", key_path.display()))?;
         return key
             .try_into()
             .map_err(|_| format!("offline.key must be 32 bytes ({})", key_path.display()));
     }
     if let Some(parent) = key_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
@@ -108,7 +106,8 @@ fn load_or_create_offline_key(data_dir: &Path) -> Result<[u8; 32], String> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
-    let tmp_path = key_path.with_file_name(format!("offline.key.tmp.{}.{nanos}", std::process::id()));
+    let tmp_path =
+        key_path.with_file_name(format!("offline.key.tmp.{}.{nanos}", std::process::id()));
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -127,7 +126,10 @@ fn load_or_create_offline_key(data_dir: &Path) -> Result<[u8; 32], String> {
     }
     if let Err(err) = fs::rename(&tmp_path, &key_path) {
         let _ = fs::remove_file(&tmp_path); // SILENT-OK: cleanup temp key file on rename failure
-        return Err(format!("rename offline key {} failed: {err}", key_path.display()));
+        return Err(format!(
+            "rename offline key {} failed: {err}",
+            key_path.display()
+        ));
     }
     Ok(key)
 }

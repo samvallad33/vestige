@@ -1,7 +1,7 @@
 use super::{
     HashMap, ParsedSeg, Path, PathBuf, contains_high_confidence_secret,
-    extract_embedded_shell_fragments, fs, lexical_normalize_path,
-    parse_policy_toml_forbid_python, parse_policy_toml_test_lock_level,
+    extract_embedded_shell_fragments, fs, lexical_normalize_path, parse_policy_toml_forbid_python,
+    parse_policy_toml_test_lock_level,
 };
 
 pub(super) fn seg_has_unquoted_command_sub(raw_seg: &str) -> bool {
@@ -293,8 +293,7 @@ pub(super) fn strip_slash_line_comment(line: &str) -> &str {
         let b = bytes[i];
         // Rust raw string literal: r"..." or r#"..."# (not preceded by ident char).
         if (b == b'r' || b == b'b')
-            && (i == 0
-                || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
         {
             let r_pos = if b == b'b' && bytes.get(i + 1) == Some(&b'r') {
                 Some(i + 1)
@@ -363,7 +362,10 @@ pub(super) fn strip_slash_line_comment(line: &str) -> &str {
             }
             // Distinguish Rust lifetimes (`'a>`, `'static `, `'a: 'b`) from single-quoted JS/TS/Python strings.
             let mut k = i + 1;
-            if bytes.get(k).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') {
+            if bytes
+                .get(k)
+                .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+            {
                 k += 1;
                 while bytes
                     .get(k)

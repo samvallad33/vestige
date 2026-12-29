@@ -518,8 +518,8 @@ pub(super) fn append_receipt_with_decision_and_action(
         str::to_string,
     );
     let target = req.command.clone().or_else(|| req.file_path.clone());
-        let is_permit_grant = decision == "PERMIT_GRANTED";
-        let mut receipt = GateReceipt {
+    let is_permit_grant = decision == "PERMIT_GRANTED";
+    let mut receipt = GateReceipt {
         ts: Utc::now().to_rfc3339(),
         prev,
         digest: String::new(),

@@ -71,7 +71,12 @@ impl StrataLog {
                 if let Some(sig) = read_active_head_sig(&self.inner.dir)? {
                     let segs = list_segments(&self.inner.dir)?;
                     let Some((active_no, active_path)) = segs.last() else {
-                        return Err(halt_err(wm, sig.segment_no, 0, "head.sig: log has no segments"));
+                        return Err(halt_err(
+                            wm,
+                            sig.segment_no,
+                            0,
+                            "head.sig: log has no segments",
+                        ));
                     };
                     let bytes = fs::read(active_path)?;
                     let Some(header) = parse_header(&bytes) else {
@@ -83,9 +88,10 @@ impl StrataLog {
                         ));
                     };
                     let mut frame_hashes = Vec::new();
-                    let (_, st) = scan_frames_with(&bytes, format::header_hash(&header), |_, fh| {
-                        frame_hashes.push(fh);
-                    });
+                    let (_, st) =
+                        scan_frames_with(&bytes, format::header_hash(&header), |_, fh| {
+                            frame_hashes.push(fh);
+                        });
                     let prev_sealed = if segs.len() >= 2
                         && let Some((prev_no, prev_path)) = segs.get(segs.len() - 2)
                     {

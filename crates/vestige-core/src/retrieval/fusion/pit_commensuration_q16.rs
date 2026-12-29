@@ -80,9 +80,7 @@ pub fn channel_nqc_weight_q16(raw_q16: &[u64], top_k: usize) -> u64 {
                     d_num >>= 1;
                     d_den >>= 1;
                 }
-                let num = d_num
-                    .saturating_mul(n)
-                    .saturating_mul(Q16_ONE as u128);
+                let num = d_num.saturating_mul(n).saturating_mul(Q16_ONE as u128);
                 (num / d_den.max(1)).min((Q16_ONE as u128) * 64)
             }
         };
@@ -116,9 +114,8 @@ pub fn fuse_channels_pit_nqc_q16(
         if nqc_w == 0 {
             continue;
         }
-        let eff_w =
-            ((prior_w as u128).saturating_mul(nqc_w as u128) >> 16).clamp(1, u64::MAX as u128)
-                as u64;
+        let eff_w = ((prior_w as u128).saturating_mul(nqc_w as u128) >> 16)
+            .clamp(1, u64::MAX as u128) as u64;
         let surp = empirical_pit_surprisal_q16(raw);
         let max_s = surp.iter().copied().max().unwrap_or(0);
         let max_r = raw.iter().copied().max().unwrap_or(0);

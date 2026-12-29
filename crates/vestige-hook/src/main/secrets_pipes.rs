@@ -239,3 +239,63 @@ pub(super) fn check_encoded_pipe_exec_ast(segs: &[ParsedSeg]) -> bool {
     }
     false
 }
+
+fn extract_host_from_arg(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim().trim_matches(['"', '\'']);
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    let after_scheme = ["http://", "https://", "ftp://"].into_iter().find_map(|p| {
+        trimmed
+            .get(..p.len())
+            .filter(|head| head.eq_ignore_ascii_case(p))
+            .and_then(|_| trimmed.get(p.len()..))
+    });
+    let authority = match after_scheme {
+        Some(rest) => rest.split(['/', '?', '#']).next().unwrap_or(rest),
+        None => {
+            if trimmed.contains('/') || trimmed.contains('=') {
+                return None;
+            }
+            trimmed
+        }
+    };
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(bracket_rest) = host_port.strip_prefix('[') {
+        return bracket_rest.split(']').next().filter(|s| !s.is_empty());
+    }
+    // Unbracketed IPv6 literal has multiple colons; host:port has at most one.
+    if host_port.matches(':').count() > 1 {
+        return Some(host_port);
+    }
+    host_port.split(':').next().filter(|s| !s.is_empty())
+}
+
+pub(super) fn check_imds_metadata_access_ast(segs: &[ParsedSeg]) -> bool {
+    for seg in segs {
+        let is_net_client = seg_is_network_fetcher(seg)
+            || matches!(
+                seg.exe.as_str(),
+                "nc" | "ncat"
+                    | "netcat"
+                    | "telnet"
+                    | "socat"
+                    | "http"
+                    | "xh"
+                    | "fetch"
+                    | "lynx"
+                    | "w3m"
+            );
+        if !is_net_client {
+            continue;
+        }
+        for arg in &seg.args {
+            if let Some(host) = extract_host_from_arg(arg)
+                && vestige_hook::seccomp_fence::is_blocked_network_endpoint(host, 80)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}

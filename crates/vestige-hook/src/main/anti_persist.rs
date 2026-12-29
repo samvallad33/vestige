@@ -261,9 +261,15 @@ fn check_path_hijack(seg: &ParsedSeg) -> Option<(&'static str, String)> {
         let is_tmp = e == "/tmp"
             || e == "/var/tmp"
             || e == "/dev/shm"
-            || ["/tmp/", "/var/tmp/", "/dev/shm/", "/appdata/local/temp/", "/windows/temp/"]
-                .iter()
-                .any(|p| e.contains(p));
+            || [
+                "/tmp/",
+                "/var/tmp/",
+                "/dev/shm/",
+                "/appdata/local/temp/",
+                "/windows/temp/",
+            ]
+            .iter()
+            .any(|p| e.contains(p));
         if e.is_empty() || (!is_tmp && SAFE_PATH_MARKERS.iter().any(|s| e.contains(s))) {
             continue;
         }

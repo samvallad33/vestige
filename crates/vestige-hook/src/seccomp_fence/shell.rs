@@ -30,7 +30,11 @@ pub(super) fn strip_option_flags(segment: &str) -> Option<String> {
 
 fn exe_basename_lower(raw: &str) -> String {
     let norm = raw.replace('\\', "/");
-    let leaf = norm.rsplit('/').next().unwrap_or(&norm).to_ascii_lowercase();
+    let leaf = norm
+        .rsplit('/')
+        .next()
+        .unwrap_or(&norm)
+        .to_ascii_lowercase();
     leaf.strip_suffix(".exe").unwrap_or(&leaf).to_string()
 }
 

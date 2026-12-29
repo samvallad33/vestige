@@ -1,6 +1,6 @@
 [package]
 name = "strata"
-version = "7.2.5"
+version = "7.3.0"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -33,7 +33,7 @@ std = []
 # Test-only fault injection (simulated full disk).
 failpoints = []
 # Peer-to-peer chain sync over iroh QUIC.
-mesh = ["dep:iroh", "dep:aws-lc-rs", "dep:spake2", "dep:qrcode"]
+mesh = ["dep:iroh", "dep:aws-lc-rs", "dep:spake2", "dep:qrcode", "dep:tokio"]
 # Read-only v3 SQLite migration source reader. Off by default so shipped binaries never link SQLite.
 sqlite-reader = ["dep:rusqlite", "dep:vestige-core", "dep:chrono", "dep:anyhow"]
 
@@ -58,6 +58,7 @@ iroh = { version = "1.5.0", default-features = false, features = ["metrics", "po
 aws-lc-rs = { version = "1.19", features = ["prebuilt-nasm"], optional = true }
 spake2 = { version = "0.4", optional = true }
 qrcode = { version = "0.14", optional = true }
+tokio = { workspace = true, optional = true }
 
 # Optional v3 SQLite migration reader dependencies (never enabled in default feature graph)
 rusqlite = { version = "0.43", features = ["bundled"], optional = true }

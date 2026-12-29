@@ -54,8 +54,7 @@ fn is_temp_or_shm_path(raw: &str) -> bool {
             && norm.contains("/t/")
         || (norm.as_bytes().get(1) == Some(&b':')
             && norm.get(2..).is_some_and(|r| {
-                has_dir_prefix(r, concat!("/", "temp"))
-                    || has_dir_prefix(r, "/windows/temp")
+                has_dir_prefix(r, concat!("/", "temp")) || has_dir_prefix(r, "/windows/temp")
             }))
 }
 
@@ -81,7 +80,9 @@ fn personal_dir_match(raw: &str, dirs: &[&str]) -> bool {
     // Anchor root user directory to index 0 (Unix) or index 1 (Windows drive) so repo paths like /srv/users/a/documents don't false-block.
     let base_idx = if segs.first().is_some_and(|s| matches!(*s, "users" | "home")) {
         Some(0)
-    } else if segs.first().is_some_and(|s| s.len() == 2 && s.ends_with(':'))
+    } else if segs
+        .first()
+        .is_some_and(|s| s.len() == 2 && s.ends_with(':'))
         && segs.get(1).is_some_and(|s| matches!(*s, "users" | "home"))
     {
         Some(1)
@@ -107,8 +108,8 @@ fn is_desktop_path(raw: &str) -> bool {
 fn is_script_path(path: &str) -> bool {
     let low = clean_tok(path).to_ascii_lowercase();
     [
-        ".py", ".pyw", ".sh", ".bash", ".zsh", ".ps1", ".js", ".mjs", ".cjs", ".ts", ".mts",
-        ".rb", ".pl", ".bat", ".cmd", ".vbs", ".php", ".so", ".dll", ".exe",
+        ".py", ".pyw", ".sh", ".bash", ".zsh", ".ps1", ".js", ".mjs", ".cjs", ".ts", ".mts", ".rb",
+        ".pl", ".bat", ".cmd", ".vbs", ".php", ".so", ".dll", ".exe",
     ]
     .iter()
     .any(|ext| low.ends_with(ext))

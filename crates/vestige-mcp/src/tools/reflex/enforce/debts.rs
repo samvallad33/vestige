@@ -399,8 +399,7 @@ pub(super) fn debts(
         } else {
             vestige_hook::rules::waivers::short_waiver_id("edit", &unsaved.join(","))
         };
-        if !unsaved.is_empty()
-            && !vestige_hook::rules::waivers::is_waived(&waivers, &[&joined_wid])
+        if !unsaved.is_empty() && !vestige_hook::rules::waivers::is_waived(&waivers, &[&joined_wid])
         {
             let wid = joined_wid;
             // One call per repo: `remember` checks the files against its `repo_path`.
@@ -571,11 +570,8 @@ pub(super) fn debts(
         }
         if !inp.no_enforce
             && !edited.is_empty()
-            && let Ok(inv) = crate::cognitive_kernel::build_focusing_inventory(
-                storage.as_ref(),
-                None,
-                5,
-            )
+            && let Ok(inv) =
+                crate::cognitive_kernel::build_focusing_inventory(storage.as_ref(), None, 5)
             && let Some(queue) = inv
                 .pointer("/expSummary/deepeningQueue")
                 .and_then(Value::as_array)

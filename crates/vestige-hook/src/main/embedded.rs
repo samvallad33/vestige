@@ -236,10 +236,7 @@ pub(super) fn strip_shell_wrappers(toks: &[String]) -> &[String] {
     while let Some(tok) = toks.get(idx) {
         // Strip leading redirection tokens such as `>/dev/null <cmd>` or `2>&1 <cmd>`.
         let bytes = tok.as_bytes();
-        let fd_end = bytes
-            .iter()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
+        let fd_end = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
         if let Some(after_fd) = bytes.get(fd_end..)
             && (after_fd.starts_with(b">") || after_fd.starts_with(b"<"))
         {
