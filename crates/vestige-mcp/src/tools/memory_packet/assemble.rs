@@ -2,10 +2,10 @@ use super::{
     BTreeSet, HOOK_CHAR_BUDGET, HashMap, HashSet, KnowledgeNode, LARGE_STORE_TURN_CHAR_CAP,
     MIN_PACKET_RAW_SCORE, MIN_ZERO_OVERLAP_RAW_SCORE, Query, RerankCandidate, RerankProvider,
     RerankRequest, Storage, Utc, Value, WorkspaceRelation, build_retrieval_engine_subset, compare,
-    fast_bridges, index_tags, is_auto_hook_prose, is_commit_receipt_node, is_owner_or_pinned,
-    joins_index, json, lexical, load_cached_snapshot, prompt_names_commit_sha,
-    resolve_active_workspace, select_prefilter_candidates, tokenize_for_prefilter,
-    tokenize_query_with_derivations, workspace_relation,
+    index_tags, is_auto_hook_prose, is_commit_receipt_node, is_owner_or_pinned, joins_index, json,
+    lexical, load_cached_snapshot, prompt_names_commit_sha, resolve_active_workspace,
+    select_prefilter_candidates, tokenize_for_prefilter, tokenize_query_with_derivations,
+    workspace_relation,
 };
 
 pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Value, String> {
@@ -562,25 +562,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
                 (None, None) => std::cmp::Ordering::Equal,
             })
     });
-    // A prompt that names a file gets that file's newest lessons first, after any health guard.
-    if entities.iter().any(|tag| tag.starts_with("file:")) {
-        let newest = super::super::lessons::newest(
-            keyed
-                .iter()
-                .filter_map(|(_, index)| nodes.get(*index))
-                .filter(|node| {
-                    node.tags
-                        .iter()
-                        .any(|tag| tag.starts_with("file:") && entities.contains(tag))
-                }),
-        );
-        keyed.sort_by_key(|(key, index)| {
-            let place = nodes
-                .get(*index)
-                .and_then(|node| newest.iter().position(|id| *id == node.id));
-            (!key.0, place.unwrap_or(usize::MAX))
-        });
-    }
+    tail::prioritize_file_lessons(&mut keyed, nodes, &entities);
     let packed_hits: Vec<lexical::LexicalHit> = keyed
         .into_iter()
         .map(|(_, index)| lexical::LexicalHit {
@@ -589,94 +571,22 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         })
         .collect();
     let selected = lexical::pack(nodes, &packed_hits, HOOK_CHAR_BUDGET, requested);
-    let selection = if !entities.is_empty() {
-        "exact_recorded_entities"
-    } else if hits.is_empty() {
-        "abstained_below_floor"
-    } else {
-        "stara_total_recall_v2"
-    };
-    let seed_indexes: Vec<usize> = selected
-        .iter()
-        .filter_map(|node| pos_by_id.get(&node.id).copied())
-        .collect();
-    let bridges: Vec<Value> = fast_bridges(
+    Ok(pack_packet_response(
+        storage,
+        cwd_opt,
+        count,
         nodes,
-        snapshot.nodes_by_entity.as_ref(),
-        &seed_indexes,
-        4,
+        &snapshot,
+        pos_by_id,
+        &entities,
+        &hits,
+        &selected,
+        scores,
+        &circuit_diag,
         node_visible,
-    )
-    .iter()
-    .filter_map(|b| {
-        nodes
-            .get(b.index)
-            .filter(|n| node_visible(n))
-            .map(|n| json!({ "id": n.id, "content": n.content, "tags": n.tags, "path": b.path }))
-    })
-    .collect();
-    let mut top_receipt_idx: Vec<usize> = Vec::with_capacity(selected.len().saturating_mul(2));
-    for node in &selected {
-        if let Some(list) = snapshot.receipts_by_memory.get(&node.id) {
-            top_receipt_idx.extend(list.iter().copied().take(8));
-        }
-    }
-    top_receipt_idx.sort_unstable_by(|a, b| b.cmp(a));
-    top_receipt_idx.dedup();
-    top_receipt_idx.truncate(8);
-    let receipts: Vec<Value> = top_receipt_idx
-        .into_iter()
-        .filter_map(|ri| {
-            snapshot.receipts.get(ri).map(|r| {
-                let g = |k: &str| r.get(k).cloned().unwrap_or(Value::Null);
-                json!({
-                    "receipt_id": g("receipt_id"),
-                    "memory_id": g("memory_id"),
-                    "trigger_id": g("trigger_id"),
-                    "reason": g("reason"),
-                    "direction": raise_direction(r),
-                    "old_score": g("old_score"),
-                    "new_score": g("new_score"),
-                    "old_stability_q": g("old_stability_q"),
-                    "new_stability_q": g("new_stability_q"),
-                    "timestamp_ms": g("timestamp_ms"),
-                })
-            })
-        })
-        .collect();
-    let rules_rows = crate::rules_hook::collect_authoritative_rules(storage, cwd_opt);
-    Ok(json!({
-        "memory_count": count,
-        "rules": rules_rows,
-        "entities": entities,
-        "memories": selected.iter().map(|n| json!({
-            "id": n.id,
-            "node_type": n.node_type,
-            "content": n.content,
-            "tags": n.tags,
-            "stability": n.stability,
-            "salience_delta_q": scores.get(&n.id).copied().unwrap_or_default().to_string(),
-        })).collect::<Vec<_>>(),
-        "bridges": bridges,
-        "backfill_receipts": receipts,
-        "backfill_autofire": super::super::backfill::autofire_enabled(),
-        "selection": selection,
-        "token_budget": lexical::HOOK_TOKEN_BUDGET,
-        "ranking_signal": vestige_core::retrieval::ENGINE,
-        "circuit": circuit_diag,
-    }))
+    ))
 }
 
-pub(super) fn raise_direction(receipt: &Value) -> &'static str {
-    let raised = match (
-        receipt.get("new_stability_q").and_then(Value::as_i64),
-        receipt.get("old_stability_q").and_then(Value::as_i64),
-    ) {
-        (Some(new), Some(old)) => new > old,
-        _ => {
-            receipt.get("new_score").and_then(Value::as_f64)
-                > receipt.get("old_score").and_then(Value::as_f64)
-        }
-    };
-    if raised { "raise" } else { "lower" }
-}
+#[path = "assemble/tail.rs"]
+mod tail;
+use tail::pack_packet_response;

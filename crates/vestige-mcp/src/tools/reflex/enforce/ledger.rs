@@ -187,6 +187,18 @@ pub(in crate::tools::reflex) struct TurnLedger {
     pub last_green_test_hash: String,
     #[serde(default)]
     pub active_file_leases: BTreeMap<String, (String, i64)>,
+    #[serde(default)]
+    pub reads_without_walk_by_target: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub unwalked_reads_total: u32,
+    #[serde(skip)]
+    pub in_flight_reads: Vec<(String, String, i64)>,
+    #[serde(default)]
+    pub walked_targets: Vec<String>,
+    #[serde(default)]
+    pub external_fails_without_research: u32,
+    #[serde(default)]
+    pub last_external_fail_sig: String,
 }
 
 impl TurnLedger {

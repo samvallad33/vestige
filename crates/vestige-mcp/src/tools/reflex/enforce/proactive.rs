@@ -212,13 +212,12 @@ pub(super) fn proactive_handle_lines(
         for lookup in lookups {
             let resolution = storage.resolve_handle(&lookup);
             for id in resolution.ids {
-                if retired.contains(&id) || !seen_ids.insert(id.clone()) {
+                if retired.contains(&id) || held.contains(&id) || !seen_ids.insert(id.clone()) {
                     continue;
                 }
                 let Ok(Some(node)) = storage.get_node(&id) else {
                     continue;
                 };
-                let _ = &held; // SILENT-OK: keeps held set referenced for future dedup filtering
                 if node.suppression_count > 0
                     || !node.is_currently_valid()
                     || !repo.matches(&node.tags)

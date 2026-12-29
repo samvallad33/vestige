@@ -226,6 +226,12 @@ pub(super) fn observe_post_tool_use(
             if !empty {
                 s.ledger.research_required_before_edit = false;
             }
+            super::escalation::clear_walk_rung(&mut s.ledger, inp, true);
+        }
+        super::escalation::observe_read_post_tool(&mut s.ledger, inp, !mcp_has_error);
+        super::escalation::clear_research_rung(&mut s.ledger, inp, !mcp_has_error);
+        if mcp_has_error {
+            super::escalation::observe_external_failure(&mut s.ledger, inp);
         }
         if !mcp_has_error && is_subagent_spawn_tool(&inp.tool) {
             if inp.call.is_empty() {
@@ -266,6 +272,29 @@ pub(super) fn observe_post_tool_use(
             s.ledger.repeated_failure.investigated();
             s.ledger.spiral_stage = 0;
             s.ledger.spiral_sig.clear();
+            let turn = s.turn;
+            let req_ids = super::super::inject::named_ids(Some(&inp.tool_input));
+            let nested_args = inp
+                .tool_input
+                .get("Arguments")
+                .or_else(|| inp.tool_input.get("arguments"));
+            let nested_ids = super::super::inject::named_ids(nested_args);
+            let ctx = s.context(&inp.agent);
+            for mid in req_ids.into_iter().chain(nested_ids) {
+                ctx.hold(&mid, turn, "recall", None);
+            }
+            for raw_handle in [
+                v_str(&inp.tool_input, &["handle", "id", "from_handle"]),
+                nested_args.and_then(|a| v_str(a, &["handle", "id", "from_handle"])),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let trimmed = raw_handle.trim();
+                if is_memory_id(trimmed) {
+                    ctx.hold(trimmed, turn, "recall", None);
+                }
+            }
         }
     }
     if hides_failed_tests(inp) {
@@ -411,6 +440,7 @@ pub(super) fn observe_post_tool_failure(
     let spiral_msg = {
         let s = g.session(&inp.session);
         s.ledger.tool_calls_this_turn = s.ledger.tool_calls_this_turn.saturating_add(1);
+        super::escalation::observe_external_failure(&mut s.ledger, inp);
         s.ledger.last_shell_exit_code = i32::try_from(
             inp.exit_code
                 .or_else(|| parse_exit(&inp.error))

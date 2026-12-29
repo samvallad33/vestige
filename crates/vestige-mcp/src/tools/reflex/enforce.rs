@@ -18,6 +18,8 @@ mod coach;
 mod debts;
 #[path = "enforce/decide.rs"]
 mod decide;
+#[path = "enforce/escalation.rs"]
+mod escalation;
 #[path = "enforce/events.rs"]
 mod events;
 #[path = "enforce/failure.rs"]
