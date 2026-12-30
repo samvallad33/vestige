@@ -590,3 +590,4 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
 #[path = "assemble/tail.rs"]
 mod tail;
 use tail::pack_packet_response;
+pub(crate) use tail::packet_all_stores;

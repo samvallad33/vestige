@@ -1,7 +1,8 @@
 use rapidhash::fast::RapidHashMap;
 
 use super::super::{
-    BTreeSet, HashMap, KnowledgeNode, PacketSnapshot, Storage, Value, fast_bridges, json, lexical,
+    BTreeSet, HashMap, HashSet, KnowledgeNode, PacketSnapshot, Storage, Value, fast_bridges, json,
+    lexical,
 };
 
 pub(super) type KeyedPacketEntry = ((bool, bool, bool, bool, bool, bool, bool, i64), usize);
@@ -143,4 +144,147 @@ pub(super) fn prioritize_file_lessons(
             .and_then(|node| newest.iter().position(|id| *id == node.id));
         (!key.0, place.unwrap_or(usize::MAX))
     });
+}
+
+type MemSortKey = (bool, i128, u64, usize, usize);
+
+fn mem_sort_key(row: &Value, store_rank: usize, pos: usize) -> MemSortKey {
+    let delta_q = row
+        .get("salience_delta_q")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<i128>().ok()) // SILENT-OK: non-numeric delta sorts as 0
+        .unwrap_or(0);
+    let stab_bits = row
+        .get("stability")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map_or(0, f64::to_bits);
+    (
+        delta_q > 0,
+        delta_q,
+        stab_bits,
+        usize::MAX - store_rank,
+        usize::MAX - pos,
+    )
+}
+
+fn push_unique(out: &mut Vec<Value>, seen: &mut HashSet<String>, item: &Value, key: String) {
+    if seen.insert(key) {
+        out.push(item.clone());
+    }
+}
+
+pub(crate) fn packet_all_stores(
+    storage: &Storage,
+    scope: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    let mut primary = super::packet(storage, scope, args)?;
+    let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("");
+    let extra_dirs = if prompt.trim().is_empty() {
+        Vec::new()
+    } else {
+        crate::store_registry::list_registered_store_dirs(storage.data_dir())
+    };
+    if extra_dirs.is_empty() {
+        return Ok(primary);
+    }
+
+    let requested = usize::try_from(
+        args.get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(8)
+            .clamp(1, 24),
+    )
+    .unwrap_or(8);
+    let mut total_count = 0u64;
+    let mut entities = BTreeSet::new();
+    let (mut rules, mut seen_rules) = (Vec::new(), HashSet::new());
+    let (mut mems, mut seen_mems): (Vec<(MemSortKey, Value)>, HashSet<String>) =
+        (Vec::new(), HashSet::new());
+    let (mut bridges, mut seen_bridges) = (Vec::new(), HashSet::new());
+    let (mut receipts, mut seen_receipts) = (Vec::new(), HashSet::new());
+    let mut best_selection = String::from("abstained_below_floor");
+
+    let mut fold = |pkt: &Value, rank: usize| {
+        total_count = total_count
+            .saturating_add(pkt.get("memory_count").and_then(Value::as_u64).unwrap_or(0));
+        let arr = |k: &str| pkt.get(k).and_then(Value::as_array).into_iter().flatten();
+        entities.extend(
+            arr("entities")
+                .filter_map(Value::as_str)
+                .map(str::to_string),
+        );
+        for r in arr("rules") {
+            if let Some(id) = r.get("id").and_then(Value::as_str) {
+                push_unique(&mut rules, &mut seen_rules, r, id.to_string());
+            }
+        }
+        for (pos, m) in arr("memories").enumerate() {
+            if let Some(id) = m.get("id").and_then(Value::as_str)
+                && seen_mems.insert(id.to_string())
+            {
+                mems.push((mem_sort_key(m, rank, pos), m.clone()));
+            }
+        }
+        for b in arr("bridges") {
+            if let Some(id) = b.get("id").and_then(Value::as_str) {
+                push_unique(&mut bridges, &mut seen_bridges, b, id.to_string());
+            }
+        }
+        for r in arr("backfill_receipts") {
+            let rid = r
+                .get("receipt_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let key = rid.map_or_else(
+                || {
+                    format!(
+                        "{}:{}",
+                        r.get("memory_id").and_then(Value::as_str).unwrap_or(""),
+                        r.get("trigger_id").and_then(Value::as_str).unwrap_or("")
+                    )
+                },
+                str::to_string,
+            );
+            push_unique(&mut receipts, &mut seen_receipts, r, key);
+        }
+        if best_selection == "abstained_below_floor"
+            && let Some(sel) = pkt.get("selection").and_then(Value::as_str)
+            && sel != "abstained_below_floor"
+        {
+            best_selection = sel.to_string();
+        }
+    };
+
+    fold(&primary, 0);
+    for (idx, extra_dir) in extra_dirs.iter().enumerate() {
+        let Ok(extra_store) = crate::strata_memory::open(extra_dir) else {
+            continue;
+        };
+        let Ok(extra_pkt) = super::packet(extra_store.as_ref(), scope, args) else {
+            continue;
+        };
+        fold(&extra_pkt, idx + 1);
+    }
+
+    mems.sort_by(|(ka, _), (kb, _)| kb.cmp(ka));
+    receipts.sort_by_key(|r| {
+        std::cmp::Reverse(r.get("timestamp_ms").and_then(Value::as_i64).unwrap_or(0))
+    });
+    bridges.truncate(4);
+    receipts.truncate(8);
+    if let Some(obj) = primary.as_object_mut() {
+        obj.insert("memory_count".into(), json!(total_count));
+        obj.insert("rules".into(), Value::Array(rules));
+        obj.insert("entities".into(), json!(entities));
+        obj.insert(
+            "memories".into(),
+            Value::Array(mems.into_iter().take(requested).map(|(_, v)| v).collect()),
+        );
+        obj.insert("bridges".into(), Value::Array(bridges));
+        obj.insert("backfill_receipts".into(), Value::Array(receipts));
+        obj.insert("selection".into(), json!(best_selection));
+    }
+    Ok(primary)
 }

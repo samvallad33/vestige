@@ -151,7 +151,7 @@ pub async fn execute(
         let storage_bg = Arc::clone(storage);
         let hook_bg = hook.clone();
         return tokio::task::spawn_blocking(move || {
-            super::memory_packet::packet(storage_bg.as_ref(), &scope, &hook_bg)
+            super::memory_packet::packet_all_stores(storage_bg.as_ref(), &scope, &hook_bg)
         })
         .await
         .map_err(|e| format!("memory_hook worker failed: {e}"))?;

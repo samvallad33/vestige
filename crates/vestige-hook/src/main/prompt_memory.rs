@@ -253,7 +253,7 @@ pub(super) fn render_offline_rules_fallback(
         "Vestige server is unreachable; loaded signed local rules copy across registered stores (offline mode).",
     );
     if !omitted.is_empty() {
-        let _ = write!(sys, " Omitted rules (budget cap): {}.", omitted.join(", "));
+        let _ = write!(sys, " Omitted rules (budget cap): {}.", omitted.join(", ")); // SILENT-OK: fmt::Write to String cannot fail
     }
     (ctx, Some(sys))
 }
