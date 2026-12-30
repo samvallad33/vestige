@@ -10,10 +10,7 @@ type SupersededCacheMap = HashMap<PathBuf, SupersededEntry>;
 
 static CACHE: OnceLock<Mutex<SupersededCacheMap>> = OnceLock::new();
 
-pub(super) fn superseded_ids_cached(
-    data_dir: &Path,
-    store: &StrataStore,
-) -> HashSet<String> {
+pub(super) fn superseded_ids_cached(data_dir: &Path, store: &StrataStore) -> HashSet<String> {
     let seq = store.log().head().last_acked_seq;
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()

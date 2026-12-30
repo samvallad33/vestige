@@ -165,7 +165,8 @@ fn attach_kernel_auto_walk(
             "scan_limit": 25,
             "detail_level": "brief",
         });
-        let walk_val = match crate::tools::causal_walk::recorded_backward_walk(storage, Some(args)) {
+        let walk_val = match crate::tools::causal_walk::recorded_backward_walk(storage, Some(args))
+        {
             Ok(v) => Some(v),
             Err(err) => {
                 tracing::warn!(error = %err, handle = %handle, "kernel auto-walk failed");
@@ -191,9 +192,8 @@ fn attach_kernel_auto_walk(
                     (!clipped.is_empty()).then(|| format!("{id}: {clipped}"))
                 })
                 .collect();
-            (!top.is_empty()).then(|| {
-                format!("Vestige Auto-Walk [file:{norm}]: {}", top.join(" | "))
-            })
+            (!top.is_empty())
+                .then(|| format!("Vestige Auto-Walk [file:{norm}]: {}", top.join(" | ")))
         });
         if let Ok(mut guard) = cache.lock() {
             if guard.len() > 256 {

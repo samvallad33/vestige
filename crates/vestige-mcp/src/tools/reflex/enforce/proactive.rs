@@ -308,7 +308,10 @@ pub(super) fn proactive_handle_lines(
                     if let Some(tr) = tag.strip_prefix("git-root:") {
                         has_git_root_tag = true;
                         let norm_tr = tr.replace('\\', "/");
-                        if norm_tr.trim_end_matches('/').eq_ignore_ascii_case(root.trim_end_matches('/')) {
+                        if norm_tr
+                            .trim_end_matches('/')
+                            .eq_ignore_ascii_case(root.trim_end_matches('/'))
+                        {
                             matches_root = true;
                             break;
                         }

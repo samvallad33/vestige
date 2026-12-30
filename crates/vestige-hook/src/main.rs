@@ -1859,7 +1859,7 @@ fn run_dispatch_cmd(args: &[String]) {
                     if retry_ms > 0
                         && replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500).is_err()
                     {
-                        // Spool replay deferred silently; lines remain on disk for next turn.
+                        // Lines remain queued on disk until the next replay.
                     }
                 }
             }
@@ -2349,7 +2349,7 @@ fn run_dispatch_cmd(args: &[String]) {
                             && replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500)
                                 .is_err()
                         {
-                            // Spool replay deferred silently; lines remain on disk for next turn.
+                            // Lines remain queued on disk until the next replay.
                         }
                     }
                 }
@@ -2672,7 +2672,7 @@ fn run_dispatch_cmd(args: &[String]) {
                     if retry_ms > 0
                         && replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500).is_err()
                     {
-                        // Spool replay deferred silently; lines remain on disk for next turn.
+                        // Lines remain queued on disk until the next replay.
                     }
                 }
             }
