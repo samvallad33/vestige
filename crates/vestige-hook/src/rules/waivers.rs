@@ -135,10 +135,8 @@ pub fn load_active_waivers(data_dir: &Path) -> Result<Vec<WaiverEntry>, String> 
         )
     })?;
     if file.version == 1 {
-        return Err(format!(
-            "OP-WAIVER-CORRUPT: unsigned v1 waivers in `{}` are rejected; regenerate signed v2 waivers via `vestige waive`",
-            path.display()
-        ));
+        // Legacy unsigned v1 waivers grant zero active waivers without bricking clean Stop turns.
+        return Ok(Vec::new());
     }
     if file.version != 2 {
         return Err(format!(

@@ -364,11 +364,11 @@ pub(super) fn run_gate_cmd(args: &[String]) {
         req.data_dir = Some(cli_data_dir.unwrap_or_else(default_store_data_dir));
     }
     let gate_data_dir = req.data_dir.clone().unwrap_or_else(default_store_data_dir);
-    if let Err(err) = merge_session_completed_tools(&mut req, &gate_data_dir) {
-        if mode == HookMode::Enforce {
-            eprintln!("Vestige Gate [OP-ORDER-STATE-CORRUPT]: {err}");
-            std::process::exit(2);
-        }
+    if let Err(err) = merge_session_completed_tools(&mut req, &gate_data_dir)
+        && mode == HookMode::Enforce
+    {
+        eprintln!("Vestige Gate [OP-ORDER-STATE-CORRUPT]: {err}");
+        std::process::exit(2);
     }
     let hook_t0 = Instant::now();
     let (verdict, receipt) = eval_with_permit_and_receipt(&req, write_receipt, mode);

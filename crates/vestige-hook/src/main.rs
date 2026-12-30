@@ -1861,14 +1861,14 @@ fn run_dispatch_cmd(args: &[String]) {
                             replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500);
                     }
                 }
-                if let Err(replay_err) = replay_res {
-                    if !no_enforce {
-                        emit_dispatch_output(format_dispatch_stop_block(
-                            &rt_lower,
-                            &format!("Vestige gate (OP-SPOOL-REPLAY-FAIL): {replay_err}"),
-                        ));
-                        return;
-                    }
+                if let Err(replay_err) = replay_res
+                    && !no_enforce
+                {
+                    emit_dispatch_output(format_dispatch_stop_block(
+                        &rt_lower,
+                        &format!("Vestige gate (OP-SPOOL-REPLAY-FAIL): {replay_err}"),
+                    ));
+                    return;
                 }
             }
             let rfx_params = json!({
