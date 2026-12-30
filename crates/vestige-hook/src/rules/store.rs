@@ -400,7 +400,13 @@ pub fn platform_default_data_dir() -> PathBuf {
     } else if cfg!(windows) {
         let appdata =
             env_non_empty("APPDATA").map_or_else(|| home.join("AppData/Roaming"), PathBuf::from);
-        appdata.join("vestige/core/data")
+        let preferred = appdata.join("vestige/core/data");
+        let home_store = home.join(".vestige/store");
+        if holds_vestige_store(&preferred) || !holds_vestige_store(&home_store) {
+            preferred
+        } else {
+            home_store
+        }
     } else {
         let xdg =
             env_non_empty("XDG_DATA_HOME").map_or_else(|| home.join(".local/share"), PathBuf::from);

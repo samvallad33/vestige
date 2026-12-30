@@ -63,6 +63,11 @@ pub(super) fn check_stop_compiled_rules_in(
     if !engine.is_satisfiable() {
         return None;
     }
+    let raw_violations = engine.evaluate_stop_message(assistant_msg);
+    if raw_violations.is_empty() {
+        reset_stop_rule_blocks(data_dir, session_id);
+        return None;
+    }
     let waivers = match vestige_hook::rules::waivers::load_active_waivers(data_dir) {
         Ok(w) => w,
         Err(werr) => {
@@ -79,8 +84,7 @@ pub(super) fn check_stop_compiled_rules_in(
             ));
         }
     };
-    let violations: Vec<_> = engine
-        .evaluate_stop_message(assistant_msg)
+    let violations: Vec<_> = raw_violations
         .into_iter()
         .filter(|v| {
             !vestige_hook::rules::waivers::is_waived(&waivers, &[&v.rule_id, &v.source_memory_id])

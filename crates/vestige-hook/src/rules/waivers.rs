@@ -135,8 +135,9 @@ pub fn load_active_waivers(data_dir: &Path) -> Result<Vec<WaiverEntry>, String> 
     })?;
     if file.version != 2 {
         return Err(format!(
-            "OP-WAIVER-CORRUPT: unsupported waivers version {}",
-            file.version
+            "OP-WAIVER-CORRUPT: unsupported waivers version {} in `{}`",
+            file.version,
+            path.display()
         ));
     }
     let expected = compute_waiver_mac_hex(&key, file.version, &file.entries)?;

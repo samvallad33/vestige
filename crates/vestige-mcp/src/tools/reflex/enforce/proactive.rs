@@ -157,25 +157,24 @@ fn classify_node(
     None
 }
 
-pub(super) fn proactive_handle_lines(
-    g: &mut Global,
-    inp: &Input,
-    storage: &Arc<Storage>,
-) -> Vec<String> {
-    let handles = prompt_handles(&inp.prompt);
-    if handles.is_empty() {
-        return Vec::new();
-    }
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared per-store proactive collector keeps multi-store fan-out allocation-free"
+)]
+fn collect_proactive_from_store(
+    storage: &Storage,
+    handles: &[String],
+    held: &HashSet<String>,
+    cwd: &str,
+    now_ts: i64,
+    seen_ids: &mut HashSet<String>,
+    candidates: &mut Vec<(u8, ProactiveInjection)>,
+    resolved_handles: &mut Vec<String>,
+) {
     let retired = storage.superseded_node_ids().unwrap_or_default(); // SILENT-OK: on error old lessons stay in force, which is stricter
-    let held = held_ids(g, &inp.session, &inp.agent);
-    let now_ts = Utc::now().timestamp();
-    let mut seen_ids = HashSet::new();
-    let mut candidates: Vec<(u8, ProactiveInjection)> = Vec::new();
-    let mut resolved_handles: Vec<String> = Vec::new();
-
     for raw in handles {
-        if is_direct_handle(&raw) {
-            let resolution = storage.resolve_handle(&raw);
+        if is_direct_handle(raw) {
+            let resolution = storage.resolve_handle(raw);
             for id in resolution.ids {
                 if retired.contains(&id) || held.contains(&id) || !seen_ids.insert(id.clone()) {
                     continue;
@@ -186,27 +185,27 @@ pub(super) fn proactive_handle_lines(
                 if node.suppression_count > 0 || !node.is_currently_valid() {
                     continue;
                 }
-                if let Some(entry) = classify_node(&node, &raw, true, now_ts) {
-                    push_unique(&mut resolved_handles, &raw);
+                if let Some(entry) = classify_node(&node, raw, true, now_ts) {
+                    push_unique(resolved_handles, raw);
                     candidates.push(entry);
                 }
             }
             continue;
         }
 
-        let raw_path = raw.strip_prefix("file:").unwrap_or(&raw);
-        let file_cwd = target_repo_cwd(raw_path, &inp.cwd);
+        let raw_path = raw.strip_prefix("file:").unwrap_or(raw);
+        let file_cwd = target_repo_cwd(raw_path, cwd);
         let norm = normalize_repo_path(raw_path, &file_cwd);
         let repo = RepoScope::new(&file_cwd);
         let mut lookups = Vec::new();
         if raw.starts_with("symbol:") || raw.starts_with("commit:") {
-            push_unique(&mut lookups, &raw);
+            push_unique(&mut lookups, raw);
         } else if !norm.is_empty() {
             for anchor in anchor_paths(&norm) {
                 push_unique(&mut lookups, &format!("file:{anchor}"));
             }
             if raw.starts_with("file:") {
-                push_unique(&mut lookups, &raw);
+                push_unique(&mut lookups, raw);
             }
         }
         for lookup in lookups {
@@ -225,10 +224,54 @@ pub(super) fn proactive_handle_lines(
                     continue;
                 }
                 if let Some(entry) = classify_node(&node, &lookup, false, now_ts) {
-                    push_unique(&mut resolved_handles, &lookup);
+                    push_unique(resolved_handles, &lookup);
                     candidates.push(entry);
                 }
             }
+        }
+    }
+}
+
+pub(super) fn proactive_handle_lines(
+    g: &mut Global,
+    inp: &Input,
+    storage: &Arc<Storage>,
+) -> Vec<String> {
+    let handles = prompt_handles(&inp.prompt);
+    if handles.is_empty() {
+        return Vec::new();
+    }
+    let held = held_ids(g, &inp.session, &inp.agent);
+    let now_ts = Utc::now().timestamp();
+    let mut seen_ids = HashSet::new();
+    let mut candidates: Vec<(u8, ProactiveInjection)> = Vec::new();
+    let mut resolved_handles: Vec<String> = Vec::new();
+
+    collect_proactive_from_store(
+        storage.as_ref(),
+        &handles,
+        &held,
+        &inp.cwd,
+        now_ts,
+        &mut seen_ids,
+        &mut candidates,
+        &mut resolved_handles,
+    );
+    for extra_dir in crate::store_registry::list_registered_store_dirs(storage.data_dir()) {
+        if candidates.len() >= MAX_PROACTIVE_LINES {
+            break;
+        }
+        if let Ok(extra_store) = crate::strata_memory::open(&extra_dir) {
+            collect_proactive_from_store(
+                extra_store.as_ref(),
+                &handles,
+                &held,
+                &inp.cwd,
+                now_ts,
+                &mut seen_ids,
+                &mut candidates,
+                &mut resolved_handles,
+            );
         }
     }
 

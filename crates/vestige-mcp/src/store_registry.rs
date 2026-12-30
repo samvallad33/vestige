@@ -259,6 +259,33 @@ pub fn register_store(store_dir: &Path) -> io::Result<bool> {
     register_store_at(store_dir, &reg_path, explicit_env)
 }
 
+pub fn list_registered_store_dirs(exclude_primary: &Path) -> Vec<PathBuf> {
+    let Some(reg_path) = default_registry_path() else {
+        return Vec::new();
+    };
+    let Ok(raw) = fs::read_to_string(&reg_path) else {
+        return Vec::new();
+    };
+    let Ok(reg) = parse_registry_bytes(&raw) else {
+        return Vec::new();
+    };
+    let primary_key = comparison_key(&normalize_store_path(exclude_primary).to_string_lossy());
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(primary_key);
+    for entry in reg.stores {
+        let p = PathBuf::from(&entry.path);
+        if !p.is_dir() {
+            continue;
+        }
+        let key = comparison_key(&normalize_store_path(&p).to_string_lossy());
+        if seen.insert(key) {
+            out.push(p);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
