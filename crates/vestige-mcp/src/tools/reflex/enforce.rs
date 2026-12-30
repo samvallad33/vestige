@@ -75,7 +75,7 @@ pub(in crate::tools::reflex) use observe::*;
 pub use offline::*;
 pub(in crate::tools::reflex) use paths::*;
 use pre_tool::pre_tool_decision;
-pub(in crate::tools::reflex) use proactive::ProactiveInjection;
+pub(in crate::tools::reflex) use proactive::{ProactiveInjection, compact_trim};
 pub(in crate::tools::reflex) use prompt_handles::*;
 use rejected::{
     active_decision_why_cached, active_decision_why_cached_with_scope, anchor_paths,

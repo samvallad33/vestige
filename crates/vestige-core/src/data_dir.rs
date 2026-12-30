@@ -13,6 +13,13 @@ pub fn legacy_default_data_dir() -> Option<PathBuf> {
 
 /// Active default data directory for the current platform.
 pub fn default_data_dir() -> Option<PathBuf> {
+    if let Some(raw) = std::env::var_os("VESTIGE_DATA_DIR") {
+        let s = raw.to_string_lossy();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
     if let Some(raw) = std::env::var_os("VESTIGE_HOME") {
         let s = raw.to_string_lossy();
         let trimmed = s.trim();
@@ -40,7 +47,8 @@ pub fn default_data_dir() -> Option<PathBuf> {
             });
         if let Some(home_dir) = home {
             let home_store = home_dir.join(".vestige").join("store");
-            if !holds_store(&legacy) && holds_store(&home_store) {
+            // Prefer ~/.vestige/store whenever a live daemon endpoint or store lives there.
+            if home_store.join(".serve.endpoint").is_file() || holds_store(&home_store) {
                 return Some(home_store);
             }
         }
@@ -53,7 +61,12 @@ pub fn default_data_dir() -> Option<PathBuf> {
 fn holds_store(dir: &Path) -> bool {
     dir.join("vestige.db").is_file()
         || (dir.join("log").is_dir()
-            && ["store.meta", ACTOR_KEY_FILE, "receipt-signing.key"]
-                .iter()
-                .any(|name| dir.join(name).is_file()))
+            && [
+                "store.meta",
+                ACTOR_KEY_FILE,
+                "receipt-signing.key",
+                "passport.key",
+            ]
+            .iter()
+            .any(|name| dir.join(name).is_file()))
 }

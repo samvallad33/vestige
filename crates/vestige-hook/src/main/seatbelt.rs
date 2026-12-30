@@ -91,6 +91,9 @@ pub(super) fn is_default_seatbelt_rule(rule_id: &str) -> bool {
             | "OP-NO-PYTHON"
             | "MEM-RULE"
             | "OP-REJECTED-ALT"
+            | "OP-CAUSAL-FIRST"
+            | "OP-WALK-REQUIRED"
+            | "OP-RESEARCH-REQUIRED"
     )
 }
 

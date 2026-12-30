@@ -49,6 +49,8 @@ mod mapping;
 mod merge;
 #[path = "strata_memory/projection.rs"]
 mod projection;
+#[path = "strata_memory/superseded_cache.rs"]
+mod superseded_cache;
 #[path = "strata_memory/receipts_runs.rs"]
 mod receipts_runs;
 pub use convert::*;
@@ -1121,12 +1123,8 @@ impl MemoryStoreSend for StrataMemory {
     }
 
     fn superseded_node_ids(&self) -> Result<HashSet<String>, StorageError> {
-        Ok(self
-            .lock()
-            .supersession_pairs()
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect())
+        let store = self.lock();
+        Ok(superseded_cache::superseded_ids_cached(&self.data_dir, &store))
     }
 
     fn get_most_connected_memory(&self) -> Result<Option<String>, StorageError> {

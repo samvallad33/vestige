@@ -27,6 +27,12 @@ pub(super) fn receipt_store() -> anyhow::Result<vestige_mcp::commit_receipt::Rec
     if vestige_mcp::attach::probe_owner_blocking(&dir).is_some() {
         return Ok(vestige_mcp::commit_receipt::ReceiptStore::Owner(dir));
     }
+    if let Some(default_dir) = vestige_core::data_dir::default_data_dir()
+        && default_dir != dir
+        && vestige_mcp::attach::probe_owner_blocking(&default_dir).is_some()
+    {
+        return Ok(vestige_mcp::commit_receipt::ReceiptStore::Owner(default_dir));
+    }
     Ok(vestige_mcp::commit_receipt::ReceiptStore::Local(
         open_storage()?,
     ))

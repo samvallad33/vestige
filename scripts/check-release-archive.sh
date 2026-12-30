@@ -6,10 +6,13 @@ case "$archive" in
   *.zip)
     if command -v unzip >/dev/null 2>&1; then
       members=$(unzip -Z1 "$archive")
+    elif command -v powershell.exe >/dev/null 2>&1; then
+      win_archive=$(cygpath -w "$archive" 2>/dev/null || printf '%s' "$archive")
+      members=$(VESTIGE_ZIP_PATH="$win_archive" powershell.exe -NoProfile -NonInteractive -Command 'Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::OpenRead($env:VESTIGE_ZIP_PATH).Entries | ForEach-Object { $_.FullName }')
     elif command -v tar >/dev/null 2>&1; then
       members=$(tar -tf "$archive")
     else
-      echo "neither unzip nor tar found to inspect $archive" >&2
+      echo "neither unzip, powershell.exe, nor tar found to inspect $archive" >&2
       exit 1
     fi
     if ! printf '%s\n' "$members" | tr -d '\r' | grep -qx 'vestige-upgrade.exe'; then
