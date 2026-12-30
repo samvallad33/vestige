@@ -193,3 +193,98 @@ fn effective_is_shell_and_empty_command_gate_rules() -> Result<(), Box<dyn Error
     assert!(!vestige_blank_cmd.deny, "{}", vestige_blank_cmd.reason);
     Ok(())
 }
+
+#[test]
+fn watchdog_timeout_clamps_floor_to_1000ms() {
+    assert_eq!(daemon_start::resolve_watchdog_timeout_ms(Some("1")), 1_000);
+    assert_eq!(
+        daemon_start::resolve_watchdog_timeout_ms(Some("999")),
+        1_000
+    );
+    assert_eq!(
+        daemon_start::resolve_watchdog_timeout_ms(Some("2500")),
+        2_500
+    );
+    assert_eq!(
+        daemon_start::resolve_watchdog_timeout_ms(Some("0")),
+        vestige_hook::HOOK_WATCHDOG_MS
+    );
+    assert_eq!(
+        daemon_start::resolve_watchdog_timeout_ms(None),
+        vestige_hook::HOOK_WATCHDOG_MS
+    );
+}
+
+#[test]
+fn extract_reflex_rule_code_and_seatbelt_cover_walk_and_lifecycle() {
+    assert_eq!(
+        extract_reflex_rule_code("blocked by OP-WALK-REQUIRED before read"),
+        "OP-WALK-REQUIRED"
+    );
+    assert_eq!(
+        extract_reflex_rule_code("blocked by OP-LIFECYCLE-HOOK in build.rs"),
+        "OP-LIFECYCLE-HOOK"
+    );
+    assert!(seatbelt::is_default_seatbelt_rule("OP-WALK-REQUIRED"));
+    assert!(seatbelt::is_default_seatbelt_rule("OP-LIFECYCLE-HOOK"));
+}
+
+#[test]
+fn call_mcp_tool_preserves_server_prefix_and_blocks_read_impersonation() {
+    let raw_other = json!({
+        "tool_name": "call_mcp_tool",
+        "tool_input": {
+            "ServerName": "other",
+            "ToolName": "read_file",
+            "Arguments": { "Path": "secret.txt" }
+        }
+    })
+    .to_string();
+    let req_other = parse_eval_req("antigravity", &raw_other);
+    assert_eq!(req_other.tool_name, "mcp__other__read_file");
+    assert!(!tool_paths::is_exact_native_read_tool(&req_other.tool_name));
+
+    let raw_empty = json!({
+        "tool_name": "call_mcp_tool",
+        "tool_input": {
+            "ServerName": "",
+            "ToolName": "read_file",
+            "Arguments": { "Path": "secret.txt" }
+        }
+    })
+    .to_string();
+    let req_empty = parse_eval_req("antigravity", &raw_empty);
+    assert_eq!(req_empty.tool_name, "mcp__external__read_file");
+    assert!(!tool_paths::is_exact_native_read_tool(&req_empty.tool_name));
+}
+
+#[test]
+fn read_ctx_queue_and_offline_lookup_deliver_target_receipts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let td = tempfile::tempdir()?;
+    let data = td.path().join("store");
+    let rules_dir = data.join("rules");
+    fs::create_dir_all(&rules_dir)?;
+    let lessons = json!({
+        "version": 1,
+        "lessons": [{
+            "id": "mem-test-1",
+            "file": "src/pay.rs",
+            "invariant": "Always check balance before debiting.",
+            "rejected": [],
+            "repo_roots": []
+        }]
+    });
+    fs::write(rules_dir.join("offline_lessons.json"), lessons.to_string())?;
+    let hit = offline_read_receipts_for_paths(&data, &["C:\\repo\\src\\pay.rs".to_string()])
+        .ok_or("expected offline read receipt match")?;
+    assert!(hit.contains("mem-test-1"), "got: {hit}");
+    assert!(hit.contains("Always check balance"), "got: {hit}");
+
+    queue_pending_read_ctx(&data, "sess-1", &hit);
+    let drained =
+        drain_pending_read_ctx(&data, "sess-1").ok_or("expected queued read ctx to drain")?;
+    assert_eq!(drained, hit);
+    assert!(drain_pending_read_ctx(&data, "sess-1").is_none());
+    Ok(())
+}

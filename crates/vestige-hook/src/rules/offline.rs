@@ -257,11 +257,7 @@ pub fn render_authoritative_rules_block(
     if sorted.is_empty() {
         return (String::new(), Vec::new());
     }
-    let is_auth = |item: &&OfflineRuleContextItem| {
-        item.tags.iter().any(|t| crate::rules::is_authority_tag(t))
-            || item.node_type.eq_ignore_ascii_case("rule")
-    };
-    sorted.sort_by(|a, b| is_auth(b).cmp(&is_auth(a)).then_with(|| a.id.cmp(&b.id)));
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
 
     let formatted: Vec<(&str, String)> = sorted
         .into_iter()

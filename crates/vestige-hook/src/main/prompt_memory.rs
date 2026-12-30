@@ -207,11 +207,7 @@ pub(super) fn render_offline_rules_fallback(
                             node_type: "rule".to_string(),
                             content: r.summary,
                             enforced: true,
-                            tags: if r.explicit_owner {
-                                vec!["owner-directive".to_string()]
-                            } else {
-                                Vec::new()
-                            },
+                            tags: Vec::new(),
                             repo_roots: Vec::new(),
                         })
                         .collect();

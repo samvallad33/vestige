@@ -128,86 +128,158 @@ pub(super) fn strict_workflow_enabled(inp: &Input) -> bool {
 static WALK_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Option<String>>>> =
     std::sync::OnceLock::new();
 
+fn collect_auto_walk_targets(inp: &Input) -> Vec<String> {
+    let mut raw_paths = extract_all_candidate_paths(&inp.file, &inp.tool_input);
+    if pairing::is_shell(&inp.tool) {
+        let (shell_targets, _) =
+            extract_shell_write_candidates_fast(&inp.command, &inp.cwd, &[], None, None);
+        for st in shell_targets {
+            if !raw_paths.iter().any(|p| p == &st) {
+                raw_paths.push(st);
+            }
+        }
+    }
+    let mut normed = Vec::new();
+    for raw_path in raw_paths {
+        let eff_cwd = target_repo_cwd(&raw_path, &inp.cwd);
+        let norm = normalize_repo_path(&raw_path, &eff_cwd);
+        if !norm.is_empty() && !normed.iter().any(|p| p == &norm) {
+            normed.push(norm);
+        }
+    }
+    normed
+}
+
+fn direct_file_receipt_summary(storage: &Storage, handle: &str, norm: &str) -> Option<String> {
+    let retired = match storage.superseded_node_ids() {
+        Ok(set) => set,
+        Err(err) => {
+            tracing::warn!(error = %err, handle = %handle, "auto-walk direct lookup failed loading superseded ids");
+            return None;
+        }
+    };
+    let mut top = Vec::new();
+    for id in storage.resolve_handle(handle).ids {
+        if retired.contains(&id) {
+            continue;
+        }
+        let Ok(Some(node)) = storage.get_node(&id) else {
+            continue;
+        };
+        if node.suppression_count > 0 || !node.is_currently_valid() {
+            continue;
+        }
+        if !matches!(
+            node.node_type.as_str(),
+            "decision" | "pattern" | "event" | "rule"
+        ) {
+            continue;
+        }
+        let clipped = compact_trim(&node.content, 140);
+        if !clipped.is_empty() {
+            top.push(format!("{}: {clipped}", node.id));
+        }
+        if top.len() >= 3 {
+            break;
+        }
+    }
+    (!top.is_empty()).then(|| format!("Vestige Auto-Walk [file:{norm}]: {}", top.join(" | ")))
+}
+
 fn attach_kernel_auto_walk(
     g: &mut Global,
     inp: &Input,
     storage: &Arc<Storage>,
     d: &mut HostDecision,
 ) {
-    if d.permission_decision.is_some()
+    if inp.no_enforce
+        || d.permission_decision.is_some()
         || d.halt_loop
         || is_vestige_tool_name(&inp.tool)
         || is_non_code_ui_tool(&inp.tool)
     {
         return;
     }
-    let Some(raw_path) = extract_all_candidate_paths(&inp.file, &inp.tool_input)
-        .into_iter()
-        .next()
-    else {
-        return;
-    };
-    let norm = normalize_repo_path(&raw_path, &inp.cwd);
-    if norm.is_empty() {
+    let targets = collect_auto_walk_targets(inp);
+    if targets.is_empty() {
         return;
     }
-    let head_seq = crate::strata_memory::head_seq(storage.as_ref()).unwrap_or(0);
-    let cache_key = format!("{head_seq}:{norm}");
+    let head_seq_opt = crate::strata_memory::head_seq(storage.as_ref());
+    let canon_dir = dunce::canonicalize(storage.data_dir())
+        .unwrap_or_else(|_| storage.data_dir().to_path_buf());
+    let scope = "user";
     let cache = WALK_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let summary = if let Ok(guard) = cache.lock()
-        && let Some(hit) = guard.get(&cache_key)
-    {
-        hit.clone()
-    } else {
-        let handle = format!("file:{norm}");
-        let args = json!({
-            "from_handle": handle,
-            "scan_limit": 25,
-            "detail_level": "brief",
-        });
-        let walk_val = match crate::tools::causal_walk::recorded_backward_walk(storage, Some(args))
-        {
-            Ok(v) => Some(v),
-            Err(err) => {
-                tracing::warn!(error = %err, handle = %handle, "kernel auto-walk failed");
-                None
-            }
+    for norm in targets {
+        let cache_key =
+            head_seq_opt.map(|seq| format!("{}:{scope}:{seq}:{norm}", canon_dir.display()));
+        let cached = match cache_key.as_ref() {
+            Some(key) => match cache.lock() {
+                Ok(guard) => guard.get(key).cloned(),
+                Err(poison) => poison.into_inner().get(key).cloned(),
+            },
+            None => None,
         };
-        let computed = walk_val.and_then(|val| {
-            let causes = val.get("causes").and_then(Value::as_array)?;
-            if causes.is_empty() {
-                return None;
+        let summary = if let Some(hit) = cached {
+            hit
+        } else {
+            let handle = format!("file:{norm}");
+            let args = json!({
+                "from_handle": handle,
+                "scan_limit": 25,
+                "detail_level": "brief",
+            });
+            let walk_res = crate::tools::causal_walk::recorded_backward_walk(storage, Some(args));
+            let (computed, should_cache) = match walk_res {
+                Ok(val) => {
+                    let from_walk = val
+                        .get("causes")
+                        .and_then(Value::as_array)
+                        .filter(|causes| !causes.is_empty())
+                        .and_then(|causes| {
+                            let top: Vec<String> = causes
+                                .iter()
+                                .take(3)
+                                .filter_map(|c| {
+                                    let id = c.get("id").and_then(Value::as_str).unwrap_or("?");
+                                    let text = c
+                                        .get("summary")
+                                        .or_else(|| c.get("content"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let clipped = compact_trim(text, 140);
+                                    (!clipped.is_empty()).then(|| format!("{id}: {clipped}"))
+                                })
+                                .collect();
+                            (!top.is_empty()).then(|| {
+                                format!("Vestige Auto-Walk [file:{norm}]: {}", top.join(" | "))
+                            })
+                        });
+                    let resolved = from_walk
+                        .or_else(|| direct_file_receipt_summary(storage.as_ref(), &handle, &norm));
+                    (resolved, true)
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, handle = %handle, "kernel auto-walk failed");
+                    (None, false)
+                }
+            };
+            if should_cache
+                && let Some(key) = cache_key
+                && let Ok(mut guard) = cache.lock()
+            {
+                if guard.len() > 256 {
+                    guard.clear();
+                }
+                guard.insert(key, computed.clone());
             }
-            let top: Vec<String> = causes
-                .iter()
-                .take(3)
-                .filter_map(|c| {
-                    let id = c.get("id").and_then(Value::as_str).unwrap_or("?");
-                    let text = c
-                        .get("summary")
-                        .or_else(|| c.get("content"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let clipped = compact_trim(text, 140);
-                    (!clipped.is_empty()).then(|| format!("{id}: {clipped}"))
-                })
-                .collect();
-            (!top.is_empty())
-                .then(|| format!("Vestige Auto-Walk [file:{norm}]: {}", top.join(" | ")))
-        });
-        if let Ok(mut guard) = cache.lock() {
-            if guard.len() > 256 {
-                guard.clear();
-            }
-            guard.insert(cache_key, computed.clone());
+            computed
+        };
+        if let Some(line) = summary {
+            let s = g.session(&inp.session);
+            push_unique(&mut s.ledger.walked_targets, &norm);
+            s.ledger.causal_walk_satisfied_this_turn = true;
+            d.rewrite_notes.push(line);
         }
-        computed
-    };
-    let s = g.session(&inp.session);
-    push_unique(&mut s.ledger.walked_targets, &norm);
-    if let Some(line) = summary {
-        s.ledger.causal_walk_satisfied_this_turn = true;
-        d.rewrite_notes.push(line);
     }
 }
 
@@ -292,11 +364,7 @@ pub(super) fn cmd_rule_deny_reason(g: &Global, inp: &Input, storage: &Storage) -
                 && node.suppression_count == 0
                 && node.is_currently_valid()
             {
-                let is_authority = node.node_type == "rule"
-                    || node
-                        .tags
-                        .iter()
-                        .any(|t| t == "owner-directive" || t == "pinned");
+                let is_authority = node.node_type == "rule";
                 let lower = node.content.to_ascii_lowercase();
                 let is_prohibition = [
                     "never ",
@@ -329,4 +397,102 @@ pub(super) fn cmd_rule_deny_reason(g: &Global, inp: &Input, storage: &Storage) -
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_input(tool: &str, file: &str, command: &str, cwd: &str, tool_input: Value) -> Input {
+        Input {
+            event: "PreToolUse".into(),
+            session: "s-fence-autowalk".into(),
+            host: "claude-code".into(),
+            tool: tool.into(),
+            file: file.into(),
+            command: command.into(),
+            cwd: cwd.into(),
+            tool_input,
+            ..Input::default()
+        }
+    }
+
+    #[test]
+    fn auto_walk_respects_no_enforce_walks_all_and_skips_empty()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let td = tempfile::tempdir()?;
+        let store_dir = td.path().join("store");
+        let repo_dir = td.path().join("repo");
+        std::fs::create_dir_all(repo_dir.join(".git"))?;
+        std::fs::create_dir_all(repo_dir.join("src"))?;
+        let storage = crate::strata_memory::open(&store_dir)?;
+        let _d1 = storage.ingest(vestige_core::IngestInput {
+            node_type: "decision".into(),
+            content: "Keep alpha invariant intact.".into(),
+            tags: vec!["file:src/alpha.rs".into()],
+            ..vestige_core::IngestInput::default()
+        })?;
+        let _d2 = storage.ingest(vestige_core::IngestInput {
+            node_type: "decision".into(),
+            content: "Keep beta invariant intact.".into(),
+            tags: vec!["file:src/beta.rs".into()],
+            ..vestige_core::IngestInput::default()
+        })?;
+        let mut g = Global {
+            dir: store_dir.join("reflex"),
+            p: Persisted::default(),
+            sessions: HashMap::new(),
+            in_flight: Vec::new(),
+            dirty: false,
+            last_persist: 0,
+            last_heartbeat: 0,
+            bg_running: false,
+        };
+        let cwd = repo_dir.to_string_lossy().to_string();
+
+        // 1. no_enforce must not mutate ledger or inject notes.
+        let mut no_enf_inp = mk_input("Read", "src/alpha.rs", "", &cwd, json!({}));
+        no_enf_inp.no_enforce = true;
+        let mut d = HostDecision::default();
+        attach_kernel_auto_walk(&mut g, &no_enf_inp, &storage, &mut d);
+        assert!(d.rewrite_notes.is_empty());
+        assert!(
+            g.sessions
+                .get("s-fence-autowalk")
+                .is_none_or(|s| s.ledger.walked_targets.is_empty())
+        );
+
+        // 2. Empty walk must not mark walked_targets.
+        let empty_inp = mk_input("Read", "src/no_history.rs", "", &cwd, json!({}));
+        let mut d_empty = HostDecision::default();
+        attach_kernel_auto_walk(&mut g, &empty_inp, &storage, &mut d_empty);
+        assert!(d_empty.rewrite_notes.is_empty());
+        assert!(
+            g.sessions
+                .get("s-fence-autowalk")
+                .is_none_or(|s| s.ledger.walked_targets.is_empty())
+        );
+
+        // 3. Multi-file input walks every target (not just the first).
+        let multi_inp = mk_input(
+            "Edit",
+            "",
+            "",
+            &cwd,
+            json!({ "files": ["src/alpha.rs", "src/beta.rs"] }),
+        );
+        let mut d_multi = HostDecision::default();
+        attach_kernel_auto_walk(&mut g, &multi_inp, &storage, &mut d_multi);
+        let walked = &g.session("s-fence-autowalk").ledger.walked_targets;
+        assert!(walked.iter().any(|p| p == "src/alpha.rs"));
+        assert!(walked.iter().any(|p| p == "src/beta.rs"));
+        assert_eq!(d_multi.rewrite_notes.len(), 2);
+
+        // 4. Shell write target is walked too.
+        let sh_inp = mk_input("Bash", "", "echo x > src/alpha.rs", &cwd, json!({}));
+        let mut d_sh = HostDecision::default();
+        attach_kernel_auto_walk(&mut g, &sh_inp, &storage, &mut d_sh);
+        assert!(!d_sh.rewrite_notes.is_empty());
+        Ok(())
+    }
 }

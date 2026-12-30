@@ -143,17 +143,15 @@ pub(super) fn hook_script(kind: &str, exe: &Path, data_dir: Option<&Path>) -> St
         .to_string()
         .replace('\\', "/")
         .replace('\'', "'\\''");
-    let default_dir = vestige_core::data_dir::default_data_dir();
-    let pinned_dir = data_dir.filter(|d| default_dir.as_deref() != Some(*d));
-    let data_dir_line = pinned_dir.map_or_default(|d| {
+    let data_dir_line = data_dir.map_or_default(|d| {
         let escaped = d
             .display()
             .to_string()
             .replace('\\', "/")
             .replace('\'', "'\\''");
-        format!("VESTIGE_HOOK_DATA_DIR=\"${{VESTIGE_DATA_DIR:-{escaped}}}\"\n")
+        format!("VESTIGE_HOOK_DATA_DIR='{escaped}'\n")
     });
-    let data_dir_flag = if pinned_dir.is_some() {
+    let data_dir_flag = if data_dir.is_some() {
         " --data-dir \"$VESTIGE_HOOK_DATA_DIR\""
     } else {
         ""
@@ -248,4 +246,30 @@ pub fn install_git_hooks_for_data_dir(
         done.push(format!("{} installed", path.display()));
     }
     Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_script_hard_pins_data_dir_without_env_override() {
+        let exe = Path::new(r"C:\Users\Sam\.cargo\bin\vestige.exe");
+        let default_dir = vestige_core::data_dir::default_data_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Users\Sam\.vestige\store"));
+        let script = hook_script("post-commit", exe, Some(&default_dir));
+        let expected_dir = default_dir.display().to_string().replace('\\', "/");
+        assert!(
+            script.contains(&format!("VESTIGE_HOOK_DATA_DIR='{expected_dir}'")),
+            "expected hard-pinned VESTIGE_HOOK_DATA_DIR, got:\n{script}"
+        );
+        assert!(
+            script.contains(" --data-dir \"$VESTIGE_HOOK_DATA_DIR\""),
+            "expected unconditional --data-dir flag, got:\n{script}"
+        );
+        assert!(
+            !script.contains("VESTIGE_DATA_DIR:-"),
+            "must not allow VESTIGE_DATA_DIR env fallback, got:\n{script}"
+        );
+    }
 }

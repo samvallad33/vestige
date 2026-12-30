@@ -93,6 +93,7 @@ pub(super) fn is_default_seatbelt_rule(rule_id: &str) -> bool {
             | "OP-REJECTED-ALT"
             | "OP-CAUSAL-FIRST"
             | "OP-WALK-REQUIRED"
+            | "OP-LIFECYCLE-HOOK"
             | "OP-RESEARCH-REQUIRED"
     )
 }

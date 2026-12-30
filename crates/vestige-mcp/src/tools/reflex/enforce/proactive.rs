@@ -6,7 +6,7 @@
 
 use super::*;
 
-const MAX_PROACTIVE_LINES: usize = 3;
+const MAX_PROACTIVE_LINES: usize = 6;
 const MAX_REJECTED_SHOWN: usize = 3;
 const MAX_INVARIANT_CHARS: usize = 220;
 const MAX_REJECTED_CHARS: usize = 140;
@@ -131,11 +131,7 @@ fn classify_node(
         return None;
     }
 
-    let is_standing_authority = node.node_type == "rule"
-        || node
-            .tags
-            .iter()
-            .any(|t| matches!(t.as_str(), "owner-directive" | "pinned"));
+    let is_standing_authority = node.node_type == "rule";
     let is_lesson = node
         .tags
         .iter()
@@ -149,7 +145,7 @@ fn classify_node(
         } else {
             "lesson"
         };
-        let prio = if is_standing_authority { 0 } else { 2 };
+        let prio = 2;
         let summary = format!("Vestige Reflex: [{display_handle}] ({}) {snippet}", node.id);
         return Some((
             prio,
@@ -280,54 +276,6 @@ pub(super) fn proactive_handle_lines(
         }
     }
 
-    // Standing owner/hardware constraints: fire even when the prompt names no `file:` handle,
-    // scoped to the active git root while preserving global directives without a `git-root:` tag.
-    let active_git_root = find_git_root_for(&inp.cwd);
-    let retired = match storage.superseded_node_ids() {
-        Ok(set) => set,
-        Err(err) => {
-            tracing::warn!(error = %err, "proactive standing lookup failed loading superseded ids");
-            HashSet::new()
-        }
-    };
-    for standing_tag in ["owner-directive", "pinned"] {
-        for id in storage.resolve_handle(standing_tag).ids {
-            if retired.contains(&id) || held.contains(&id) || !seen_ids.insert(id.clone()) {
-                continue;
-            }
-            let Ok(Some(node)) = storage.get_node(&id) else {
-                continue;
-            };
-            if node.suppression_count > 0 || !node.is_currently_valid() {
-                continue;
-            }
-            if let Some(ref root) = active_git_root {
-                let mut has_git_root_tag = false;
-                let mut matches_root = false;
-                for tag in &node.tags {
-                    if let Some(tr) = tag.strip_prefix("git-root:") {
-                        has_git_root_tag = true;
-                        let norm_tr = tr.replace('\\', "/");
-                        if norm_tr
-                            .trim_end_matches('/')
-                            .eq_ignore_ascii_case(root.trim_end_matches('/'))
-                        {
-                            matches_root = true;
-                            break;
-                        }
-                    }
-                }
-                if has_git_root_tag && !matches_root {
-                    continue;
-                }
-            }
-            if let Some(entry) = classify_node(&node, standing_tag, false, now_ts) {
-                candidates.push(entry);
-            }
-        }
-    }
-
-    // Proactive RSB surface: inject top RSB-boosted causes even without a `file:` handle.
     let mut rsb_receipts = match storage.salience_receipts() {
         Ok(v) => v,
         Err(err) => {
@@ -338,45 +286,6 @@ pub(super) fn proactive_handle_lines(
     rsb_receipts.sort_by_key(|r| {
         std::cmp::Reverse(r.get("timestamp_ms").and_then(Value::as_i64).unwrap_or(0))
     });
-    for r in &rsb_receipts {
-        let (Some(new_q), Some(old_q)) = (
-            r.get("new_stability_q").and_then(Value::as_i64),
-            r.get("old_stability_q").and_then(Value::as_i64),
-        ) else {
-            continue;
-        };
-        if new_q <= old_q {
-            continue;
-        }
-        let Some(id) = r.get("memory_id").and_then(Value::as_str) else {
-            continue;
-        };
-        if retired.contains(id) || held.contains(id) || !seen_ids.insert(id.to_string()) {
-            continue;
-        }
-        let Ok(Some(node)) = storage.get_node(id) else {
-            continue;
-        };
-        if node.suppression_count > 0 || !node.is_currently_valid() {
-            continue;
-        }
-        let snippet = compact_trim(&node.content, MAX_SNIPPET_CHARS);
-        let reason = compact_trim(r.get("reason").and_then(Value::as_str).unwrap_or(""), 120);
-        candidates.push((
-            0,
-            ProactiveInjection {
-                handle: "rsb-cause".to_string(),
-                memory_id: node.id.clone(),
-                kind: "rsb_boosted".to_string(),
-                invariant: snippet.clone(),
-                rejected_alternatives: Vec::new(),
-                summary: format!(
-                    "Vestige Reflex [RSB] ({}): {snippet} (boosted: {reason})",
-                    node.id
-                ),
-            },
-        ));
-    }
 
     candidates.sort_by_key(|(prio, _)| *prio);
     candidates.truncate(MAX_PROACTIVE_LINES);

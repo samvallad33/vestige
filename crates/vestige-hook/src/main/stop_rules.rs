@@ -350,6 +350,8 @@ pub(super) fn extract_reflex_rule_code(reason: &str) -> String {
         "OP-REJECTED-ALT",
         "ANTI-SPIRAL",
         "OP-CAUSAL-FIRST",
+        "OP-WALK-REQUIRED",
+        "OP-LIFECYCLE-HOOK",
         "OP-RESEARCH-REQUIRED",
         "OP-SUBAGENT-LIMIT",
         "OP-RULES-CORRUPT",

@@ -227,6 +227,9 @@ pub(super) fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, 
             }
         }
         _ => {
+            for note in &s.notes {
+                lines.push((note.clone(), Some(format!("{NOTE_MARK}{note}"))));
+            }
             for n in s.stops.iter().filter(|n| !s.told.contains(&n.d16)) {
                 lines.push((stop_line(n), Some(n.d16.clone())));
             }
@@ -237,8 +240,13 @@ pub(super) fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, 
             lines.push((line, Some(format!("{STALE_MARK}{old}"))));
         }
     }
-    for note in &s.notes {
-        lines.push((note.clone(), Some(format!("{NOTE_MARK}{note}"))));
+    if matches!(
+        inp.event.as_str(),
+        "PreCompact" | "SessionStart" | "SubagentStart"
+    ) {
+        for note in &s.notes {
+            lines.push((note.clone(), Some(format!("{NOTE_MARK}{note}"))));
+        }
     }
     let passport_reserve = passport_tail.as_ref().map_or(0, |(p, _)| p.len() + 1);
     let body_cap = cap.saturating_sub(passport_reserve);
