@@ -260,6 +260,7 @@ pub(super) fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
         )
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string),
+        strict_profile: false,
     }
 }
 

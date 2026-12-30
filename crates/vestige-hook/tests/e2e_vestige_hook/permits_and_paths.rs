@@ -303,9 +303,10 @@ fn adversarial_p0_bypasses_and_referee_path_locks_are_physically_blocked() {
             "session_id": "adv-referee"
         })
         .to_string();
-        let r_ref = run_hook(
+        let r_ref = run_hook_with_env(
             env_dir.path(),
             &["gate", "--source", "claude"],
+            &[("VESTIGE_STRICT", "1")],
             Some(&p_ref),
         );
         assert_eq!(
@@ -388,13 +389,19 @@ fn help_exits_zero_and_malformed_stdin_windsurf_and_passport_revocation_enforce_
 
     // 2. Empty, truncated, or non-object stdin JSON fails closed (exit 2 on gate, deny on dispatch).
     for bad in ["", "   ", "{truncated", "[]", "\"str\""] {
-        let g = run_hook(env_dir.path(), &["gate", "--source", "claude"], Some(bad));
+        let g = run_hook_with_env(
+            env_dir.path(),
+            &["gate", "--source", "claude"],
+            &[("VESTIGE_STRICT", "1")],
+            Some(bad),
+        );
         assert_eq!(g.status.code(), Some(2), "gate must fail closed on {bad:?}");
         assert!(String::from_utf8_lossy(&g.stderr).contains("OP-PARSE-FAIL"));
 
-        let d = run_hook(
+        let d = run_hook_with_env(
             env_dir.path(),
-            &["dispatch", "claude", "PreToolUse"],
+            &["dispatch", "claude", "PreToolUse", "--strict"],
+            &[],
             Some(bad),
         );
         assert_eq!(d.status.code(), Some(0));

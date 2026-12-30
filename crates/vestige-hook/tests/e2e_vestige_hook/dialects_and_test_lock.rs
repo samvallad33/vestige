@@ -143,9 +143,10 @@ fn e2e_referee_test_lock_test_integrity_no_exemption_and_posttool_completed_tool
     fs::write(repo_dir.join(".vestige/policy.toml"), "test_lock = true\n").expect("write policy");
 
     let run_gate_json = |payload: Value| {
-        run_hook(
+        run_hook_with_env(
             dir.path(),
             &["gate", "--source", "claude", "--no-receipt"],
+            &[("VESTIGE_STRICT", "1")],
             Some(&payload.to_string()),
         )
     };

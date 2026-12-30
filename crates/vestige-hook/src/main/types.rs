@@ -78,6 +78,7 @@ pub(super) struct EvalReq {
     pub(super) completed_tools: Vec<String>,
     pub(super) passport_token: Option<String>,
     pub(super) agent_id: Option<String>,
+    pub(super) strict_profile: bool,
 }
 
 impl EvalReq {

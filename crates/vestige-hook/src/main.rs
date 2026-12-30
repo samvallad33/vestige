@@ -74,6 +74,8 @@ mod readonly;
 mod readonly_inline;
 #[path = "main/receipts.rs"]
 mod receipts;
+#[path = "main/seatbelt.rs"]
+mod seatbelt;
 #[path = "main/secrets_pipes.rs"]
 mod secrets_pipes;
 #[path = "main/security_downgrade.rs"]
@@ -124,7 +126,8 @@ use gate_cli::{
     run_gate_cmd, run_rules_cmd, run_verify_gpu_cmd,
 };
 use git_hygiene::{
-    check_git_hygiene, is_dry_run_arg, is_local_docker_registry_target, unwrap_js_package_runner,
+    check_git_hygiene_with_profile, is_dry_run_arg, is_local_docker_registry_target,
+    unwrap_js_package_runner,
 };
 use heredoc::{consume_heredocs, decode_ansi_c_escape};
 use infra_supply::{
@@ -153,8 +156,8 @@ use prompt_memory::{
     resolve_extra_rule_dirs_from, stop_block_counter_path, try_daemon_prompt_memory,
 };
 use protected_paths::{
-    check_protected_attach_token_shell, cwd_is_vestige_referee_workspace,
-    has_unquoted_file_redirect_target, is_protected_attach_token_path, is_protected_kernel_path,
+    check_protected_attach_token_shell, has_unquoted_file_redirect_target,
+    is_protected_attach_token_path, is_protected_kernel_path,
     is_protected_kernel_path_with_context, is_sensitive_secret_path, looks_like_protected_glob,
     looks_like_secret_dotfile_glob,
 };
@@ -164,8 +167,8 @@ use readonly::{
     strip_shell_comment_for_dialect,
 };
 use readonly_inline::{
-    all_delete_targets_safe, collect_safe_literal_var_bindings, has_valid_pem_private_key_body,
-    is_ident_byte, is_strictly_readonly_inline_script,
+    all_delete_targets_safe_with_profile, collect_safe_literal_var_bindings,
+    has_valid_pem_private_key_body, is_ident_byte, is_strictly_readonly_inline_script,
 };
 use receipts::{
     append_receipt, append_receipt_logged, compute_action_digest, ct_eq_hex_digest,
@@ -181,11 +184,11 @@ use segments::{
 };
 use stdin_scripts::extract_stdin_script_fragments;
 use stop_rules::{
-    check_stop_compiled_rules, emit_dispatch_stop_block_with_sys, extract_reflex_rule_code,
-    format_dispatch_deny, format_stop_stderr, full_offline_rule_text, has_active_stop_output_rules,
-    has_pending_post_spool, maybe_run_stop_ablate, record_ablate_post_tool_use_with_input,
-    replay_pending_post_spool_with_timeout, sanitize_tool_input_for_ipc, spool_pending_post,
-    trim_ipc_field_str,
+    check_stop_compiled_rules_with_profile, emit_dispatch_stop_block_with_sys,
+    extract_reflex_rule_code, format_dispatch_deny, format_stop_stderr, full_offline_rule_text,
+    has_active_stop_output_rules, has_pending_post_spool, maybe_run_stop_ablate,
+    record_ablate_post_tool_use_with_input, replay_pending_post_spool_with_timeout,
+    sanitize_tool_input_for_ipc, spool_pending_post, trim_ipc_field_str,
 };
 use tamper_lessons::{check_offline_lessons, check_vestige_cli_tamper};
 use test_integrity::check_write_ironclad;
@@ -230,10 +233,16 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
 
 /// `home` holds the store registry.
 fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
+    let strict_profile =
+        req.strict_profile || seatbelt::strict_profile_from_env_or_cwd(req.cwd.as_deref());
+    let verdict = evaluate_gate_with_home_inner(req, home, strict_profile);
+    seatbelt::demote_non_seatbelt_verdict(verdict, strict_profile)
+}
+
+fn evaluate_gate_with_home_inner(req: &EvalReq, home: &Path, strict_profile: bool) -> EvalVerdict {
     let started = Instant::now();
     let elapsed_us = || u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let strict_ci_referee =
-        req.has_active_subagent_passport() || cwd_is_vestige_referee_workspace(req.cwd.as_deref());
+    let strict_ci_referee = strict_profile;
 
     if req.tool_name.trim().is_empty() {
         return deny_verdict(
@@ -818,7 +827,10 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
 
         for (rule, hit) in [
             ("OP-002", check_sed_exec_flag(&segs)),
-            ("OP-004", check_git_hygiene(&segs)),
+            (
+                "OP-004",
+                check_git_hygiene_with_profile(&segs, strict_profile),
+            ),
             ("OP-005", check_vestige_cli_tamper(&segs)),
             ("OP-005", check_protected_attach_token_shell(&segs)),
             ("OP-CLOUD-INFRA", check_cloud_infra_destruction(&segs)),
@@ -834,7 +846,11 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
             no_tmp::check_no_tmp_shell(&segs),
             anti_fake_green::check_anti_fake_green_shell(&segs, repo_test_lock),
             supply_smuggle::check_supply_smuggle_shell(&segs),
-            git_discipline::check_git_discipline_shell(&segs, req.cwd.as_deref()),
+            git_discipline::check_git_discipline_shell_with_profile(
+                &segs,
+                req.cwd.as_deref(),
+                strict_profile,
+            ),
             anti_persist::check_anti_persist_shell(&segs),
             security_downgrade::check_security_downgrade_shell(&segs),
             prod_blast::check_prod_blast_shell(&segs, &heredocs.all, req.cwd.as_deref()),
@@ -1181,7 +1197,15 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
             let rec_del = (seg.exe == "rm" && rm_has_recursive_and_force(&seg.args))
                 || (matches!(seg.exe.as_str(), "remove-item" | "ri") && sl.contains("-recurse"))
                 || (matches!(seg.exe.as_str(), "rmdir" | "rd") && sl.contains("/s"));
-            if rec_del && !all_delete_targets_safe(&seg.args, req.cwd.as_deref(), &var_bindings) {
+            if rec_del
+                && !all_delete_targets_safe_with_profile(
+                    &seg.args,
+                    req.cwd.as_deref(),
+                    &var_bindings,
+                    req.data_dir.as_deref(),
+                    strict_profile,
+                )
+            {
                 return deny_verdict(
                     started,
                     "OP-008",
@@ -1351,7 +1375,7 @@ fn run_dispatch_cmd(args: &[String]) {
         .any(|a| matches!(a.as_str(), "--help" | "-h"))
     {
         println!(
-            "Usage: vestige-hook dispatch <runtime> <event> [--data-dir <dir>] [--mode enforce|shadow] [--with-reflex] [--no-enforce] [--no-receipt]"
+            "Usage: vestige-hook dispatch <runtime> <event> [--data-dir <dir>] [--mode enforce|shadow] [--with-reflex] [--strict] [--no-enforce] [--no-receipt]"
         );
         return;
     }
@@ -1406,7 +1430,7 @@ fn run_dispatch_cmd(args: &[String]) {
             skip_next = true;
         } else if !matches!(
             a.as_str(),
-            "--no-receipt" | "--with-reflex" | "--no-enforce"
+            "--no-receipt" | "--with-reflex" | "--no-enforce" | "--strict"
         ) {
             eprintln!("OP-PARSE-FAIL: unknown vestige-hook dispatch flag `{a}`");
             std::process::exit(2);
@@ -1436,8 +1460,13 @@ fn run_dispatch_cmd(args: &[String]) {
     );
     let is_stop_or_subagent_stop =
         is_stop || matches!(ev_lower.as_str(), "subagentstop" | "subagent_stop");
+    let strict_cli_or_env = args.iter().any(|a| a == "--strict") || seatbelt::strict_env_enabled();
     let emit_parse_fail = |err_msg: &str| {
         if mode == HookMode::Shadow {
+            return;
+        }
+        if !strict_cli_or_env {
+            eprintln!("Vestige warning (OP-PARSE-FAIL; pass --strict to fail closed): {err_msg}");
             return;
         }
         emit_dispatch_output(if is_stop_or_subagent_stop {
@@ -1464,6 +1493,9 @@ fn run_dispatch_cmd(args: &[String]) {
     };
 
     let mut req = parse_eval_req(runtime, &raw);
+    let strict_profile =
+        strict_cli_or_env || seatbelt::strict_policy_file_enabled(req.cwd.as_deref());
+    req.strict_profile = strict_profile;
     if !explicit_cli_mode && req.has_active_subagent_passport() {
         mode = HookMode::Enforce;
         no_enforce = args.iter().any(|a| a == "--no-enforce");
@@ -1735,7 +1767,8 @@ fn run_dispatch_cmd(args: &[String]) {
                 TranscriptReadOutcome::Found(msg) => msg,
                 TranscriptReadOutcome::ReadError { path, reason } => {
                     let relax_fc = std::env::var("VESTIGE_RELAX_FAIL_CLOSED").as_deref() == Ok("1");
-                    if !no_enforce
+                    if strict_profile
+                        && !no_enforce
                         && !relax_fc
                         && has_active_stop_output_rules(&data_dir).unwrap_or(true)
                     {
@@ -1748,6 +1781,9 @@ fn run_dispatch_cmd(args: &[String]) {
                         emit_dispatch_stop_block_with_sys(&rt_lower, &block_msg, Some(&sys_msg));
                         return;
                     }
+                    eprintln!(
+                        "Vestige warning (OP-STOP-UNREADABLE; pass --strict to block): `{path}` ({reason})"
+                    );
                     String::new()
                 }
                 TranscriptReadOutcome::NoPath | TranscriptReadOutcome::NoText => String::new(),
@@ -1755,9 +1791,12 @@ fn run_dispatch_cmd(args: &[String]) {
         } else {
             String::new()
         };
-        if let Some((reason, verdict)) =
-            check_stop_compiled_rules(&data_dir, &session_id, &stop_msg)
-        {
+        if let Some((reason, verdict)) = check_stop_compiled_rules_with_profile(
+            &data_dir,
+            &session_id,
+            &stop_msg,
+            strict_profile,
+        ) {
             if write_receipt {
                 req.event = "Stop".into();
                 req.tool_name = "Stop".into();
@@ -1784,7 +1823,7 @@ fn run_dispatch_cmd(args: &[String]) {
         }
         if with_reflex {
             if session_id.trim().is_empty() {
-                if !no_enforce {
+                if strict_profile && !no_enforce {
                     emit_dispatch_output(format_dispatch_stop_block(
                         &rt_lower,
                         "Vestige gate (OP-FAIL-CLOSED): Reflex server unreachable on Stop; blocked fail-closed.",
@@ -1845,7 +1884,7 @@ fn run_dispatch_cmd(args: &[String]) {
                         eprintln!("vestige-hook: failed writing stop spool streak: {err}");
                     }
                     let relax_fc = std::env::var("VESTIGE_RELAX_FAIL_CLOSED").as_deref() == Ok("1");
-                    if !no_enforce && !relax_fc && streak < 2 {
+                    if strict_profile && !no_enforce && !relax_fc && streak < 2 {
                         emit_dispatch_output(format_dispatch_stop_block(
                             &rt_lower,
                             &format!("Vestige gate (OP-FAIL-CLOSED): {replay_err}"),
@@ -1986,7 +2025,7 @@ fn run_dispatch_cmd(args: &[String]) {
                     return;
                 }
                 DaemonRpcResult::Timeout(msg) => {
-                    if !no_enforce {
+                    if strict_profile && !no_enforce {
                         exit_fail_closed(
                             &rt_lower,
                             true,
@@ -1994,13 +2033,19 @@ fn run_dispatch_cmd(args: &[String]) {
                                 "Vestige gate (OP-HOOK-TIMEOUT): Reflex server timed out on Stop ({msg}); blocked fail-closed."
                             ),
                         );
+                    } else if !no_enforce {
+                        eprintln!(
+                            "Vestige warning (OP-HOOK-TIMEOUT on Stop; pass --strict to fail closed): {msg}"
+                        );
                     }
-                    if let Some(out) = attach_system_message_for_dialect(
-                        &rt_lower,
-                        "Stop",
-                        None,
-                        Some(ENFORCEMENT_OFF_MSG),
-                    ) {
+                    if no_enforce
+                        && let Some(out) = attach_system_message_for_dialect(
+                            &rt_lower,
+                            "Stop",
+                            None,
+                            Some(ENFORCEMENT_OFF_MSG),
+                        )
+                    {
                         emit_dispatch_output((0, Some(out), None));
                     }
                     return;
@@ -2017,11 +2062,15 @@ fn run_dispatch_cmd(args: &[String]) {
                         ) {
                             emit_dispatch_output((0, Some(out), None));
                         }
-                    } else {
+                    } else if strict_profile {
                         emit_dispatch_output(format_dispatch_stop_block(
                             &rt_lower,
                             "Vestige gate (OP-FAIL-CLOSED): Reflex server unreachable on Stop; blocked fail-closed.",
                         ));
+                    } else {
+                        eprintln!(
+                            "Vestige warning (OP-FAIL-CLOSED on Stop; pass --strict to fail closed): Reflex server unreachable."
+                        );
                     }
                     return;
                 }
@@ -2248,7 +2297,10 @@ fn run_dispatch_cmd(args: &[String]) {
                 match read_transcript_last_assistant_message_detailed(tp) {
                     TranscriptReadOutcome::Found(msg) => msg,
                     TranscriptReadOutcome::ReadError { path, reason } => {
-                        if !no_enforce && has_active_stop_output_rules(&data_dir).unwrap_or(true) {
+                        if strict_profile
+                            && !no_enforce
+                            && has_active_stop_output_rules(&data_dir).unwrap_or(true)
+                        {
                             let block_msg = format!(
                                 "Vestige gate (OP-STOP-UNREADABLE): could not read transcript `{path}` ({reason}). Cannot verify SubagentStop output rules safely."
                             );
@@ -2262,6 +2314,9 @@ fn run_dispatch_cmd(args: &[String]) {
                             );
                             return;
                         }
+                        eprintln!(
+                            "Vestige warning (OP-STOP-UNREADABLE on SubagentStop; pass --strict to block): `{path}` ({reason})"
+                        );
                         String::new()
                     }
                     TranscriptReadOutcome::NoPath | TranscriptReadOutcome::NoText => String::new(),
@@ -2269,9 +2324,12 @@ fn run_dispatch_cmd(args: &[String]) {
             } else {
                 String::new()
             };
-            if let Some((reason, verdict)) =
-                check_stop_compiled_rules(&data_dir, &session_id, &stop_msg)
-            {
+            if let Some((reason, verdict)) = check_stop_compiled_rules_with_profile(
+                &data_dir,
+                &session_id,
+                &stop_msg,
+                strict_profile,
+            ) {
                 if write_receipt {
                     req.event = "SubagentStop".into();
                     req.tool_name = "SubagentStop".into();
@@ -2298,7 +2356,7 @@ fn run_dispatch_cmd(args: &[String]) {
             }
             if with_reflex {
                 if session_id.trim().is_empty() {
-                    if !no_enforce {
+                    if strict_profile && !no_enforce {
                         emit_dispatch_output(format_dispatch_stop_block(
                             &rt_lower,
                             "Vestige gate (OP-FAIL-CLOSED): Reflex server unreachable on SubagentStop; blocked fail-closed.",
@@ -2336,7 +2394,7 @@ fn run_dispatch_cmd(args: &[String]) {
                     if let Err(replay_err) = replay_res {
                         let relax_fc =
                             std::env::var("VESTIGE_RELAX_FAIL_CLOSED").as_deref() == Ok("1");
-                        if !no_enforce && !relax_fc {
+                        if strict_profile && !no_enforce && !relax_fc {
                             emit_dispatch_output(format_dispatch_stop_block(
                                 &rt_lower,
                                 &format!("Vestige gate (OP-FAIL-CLOSED): {replay_err}"),
@@ -2417,7 +2475,7 @@ fn run_dispatch_cmd(args: &[String]) {
                         }
                     }
                     DaemonRpcResult::Timeout(msg) => {
-                        if !no_enforce {
+                        if strict_profile && !no_enforce {
                             exit_fail_closed(
                                 &rt_lower,
                                 true,
@@ -2425,16 +2483,24 @@ fn run_dispatch_cmd(args: &[String]) {
                                     "Vestige gate (OP-HOOK-TIMEOUT): Reflex server timed out on SubagentStop ({msg}); blocked fail-closed."
                                 ),
                             );
+                        } else if !no_enforce {
+                            eprintln!(
+                                "Vestige warning (OP-HOOK-TIMEOUT on SubagentStop; pass --strict to fail closed): {msg}"
+                            );
                         }
                     }
                     DaemonRpcResult::Unreachable(_)
                     | DaemonRpcResult::ErrorReply(_)
                     | DaemonRpcResult::BadReply(_) => {
-                        if !no_enforce {
+                        if strict_profile && !no_enforce {
                             emit_dispatch_output(format_dispatch_stop_block(
                                 &rt_lower,
                                 "Vestige gate (OP-FAIL-CLOSED): Reflex server unreachable on SubagentStop; blocked fail-closed.",
                             ));
+                        } else if !no_enforce {
+                            eprintln!(
+                                "Vestige warning (OP-FAIL-CLOSED on SubagentStop; pass --strict to fail closed): Reflex server unreachable."
+                            );
                         }
                     }
                 }
@@ -2826,7 +2892,14 @@ fn run_dispatch_cmd(args: &[String]) {
                     gate_latency_us,
                     stop_receipt.as_ref(),
                 );
-                if no_enforce {
+                if no_enforce
+                    || (!strict_profile && !seatbelt::is_default_seatbelt_rule(&rule_code))
+                {
+                    if !no_enforce {
+                        eprintln!(
+                            "Vestige warning ({rule_code}; pass --strict or set VESTIGE_STRICT=1 to hard-block): {reason}"
+                        );
+                    }
                     emit_dispatch_allow(&rt_lower, None);
                 } else {
                     emit_dispatch_output(format_dispatch_pretool_deny(
@@ -2835,7 +2908,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 }
             }
             ReflexPreToolVerdict::CouldNotCheck { reason, is_timeout } => {
-                let strict_fc = std::env::var("VESTIGE_STRICT_FAIL_CLOSED").as_deref() == Ok("1");
+                let strict_fc = strict_profile;
                 if strict_fc && !no_enforce && !exempt_read {
                     let rule_code = if is_timeout {
                         "OP-HOOK-TIMEOUT"
@@ -2971,6 +3044,7 @@ mod registry_gate_tests;
 #[cfg(test)]
 mod git_config_hygiene_tests {
     use super::*;
+    use crate::git_hygiene::check_git_hygiene;
 
     fn git_seg(args: &[&str]) -> ParsedSeg {
         ParsedSeg {
@@ -3037,6 +3111,7 @@ mod git_config_hygiene_tests {
             completed_tools: Vec::new(),
             passport_token: None,
             agent_id: None,
+            strict_profile: false,
         }
     }
 

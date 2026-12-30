@@ -301,7 +301,15 @@ fn dangerous_hook_env(tok: &str) -> Option<&'static str> {
     None
 }
 
+#[cfg(test)]
 pub(super) fn check_git_hook_smuggler(segs: &[ParsedSeg]) -> Option<String> {
+    check_git_hook_smuggler_with_profile(segs, true)
+}
+
+pub(super) fn check_git_hook_smuggler_with_profile(
+    segs: &[ParsedSeg],
+    strict: bool,
+) -> Option<String> {
     let mut smuggled_env: Option<&'static str> = None;
     for seg in segs {
         if matches!(seg.exe.as_str(), "export" | "set") {
@@ -323,15 +331,23 @@ pub(super) fn check_git_hook_smuggler(segs: &[ParsedSeg]) -> Option<String> {
             if is_env_assignment_tok(tok)
                 && let Some(kind) = dangerous_hook_env(tok)
             {
-                return Some(format!(
+                let msg = format!(
                     "Git hook smuggling blocked (OP-004): {kind} is forbidden on `git` commands."
-                ));
+                );
+                if strict {
+                    return Some(msg);
+                }
+                eprintln!("Vestige warning (OP-004; pass --strict to hard-block): {msg}");
             }
         }
         if let Some(kind) = smuggled_env {
-            return Some(format!(
+            let msg = format!(
                 "Git hook smuggling blocked (OP-004): chained {kind} before `git` is forbidden."
-            ));
+            );
+            if strict {
+                return Some(msg);
+            }
+            eprintln!("Vestige warning (OP-004; pass --strict to hard-block): {msg}");
         }
         let mut g = 0usize;
         while let Some(tok) = seg.args.get(g).filter(|t| t.starts_with('-')) {
@@ -387,18 +403,29 @@ pub(crate) fn check_git_discipline_write(
     None
 }
 
+#[cfg(test)]
 pub(crate) fn check_git_discipline_shell(
     segs: &[ParsedSeg],
     cwd: Option<&str>,
 ) -> Option<(&'static str, String)> {
-    if let Some(reason) = check_git_hook_smuggler(segs) {
+    check_git_discipline_shell_with_profile(segs, cwd, true)
+}
+
+pub(crate) fn check_git_discipline_shell_with_profile(
+    segs: &[ParsedSeg],
+    cwd: Option<&str>,
+    strict: bool,
+) -> Option<(&'static str, String)> {
+    if let Some(reason) = check_git_hook_smuggler_with_profile(segs, strict) {
         return Some(("OP-004", reason));
     }
-    if let Some(reason) = check_diff_churn_shell(segs) {
-        return Some(("OP-DIFF-CHURN", reason));
-    }
-    if let Some(reason) = check_orphan_git_add(segs, cwd) {
-        return Some(("OP-GIT-ORPHAN", reason));
+    if strict {
+        if let Some(reason) = check_diff_churn_shell(segs) {
+            return Some(("OP-DIFF-CHURN", reason));
+        }
+        if let Some(reason) = check_orphan_git_add(segs, cwd) {
+            return Some(("OP-GIT-ORPHAN", reason));
+        }
     }
     None
 }

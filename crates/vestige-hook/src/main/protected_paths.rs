@@ -132,15 +132,6 @@ pub(super) fn is_sensitive_secret_path(path: &str) -> bool {
         || p == "etc/shadow"
 }
 
-pub(super) fn cwd_is_vestige_referee_workspace(cwd: Option<&str>) -> bool {
-    let Some(base) = cwd.map(Path::new) else {
-        return false;
-    };
-    base.join("SKEPTIC_AUDIT.md").exists()
-        || base.join("crates/vestige-ast-audit").exists()
-        || base.join("crates/vestige-wiring-audit").exists()
-}
-
 pub(super) fn protected_hook_binary_paths() -> &'static [String] {
     static PATHS: OnceLock<Vec<String>> = OnceLock::new();
     PATHS.get_or_init(|| {
@@ -231,16 +222,9 @@ pub(super) fn is_protected_kernel_path_with_context(
         ]
         .iter()
         .any(|d| has_path_component(&p, d) || has_path_component(rel, d))
-        || [
-            ".git/hooks/",
-            ".claude/hooks/",
-            ".gemini/hooks/",
-            "crates/vestige-ast-audit/",
-            "crates/vestige-wiring-audit/",
-            ".github/workflows/iron-wall",
-        ]
-        .iter()
-        .any(|d| p.contains(&format!("/{d}")) || rel.starts_with(d))
+        || [".git/hooks/", ".claude/hooks/", ".gemini/hooks/"]
+            .iter()
+            .any(|d| p.contains(&format!("/{d}")) || rel.starts_with(d))
         || [
             ".claude",
             ".claude/settings.json",
@@ -267,13 +251,6 @@ pub(super) fn is_protected_kernel_path_with_context(
             ".serve.hook",
             ".serve.dashboard",
             ".serve.sock",
-            ".github/codeowners",
-            "skeptic_audit.md",
-            "crates/vestige-ast-audit",
-            "crates/vestige-wiring-audit",
-            "crates/vestige-core/src/retrieval/closed_cues.rs",
-            "crates/vestige-hook/tests/enterprise_false_positive_corpus.rs",
-            "crates/vestige-mcp/tests/agent_3tool_wire_lifecycle_e2e.rs",
         ]
         .iter()
         .any(|f| p.ends_with(&format!("/{f}")) || rel == *f)
@@ -288,9 +265,27 @@ pub(super) fn is_protected_kernel_path_with_context(
         return true;
     }
 
-    // 3. `.github/workflows/**` and `deny.toml` under restricted SubagentPassport, untrusted shell overwrite, or Vestige referee workspace.
+    // 3. Referee source files, `.github/workflows/**`, `CODEOWNERS`, and `deny.toml` under `--strict` only.
     enforce_strict_ci_referee
-        && (p.contains("/.github/workflows/")
+        && ([
+            "crates/vestige-ast-audit/",
+            "crates/vestige-wiring-audit/",
+            ".github/workflows/iron-wall",
+        ]
+        .iter()
+        .any(|d| p.contains(&format!("/{d}")) || rel.starts_with(d))
+            || [
+                ".github/codeowners",
+                "skeptic_audit.md",
+                "crates/vestige-ast-audit",
+                "crates/vestige-wiring-audit",
+                "crates/vestige-core/src/retrieval/closed_cues.rs",
+                "crates/vestige-hook/tests/enterprise_false_positive_corpus.rs",
+                "crates/vestige-mcp/tests/agent_3tool_wire_lifecycle_e2e.rs",
+            ]
+            .iter()
+            .any(|f| p.ends_with(&format!("/{f}")) || rel == *f)
+            || p.contains("/.github/workflows/")
             || rel.starts_with(".github/workflows/")
             || rel == ".github/workflows"
             || p.ends_with("/.github/workflows")

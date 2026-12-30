@@ -30,6 +30,7 @@ fn gate_req(tool: &str, file: &Path, data_dir: &Path) -> EvalReq {
         completed_tools: Vec::new(),
         passport_token: None,
         agent_id: None,
+        strict_profile: false,
     }
 }
 
@@ -56,7 +57,8 @@ fn a_corrupt_store_registry_denies_writes_and_stops_but_not_reads() -> Result<()
     assert!(!allowed.deny, "{}", allowed.reason);
 
     let extra = resolve_extra_rule_dirs_from(data.path(), home.path());
-    let stop = check_stop_compiled_rules_in(data.path(), "registry-gate", "All done.", extra);
+    let stop =
+        check_stop_compiled_rules_in(data.path(), "registry-gate", "All done.", extra, false);
     assert_eq!(
         stop.and_then(|(_, verdict)| verdict.rule_id).as_deref(),
         Some("OP-RULES-CORRUPT")
@@ -121,6 +123,7 @@ fn piped_and_herestring_scripts_into_shells_are_checked() {
             tool_name: "Bash".to_string(),
             command: Some(cmd.to_string()),
             data_dir: Some(PathBuf::from("__nonexistent_test_data_dir__")),
+            strict_profile: true,
             ..EvalReq::default()
         })
     };
@@ -167,6 +170,7 @@ fn effective_is_shell_and_empty_command_gate_rules() -> Result<(), Box<dyn Error
                 command: cmd.map(str::to_string),
                 file_path: file_path.map(str::to_string),
                 data_dir: Some(data.clone()),
+                strict_profile: true,
                 ..EvalReq::default()
             },
             home.path(),

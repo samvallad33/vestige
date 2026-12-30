@@ -21,6 +21,7 @@ pub(super) fn pre_tool_decision(
         return;
     }
     if !inp.no_enforce
+        && fence::strict_workflow_enabled(inp)
         && is_subagent_spawn_tool(&inp.tool)
         && let Some(limit) = resolve_owner_subagent_limit(storage.as_ref(), &inp.cwd)
     {
@@ -38,6 +39,7 @@ pub(super) fn pre_tool_decision(
     let is_mutating_edit_or_write = is_edit_tool(&inp.tool)
         || (pairing::is_shell(&inp.tool) && is_shell_command_mutating_write(&inp.command));
     if !inp.no_enforce
+        && fence::strict_workflow_enabled(inp)
         && is_mutating_edit_or_write
         && g.sessions
             .get(&inp.session)

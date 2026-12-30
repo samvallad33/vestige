@@ -227,10 +227,12 @@ pub(super) fn is_strictly_readonly_inline_script(seg: &ParsedSeg) -> bool {
     true
 }
 
-pub(super) fn all_delete_targets_safe(
+pub(super) fn all_delete_targets_safe_with_profile(
     args_tail: &[String],
     cwd: Option<&str>,
     var_bindings: &HashMap<String, Option<String>>,
+    data_dir: Option<&std::path::Path>,
+    strict_profile: bool,
 ) -> bool {
     let (mut targets, mut skip_next, mut after_dd) = (Vec::new(), false, false);
     for tok in args_tail {
@@ -269,9 +271,11 @@ pub(super) fn all_delete_targets_safe(
         }
     }
     !targets.is_empty()
-        && targets
-            .iter()
-            .all(|t| is_strict_temp_target(t) || is_safe_intra_cwd_build_dir(t, cwd))
+        && targets.iter().all(|t| {
+            is_strict_temp_target(t)
+                || is_safe_intra_cwd_build_dir(t, cwd)
+                || (!strict_profile && super::seatbelt::is_strictly_inside_cwd(t, cwd, data_dir))
+        })
 }
 
 pub(super) fn is_ident_byte(b: u8) -> bool {
