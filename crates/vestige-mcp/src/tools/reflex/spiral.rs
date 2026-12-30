@@ -107,13 +107,22 @@ impl RepeatedFailure {
     }
 }
 
-fn normalize_for_rerun(cmd: &str) -> String {
+pub(super) fn normalize_for_rerun(cmd: &str) -> String {
     let mut s = cmd.trim();
     loop {
         if let Some(rest) = s.strip_prefix("cd ")
             && let Some(pos) = rest.find("&&")
         {
             s = rest.get(pos + 2..).unwrap_or("").trim();
+            continue;
+        }
+        if let Some(prefix) = s
+            .strip_suffix("|| true")
+            .or_else(|| s.strip_suffix("|| :"))
+            .or_else(|| s.strip_suffix("; true"))
+            .or_else(|| s.strip_suffix("; :"))
+        {
+            s = prefix.trim();
             continue;
         }
         break;
@@ -137,7 +146,7 @@ fn normalize_for_rerun(cmd: &str) -> String {
 
 /// True for the same command, also with a pipe, a redirect or an output flag added or removed.
 /// `cargo test parser` is not a rerun of `cargo test`: narrowing a failure down is progress.
-fn is_rerun(failed: &str, command: &str) -> bool {
+pub(super) fn is_rerun(failed: &str, command: &str) -> bool {
     let nf = normalize_for_rerun(failed);
     let nc = normalize_for_rerun(command);
     let (short, long) = if nf.len() <= nc.len() {
@@ -266,7 +275,8 @@ fn steady_text(line: &str) -> String {
 /// A pipe or a second command can end in exit 0 after failed tests (`cargo test | tail`). Also
 /// catches pipe-free exit-0 zero-test decoys when total passed tests across all targets is zero.
 pub(super) fn hides_failed_tests(command: &str, output: &str) -> bool {
-    let has_masking_pipe = command.contains(['|', ';']);
+    let has_masking_pipe =
+        command.contains(['|', ';']) || command.contains("|| true") || command.contains("|| :");
     let mut total_passed = 0u64;
     let mut saw_zero_tests = false;
     let mut has_failed_summary = false;

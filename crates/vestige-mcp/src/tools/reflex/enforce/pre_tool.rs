@@ -58,15 +58,20 @@ pub(super) fn pre_tool_decision(
         d.deny_pre_tool(reason);
         return;
     }
+    let is_blind_file_read = !is_vestige_tool_name(&inp.tool)
+        && matches!(
+            tool_leaf(&inp.tool).to_ascii_lowercase().as_str(),
+            "read" | "read_file" | "view_file"
+        );
     if !inp.no_enforce
         && fence::strict_workflow_enabled(inp)
-        && is_mutating_edit_or_write
+        && (is_mutating_edit_or_write || is_blind_file_read)
         && g.sessions
             .get(&inp.session)
             .is_some_and(|s| s.ledger.amnesia_guard)
     {
         d.deny_pre_tool(
-            "Vestige Amnesia Lock [OP-AMNESIA-LOCK]: context compacted this session. Call `recall` or `causal_walk` once to re-ground active constraints before editing files or running mutating shell commands.",
+            "Vestige Amnesia Lock [OP-AMNESIA-LOCK]: context compacted this session. Call `recall` or `causal_walk` once to re-ground active constraints before reading or editing files.",
         );
         return;
     }

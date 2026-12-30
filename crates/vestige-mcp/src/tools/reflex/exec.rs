@@ -243,10 +243,11 @@ pub async fn execute_with(
         } else {
             enforce::observe(&mut g, &inp, storage, &probes)
         };
-        let lead: Vec<String> = ghost
+        let lead: Vec<String> = paired
+            .tell
             .into_iter()
+            .chain(ghost)
             .chain(restored)
-            .chain(paired.tell)
             .chain(witnessed.tell)
             .chain(lead_extra)
             .collect();

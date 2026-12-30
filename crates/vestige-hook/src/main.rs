@@ -1635,6 +1635,15 @@ fn run_dispatch_cmd(args: &[String]) {
             .or_else(|| parsed.pointer("/preInvocation/invocationNum"))
             .or_else(|| parsed.pointer("/preInvocation/invocation_num"))
             .and_then(Value::as_u64);
+        let initial_num_steps = parsed
+            .get("initialNumSteps")
+            .or_else(|| parsed.get("initial_num_steps"))
+            .or_else(|| parsed.pointer("/preInvocation/initialNumSteps"))
+            .or_else(|| parsed.pointer("/preInvocation/initial_num_steps"))
+            .and_then(Value::as_u64);
+        let agy_compacted = ev_lower == "preinvocation"
+            && initial_num_steps
+                .is_some_and(|n| read_ctx::detect_agy_compaction_reset(&data_dir, &session_id, n));
         let is_mid_turn_preinvocation =
             ev_lower == "preinvocation" && invocation_num.is_some_and(|n| n > 0);
         // Only turn entry (0) resets stop_blocks and injects full offline rules fallback.
@@ -1646,6 +1655,12 @@ fn run_dispatch_cmd(args: &[String]) {
             let mut ctx_parts: Vec<String> = Vec::new();
             let mut sys_msgs: Vec<String> = Vec::new();
             let mut daemon_answered = false;
+            if agy_compacted {
+                ctx_parts.push(
+                    "Vestige Reflex [COMPACT-DETECT]: Antigravity trajectory reset detected; OP-AMNESIA-LOCK armed. Call recall or causal_walk once to re-ground active constraints before reading or editing files."
+                        .to_string(),
+                );
+            }
             if is_mid_turn_preinvocation
                 && let Some(queued_read) = drain_pending_read_ctx(&data_dir, &session_id)
             {
@@ -1675,6 +1690,63 @@ fn run_dispatch_cmd(args: &[String]) {
                     .unwrap_or(0)
                     .min(8_000)
                 };
+                if agy_compacted {
+                    let rem_pre = remaining_ms().min(1_500);
+                    if rem_pre > 0 {
+                        let pre_compact = json!({
+                            "event": "PreCompact",
+                            "session": session_id,
+                            "trigger": "antigravity_step_drop",
+                            "cwd": cwd,
+                            "host": runtime,
+                            "agent": req.agent_id.as_deref().unwrap_or(""),
+                        });
+                        match try_daemon_reflex_detailed(&data_dir, &pre_compact, rem_pre, 0) {
+                            DaemonRpcResult::Ok(_) => {}
+                            DaemonRpcResult::ErrorReply(msg)
+                            | DaemonRpcResult::Unreachable(msg)
+                            | DaemonRpcResult::Timeout(msg)
+                            | DaemonRpcResult::BadReply(msg) => {
+                                eprintln!(
+                                    "vestige-hook: synthetic PreCompact on step reset failed: {msg}"
+                                );
+                            }
+                        }
+                    }
+                    let rem_c = remaining_ms().min(1_500);
+                    if rem_c > 0 {
+                        let compact_ev = json!({
+                            "event": "SessionStart",
+                            "source": "compact",
+                            "session": session_id,
+                            "cwd": cwd,
+                            "host": runtime,
+                            "agent": req.agent_id.as_deref().unwrap_or(""),
+                        });
+                        if let DaemonRpcResult::Ok(crfx) =
+                            try_daemon_reflex_detailed(&data_dir, &compact_ev, rem_c, 0)
+                        {
+                            daemon_answered = true;
+                            if let Some(sm) = crfx
+                                .get("systemMessage")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                sys_msgs.push(sm.to_string());
+                            }
+                            if let Some(cctx) = crfx
+                                .pointer("/hookSpecificOutput/additionalContext")
+                                .or_else(|| crfx.get("context"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                ctx_parts.push(cctx.to_string());
+                            }
+                        }
+                    }
+                }
                 let (rfx_event, rfx_call) = if is_mid_turn_preinvocation {
                     (
                         "PreInvocation",
@@ -2860,7 +2932,7 @@ fn run_dispatch_cmd(args: &[String]) {
                         .flatten()
                 });
                 let ctx_out = read_ctx.and_then(|ctx| {
-                    if matches!(rt_lower.as_str(), "antigravity" | "agy") && exempt_read {
+                    if matches!(rt_lower.as_str(), "antigravity" | "agy") {
                         queue_pending_read_ctx(&data_dir, &session_id, &ctx);
                     }
                     format_dispatch_context(&rt_lower, "PreToolUse", &ctx)

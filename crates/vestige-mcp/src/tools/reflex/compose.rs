@@ -172,8 +172,9 @@ pub(super) fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, 
         .collect();
     match inp.event.as_str() {
         "SessionStart" if inp.source == "compact" => {
-            for n in s.stops.iter().filter(|n| s.told.contains(&n.d16)) {
-                lines.push((format!("Before compaction: {}", stop_line(n)), None));
+            for n in &s.stops {
+                let tag = (!s.told.contains(&n.d16)).then(|| n.d16.clone());
+                lines.push((format!("Before compaction: {}", stop_line(n)), tag));
             }
         }
         "SessionStart" => {
@@ -252,13 +253,33 @@ pub(super) fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, 
     let body_cap = cap.saturating_sub(passport_reserve);
     let mut text = String::new();
     let mut told = Vec::new();
+    let mut skipped_count: usize = 0;
+    let mut requeue: Vec<String> = Vec::new();
     for (line, d16) in lines {
-        let add = if text.is_empty() {
-            line.len()
-        } else {
-            line.len() + 1
-        };
+        let sep = usize::from(!text.is_empty());
+        let add = line.len() + sep;
         if text.len() + add > body_cap {
+            let remaining = body_cap.saturating_sub(text.len() + sep);
+            let is_critical = d16.is_some()
+                || line.starts_with("Vestige Reflex:")
+                || line.starts_with("Paired fix:")
+                || line.starts_with("Reflex:");
+            if remaining >= 48 && is_critical {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                let mut end = remaining.saturating_sub(3).min(line.len());
+                while end > 0 && !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.push_str(line.get(..end).unwrap_or(""));
+                text.push_str("...");
+            } else {
+                skipped_count += 1;
+                if is_critical && !s.notes.contains(&line) && !requeue.contains(&line) {
+                    requeue.push(line);
+                }
+            }
             continue;
         }
         if !text.is_empty() {
@@ -267,6 +288,21 @@ pub(super) fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, 
         text.push_str(&line);
         if let Some(d) = d16 {
             told.push(d);
+        }
+    }
+    for line in requeue {
+        if s.notes.len() < 32 {
+            s.notes.push(line);
+        }
+    }
+    if skipped_count > 0 {
+        let marker = format!("(+{skipped_count} reflex lines deferred to next turn)");
+        let sep = usize::from(!text.is_empty());
+        if text.len() + sep + marker.len() <= body_cap {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&marker);
         }
     }
     if let Some((passport_line, d16)) = passport_tail {
@@ -320,4 +356,61 @@ pub(super) fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, 
         ctx.hold(&id, turn, "reflex", None);
     }
     (text, told)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_global() -> Global {
+        Global {
+            dir: PathBuf::from("."),
+            p: Persisted::default(),
+            sessions: HashMap::new(),
+            in_flight: Vec::new(),
+            dirty: false,
+            last_persist: 0,
+            last_heartbeat: 0,
+            bg_running: false,
+        }
+    }
+
+    #[test]
+    fn compose_truncates_or_requeues_critical_lines_under_budget() {
+        let mut g = test_global();
+        let inp = Input {
+            event: "PostToolUse".into(),
+            session: "s-budget".into(),
+            ..Input::default()
+        };
+        let filler = format!("note {}", "x".repeat(560));
+        let alert = format!("Paired fix: {}", "y".repeat(120));
+        let (text, _) = compose(&mut g, &inp, &[filler, alert.clone()]);
+        assert!(!text.is_empty());
+        assert!(
+            g.session("s-budget").notes.contains(&alert) || text.contains("Paired fix:"),
+            "critical Paired fix line must be truncated or re-queued, never silently dropped: text={text:?} notes={:?}",
+            g.session("s-budget").notes
+        );
+
+        let mut g2 = test_global();
+        g2.session("s-compact").stops.push(StopNote {
+            d16: "deadbeef12345678".into(),
+            rule: "OP-005".into(),
+            node: "mem-0000000000000001".into(),
+            preview: "blocked".into(),
+            detail: "protected".into(),
+            ts: "2026-12-30T00:00:00Z".into(),
+            ..StopNote::default()
+        });
+        let compact_inp = Input {
+            event: "SessionStart".into(),
+            source: "compact".into(),
+            session: "s-compact".into(),
+            ..Input::default()
+        };
+        let (ctext, ctold) = compose(&mut g2, &compact_inp, &[]);
+        assert!(ctext.contains("Before compaction:"));
+        assert_eq!(ctold, vec!["deadbeef12345678".to_string()]);
+    }
 }

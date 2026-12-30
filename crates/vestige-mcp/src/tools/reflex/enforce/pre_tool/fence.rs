@@ -48,6 +48,11 @@ pub(super) fn finalize_pre_tool_allowed(
         d.updated_input = Some(current_input);
         d.rewrite_notes.extend(notes);
     }
+    if d.permission_decision.is_none()
+        && let Some(warn_line) = pairing::pre_tool_warning(g, inp)
+    {
+        d.rewrite_notes.push(warn_line);
+    }
     attach_kernel_auto_walk(g, inp, storage, d);
     if !inp.no_enforce
         && d.permission_decision.is_none()

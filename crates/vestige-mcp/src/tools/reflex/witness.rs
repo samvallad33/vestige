@@ -172,6 +172,33 @@ fn witness_item(inp: &Input, r: &WitnessRecord, envelope: &str) -> Value {
     })
 }
 
+fn is_builtin_readonly_test_command(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty()
+        || trimmed.contains([';', '|', '&', '>', '<', '`', '\n'])
+        || trimmed.contains("$(")
+    {
+        return false;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let second = parts.next().unwrap_or("");
+    let exe = Path::new(first)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(first)
+        .trim_end_matches(".exe")
+        .to_ascii_lowercase();
+    match exe.as_str() {
+        "pytest" | "vitest" | "jest" | "ctest" => true,
+        "cargo" => second == "test" || (second.starts_with('+') && parts.next() == Some("test")),
+        "go" | "npm" | "pnpm" | "bun" | "mvn" => second == "test",
+        _ => false,
+    }
+}
+
 pub(super) async fn on_event(
     global: &Arc<std::sync::Mutex<Global>>,
     ctx: &Ctx<'_>,
@@ -192,7 +219,7 @@ pub(super) async fn on_event(
         return out;
     };
     let cfg = config_for(ctx.storage.data_dir(), Some(&root));
-    if !cfg.is_allowed(&command) {
+    if !cfg.is_allowed(&command) && !is_builtin_readonly_test_command(&command) {
         return out;
     }
     if event == "PreToolUse" {

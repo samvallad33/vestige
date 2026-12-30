@@ -93,6 +93,14 @@ fn classify_node(
         if !rejected_alternatives.is_empty() {
             let _ = write!(summary, " Rejected: {}.", rejected_alternatives.join("; ")); // SILENT-OK: fmt::Write for String is infallible
         }
+        let omitted = dw
+            .rejected_alternatives
+            .len()
+            .saturating_sub(rejected_alternatives.len());
+        if omitted > 0 {
+            let _ = // SILENT-OK: fmt::Write for String is infallible
+                write!(summary, " (+{omitted} more; recall(handle=\"{display_handle}\"))");
+        }
         return Some((
             1,
             ProactiveInjection {
@@ -122,6 +130,24 @@ fn classify_node(
                     handle: display_handle.to_string(),
                     memory_id: node.id.clone(),
                     kind: "recent_failure".to_string(),
+                    invariant: String::new(),
+                    rejected_alternatives: Vec::new(),
+                    summary,
+                },
+            ));
+        }
+        if direct_handle {
+            let snippet = compact_trim(&node.content, MAX_SNIPPET_CHARS);
+            let summary = format!(
+                "Vestige Reflex: [{display_handle}] ({}) Faded failure (>14d): {snippet}",
+                node.id
+            );
+            return Some((
+                2,
+                ProactiveInjection {
+                    handle: display_handle.to_string(),
+                    memory_id: node.id.clone(),
+                    kind: "faded_failure".to_string(),
                     invariant: String::new(),
                     rejected_alternatives: Vec::new(),
                     summary,
@@ -288,7 +314,20 @@ pub(super) fn proactive_handle_lines(
     });
 
     candidates.sort_by_key(|(prio, _)| *prio);
-    candidates.truncate(MAX_PROACTIVE_LINES);
+    if candidates.len() > MAX_PROACTIVE_LINES {
+        let mut kept = Vec::with_capacity(MAX_PROACTIVE_LINES);
+        let mut rest = Vec::new();
+        for item in candidates {
+            if item.0 <= 1 && kept.len() < MAX_PROACTIVE_LINES {
+                kept.push(item);
+            } else {
+                rest.push(item);
+            }
+        }
+        let slots = MAX_PROACTIVE_LINES.saturating_sub(kept.len());
+        kept.extend(rest.into_iter().take(slots));
+        candidates = kept;
+    }
     if candidates.is_empty() {
         return Vec::new();
     }
@@ -485,6 +524,44 @@ mod tests {
         assert_eq!(
             saved.get(1).map(|s| s.kind.as_str()),
             Some("recent_failure")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn faded_failure_and_omitted_rejected_alternatives_surface_on_direct_handle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_td, mut g, storage) = mk_store()?;
+        let dw_node = storage.ingest(vestige_core::IngestInput {
+            node_type: "decision".into(),
+            content: "Guard retries.\n\n[DECISION-WHY]\nRoot Cause: flake.\nInvariant: Cap retries at 2.\nRejected Alternatives:\n- `opt1` => REJECTED: slow.\n- `opt2` => REJECTED: racy.\n- `opt3` => REJECTED: leaks.\n- `opt4` => REJECTED: breaks windows.\nVerification: cargo test.".into(),
+            tags: vec!["file:crates/foo/bar.rs".into(), "has:decision-why".into()],
+            ..vestige_core::IngestInput::default()
+        })?;
+        let mut old_fail = storage.ingest(vestige_core::IngestInput {
+            node_type: "event".into(),
+            content: "TOOL FAILURE: old linker error on windows".into(),
+            tags: vec!["reflex-failure".into()],
+            ..vestige_core::IngestInput::default()
+        })?;
+        old_fail.created_at = Utc::now() - chrono::Duration::days(30);
+        let faded = classify_node(&old_fail, &old_fail.id, true, Utc::now().timestamp())
+            .ok_or("expected faded_failure on direct handle")?;
+        assert_eq!(faded.0, 2);
+        assert_eq!(faded.1.kind, "faded_failure");
+        assert!(faded.1.summary.contains("Faded failure (>14d)"));
+
+        let inp = Input {
+            event: "UserPromptSubmit".into(),
+            session: "s-omitted".into(),
+            prompt: format!("Inspect {} and crates/foo/bar.rs", dw_node.id),
+            cwd: r"C:\repo".into(),
+            ..Input::default()
+        };
+        let lines = proactive_handle_lines(&mut g, &inp, &storage);
+        assert!(
+            lines.iter().any(|l| l.contains("(+1 more; recall(handle=")),
+            "expected omitted rejected count, got {lines:?}"
         );
         Ok(())
     }

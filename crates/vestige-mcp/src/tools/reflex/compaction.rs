@@ -434,9 +434,6 @@ pub(super) async fn on_event(
             }
         }
         "PostCompact" => {
-            if inp.summary.is_empty() {
-                return (wrote, tell);
-            }
             let cp = global
                 .lock()
                 .ok()
@@ -444,15 +441,20 @@ pub(super) async fn on_event(
             let Some(cp) = cp else {
                 return (wrote, tell);
             };
-            let found = ids_in(&inp.summary);
-            let (kept, dropped): (Vec<String>, Vec<String>) =
-                cp.ids.iter().cloned().partition(|id| found.contains(id));
-            let dropped_anomalies: Vec<String> = cp
-                .anomaly_pins
-                .iter()
-                .filter(|pin| !inp.summary.contains(pin.as_str()))
-                .cloned()
-                .collect();
+            let (kept, dropped, dropped_anomalies) = if inp.summary.is_empty() {
+                (Vec::new(), cp.ids.clone(), cp.anomaly_pins.clone())
+            } else {
+                let found = ids_in(&inp.summary);
+                let (k, d): (Vec<String>, Vec<String>) =
+                    cp.ids.iter().cloned().partition(|id| found.contains(id));
+                let da: Vec<String> = cp
+                    .anomaly_pins
+                    .iter()
+                    .filter(|pin| !inp.summary.contains(pin.as_str()))
+                    .cloned()
+                    .collect();
+                (k, d, da)
+            };
             let audit = match &cp.node {
                 Some(n) => ingest(ctx, audit_item(inp, n, &kept, &dropped)).await.ok(),
                 None => None,

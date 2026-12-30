@@ -288,3 +288,15 @@ fn read_ctx_queue_and_offline_lookup_deliver_target_receipts()
     assert!(drain_pending_read_ctx(&data, "sess-1").is_none());
     Ok(())
 }
+
+#[test]
+fn agy_compaction_reset_detects_step_shrinkage() -> Result<(), Box<dyn std::error::Error>> {
+    let td = tempfile::tempdir()?;
+    let data = td.path().join("store");
+    assert!(!read_ctx::detect_agy_compaction_reset(&data, "conv-1", 0));
+    assert!(!read_ctx::detect_agy_compaction_reset(&data, "conv-1", 8));
+    assert!(!read_ctx::detect_agy_compaction_reset(&data, "conv-1", 15));
+    assert!(read_ctx::detect_agy_compaction_reset(&data, "conv-1", 2));
+    assert!(!read_ctx::detect_agy_compaction_reset(&data, "conv-1", 4));
+    Ok(())
+}

@@ -14,7 +14,7 @@ pub(in crate::tools::reflex) fn apply_valve(
             std::fmt::Write::write_fmt(&mut out, format_args!("\n{}. {}", idx + 1, reason.trim()));
     }
     out.push_str("\nTake the next step now.");
-    (Some(out), next, false)
+    (Some(out), next, next >= 3)
 }
 
 pub(super) fn citation_reasons(

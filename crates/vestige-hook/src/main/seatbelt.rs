@@ -95,6 +95,7 @@ pub(super) fn is_default_seatbelt_rule(rule_id: &str) -> bool {
             | "OP-WALK-REQUIRED"
             | "OP-LIFECYCLE-HOOK"
             | "OP-RESEARCH-REQUIRED"
+            | "OP-AMNESIA-LOCK"
     )
 }
 

@@ -13,6 +13,52 @@ struct OfflineLesson {
     invariant: String,
 }
 
+fn agy_steps_path(data_dir: &Path, session_id: &str) -> PathBuf {
+    let key = if session_id.trim().is_empty() {
+        "default"
+    } else {
+        session_id.trim()
+    };
+    let hash = sha256_hex(key.as_bytes());
+    let name = format!("{}.txt", hash.get(..16).unwrap_or(&hash));
+    data_dir.join("reflex").join("agy_steps").join(name)
+}
+
+/// Detects Antigravity context compaction when `initialNumSteps` shrinks compared
+/// to the last recorded trajectory length for this session.
+pub(super) fn detect_agy_compaction_reset(
+    data_dir: &Path,
+    session_id: &str,
+    initial_num_steps: u64,
+) -> bool {
+    if session_id.trim().is_empty() {
+        return false;
+    }
+    let path = agy_steps_path(data_dir, session_id);
+    let prev = match fs::read_to_string(&path) {
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(v) => Some(v),
+            Err(err) => {
+                eprintln!("vestige-hook: corrupt agy_steps value: {err}");
+                None
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            eprintln!("vestige-hook: failed reading agy_steps: {err}");
+            None
+        }
+    };
+    if let Some(parent) = path.parent()
+        && let Err(err) = fs::create_dir_all(parent)
+    {
+        eprintln!("vestige-hook: failed creating agy_steps dir: {err}");
+    } else if let Err(err) = fs::write(&path, initial_num_steps.to_string()) {
+        eprintln!("vestige-hook: failed writing agy_steps: {err}");
+    }
+    prev.is_some_and(|p| p > 0 && initial_num_steps < p)
+}
+
 fn pending_read_ctx_path(data_dir: &Path, session_id: &str) -> PathBuf {
     let key = if session_id.trim().is_empty() {
         "default"
@@ -77,7 +123,11 @@ pub(super) fn drain_pending_read_ctx(data_dir: &Path, session_id: &str) -> Optio
             return None;
         }
     };
-    let _ = fs::remove_file(&path);
+    if let Err(err) = fs::remove_file(&path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("vestige-hook: failed removing drained pending_read_ctx: {err}");
+    }
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
@@ -93,11 +143,13 @@ fn load_offline_lessons_cached(data_dir: &Path) -> Vec<OfflineLesson> {
         }
     };
     let len = meta.len();
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
+    let mtime_ns = match meta.modified() {
+        Ok(t) => match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_nanos(),
+            Err(_) => 0,
+        },
+        Err(_) => 0,
+    };
     let cache = OFFLINE_LESSONS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
         && let Some((clen, cmtime, items)) = guard.get(&path)

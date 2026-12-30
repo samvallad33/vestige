@@ -205,6 +205,28 @@ pub fn record(
                 targets = ?ripple,
                 "Reflex: queued live correction ripple to active agent manifests"
             );
+            let notice = match r.new.as_deref() {
+                Some(new_id) => format!(
+                    "Vestige Reflex: correction ripple invalidated {} -> replaced by {}. Recall {} before relying on {}.",
+                    r.old, new_id, new_id, r.old
+                ),
+                None => format!(
+                    "Vestige Reflex: correction ripple retired {}. Do not rely on it.",
+                    r.old
+                ),
+            };
+            for target in &ripple {
+                let target_sid = target.split_once(':').map_or(target.as_str(), |(s, _)| s);
+                if target_sid == session {
+                    continue;
+                }
+                if let Some(sess) = g.sessions.get_mut(target_sid)
+                    && !sess.notes.iter().any(|n| n == &notice)
+                    && sess.notes.len() < 32
+                {
+                    sess.notes.push(notice.clone());
+                }
+            }
         }
         retired_ids.push(r.old.clone());
         g.p.retired.push(r);

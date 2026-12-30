@@ -26,6 +26,8 @@ pub(super) struct Fix {
     pub failure: String,
     pub fix: String,
     pub command: String,
+    #[serde(default)]
+    pub words: String,
     pub files: Vec<String>,
     pub ts: String,
 }
@@ -391,7 +393,7 @@ pub(super) fn faded_lessons(walk: &Value) -> Vec<(String, f64, String)> {
                 .filter_map(|r| {
                     let id = v_str(r, &["lesson_id"])?.to_string();
                     let pct = r.get("retention_pct").and_then(Value::as_f64)?;
-                    let preview = trim_chars(v_str(r, &["content_preview"]).unwrap_or(""), 160);
+                    let preview = trim_chars(v_str(r, &["content_preview"]).unwrap_or(""), 96);
                     (pct < FADED_PCT).then_some((id, pct, preview))
                 })
                 .collect()
