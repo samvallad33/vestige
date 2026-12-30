@@ -6,7 +6,7 @@
 
 use super::*;
 
-const MAX_PROACTIVE_LINES: usize = 6;
+const MAX_PROACTIVE_LINES: usize = 3;
 const MAX_REJECTED_SHOWN: usize = 3;
 const MAX_INVARIANT_CHARS: usize = 220;
 const MAX_REJECTED_CHARS: usize = 140;
