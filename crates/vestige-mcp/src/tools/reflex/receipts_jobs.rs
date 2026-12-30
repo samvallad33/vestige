@@ -90,7 +90,13 @@ pub(super) fn apply_scanned_receipts(g: &mut Global, batch: ScannedReceiptBatch)
                 continue;
             }
             g.p.lines_read += 1;
-            let parsed = serde_json::from_str::<Value>(line.trim()).ok();
+            let parsed = match serde_json::from_str::<Value>(line.trim()) {
+                Ok(v) => Some(v),
+                Err(err) => {
+                    tracing::warn!(error = %err, "malformed JSON line in receipt verification");
+                    None
+                }
+            };
             let stored = parsed
                 .as_ref()
                 .and_then(|r| v_str(r, &["digest"]))

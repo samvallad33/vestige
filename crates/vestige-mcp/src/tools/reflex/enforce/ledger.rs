@@ -227,6 +227,12 @@ impl TurnLedger {
         self.require_causal_walk_this_turn = false;
         self.causal_walk_satisfied_this_turn = false;
         self.causal_walk_empty_this_turn = false;
+        self.reads_without_walk_by_target.clear();
+        self.unwalked_reads_total = 0;
+        self.in_flight_reads.clear();
+        self.external_fails_without_research = 0;
+        self.last_external_fail_sig.clear();
+        self.research_required_before_edit = false;
         if !self.researched.is_empty() {
             self.research_required_before_edit = false;
         }

@@ -13,8 +13,9 @@ pub(super) enum Addr {
 
 #[cfg(windows)]
 pub(super) fn named_pipe_path(data_dir: &Path) -> String {
-    let canonical = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-    let hash = blake3::hash(canonical.to_string_lossy().as_bytes());
+    let canonical = dunce::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let norm = canonical.to_string_lossy().to_ascii_lowercase();
+    let hash = blake3::hash(norm.as_bytes());
     let hex = hash.to_hex();
     let short = hex.as_str().get(..16).unwrap_or(hex.as_str());
     format!(r"\\.\pipe\vestige-{short}")
@@ -252,13 +253,16 @@ pub(super) fn new_token() -> io::Result<String> {
     Ok(out)
 }
 
+static ATTACH_TMP_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub(super) fn write_private_atomic(
     data_dir: &Path,
     filename: &str,
     content: &[u8],
 ) -> io::Result<()> {
-    let staged = data_dir.join(format!("{filename}.{}.tmp", std::process::id()));
-    let _ = fs::remove_file(&staged);
+    let seq = ATTACH_TMP_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staged = data_dir.join(format!("{filename}.{}.{seq}.tmp", std::process::id()));
+    let _ = fs::remove_file(&staged); // SILENT-OK: clean any stale temp file for this pid/seq
     let mut options = File::options();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -266,15 +270,37 @@ pub(super) fn write_private_atomic(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    let dst = data_dir.join(filename);
     let written = (|| {
         let mut file = options.open(&staged)?;
         file.write_all(content)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&staged, data_dir.join(filename))
+        let backoffs = [5u64, 10, 20, 40, 80, 160];
+        let mut last_err = None;
+        for attempt in 0..=backoffs.len() {
+            match fs::rename(&staged, &dst) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if attempt < backoffs.len()
+                        && (err.kind() == io::ErrorKind::PermissionDenied
+                            || matches!(err.raw_os_error(), Some(5 | 32 | 33))) =>
+                {
+                    last_err = Some(err);
+                    if let Some(&ms) = backoffs.get(attempt) {
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                    }
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    break;
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::other("atomic rename failed")))
     })();
     if written.is_err() {
-        let _ = fs::remove_file(&staged);
+        let _ = fs::remove_file(&staged); // SILENT-OK: clean temp file on write/rename error
     }
     written
 }
@@ -284,7 +310,7 @@ pub(super) fn user_vestige_reflex_path(data_dir: &Path) -> Option<PathBuf> {
     if !is_default {
         return None;
     }
-    let user_vestige = directories::BaseDirs::new()?.home_dir().join(".vestige");
+    let user_vestige = crate::store_registry::vestige_home_dir()?.join(".vestige");
     (user_vestige.is_dir() && user_vestige != data_dir)
         .then(|| user_vestige.join(REFLEX_SOCKET_FILE))
 }

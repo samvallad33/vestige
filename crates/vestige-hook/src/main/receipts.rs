@@ -10,12 +10,32 @@ pub(super) fn sha256_hex(bytes: &[u8]) -> String {
         })
 }
 
+fn push_json_string(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32); // SILENT-OK: fmt::Write to String cannot fail
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
 pub(super) fn write_canonical_json(v: &Value, out: &mut String, skip_top_digest: bool) {
     match v {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => out.push_str(&n.to_string()),
-        Value::String(s) => out.push_str(&serde_json::to_string(s).unwrap_or_default()),
+        Value::String(s) => push_json_string(s, out),
         Value::Array(a) => {
             out.push('[');
             for (i, x) in a.iter().enumerate() {
@@ -38,7 +58,7 @@ pub(super) fn write_canonical_json(v: &Value, out: &mut String, skip_top_digest:
                     if i > 0 {
                         out.push(',');
                     }
-                    out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                    push_json_string(k, out);
                     out.push(':');
                     write_canonical_json(child, out, false);
                 }
@@ -205,7 +225,13 @@ pub(super) fn try_consume_permit_in_dir(
         return false;
     }
     let restore = |claimed: &Path, orig: &Path| {
-        let _ = fs::rename(claimed, orig); // SILENT-OK: best-effort restore of unconsumed permit on refusal
+        if let Err(err) = fs::rename(claimed, orig) {
+            eprintln!(
+                "vestige-hook: failed restoring unconsumed permit {} -> {}: {err}",
+                claimed.display(),
+                orig.display()
+            );
+        }
     };
     let Ok(raw) = fs::read_to_string(&claimed_path) else {
         restore(&claimed_path, &permit_path);
@@ -237,7 +263,13 @@ pub(super) fn try_consume_permit_in_dir(
             let fallback = permits.join(format!(
                 "{action_digest}.json.expired.{claim_pid}.{claim_nonce}"
             ));
-            let _ = fs::rename(&claimed_path, fallback); // SILENT-OK: expired claim cleanup fallback
+            if let Err(err) = fs::rename(&claimed_path, &fallback) {
+                eprintln!(
+                    "vestige-hook: failed archiving expired permit {} -> {}: {err}",
+                    claimed_path.display(),
+                    fallback.display()
+                );
+            }
         }
         return false;
     }
@@ -301,29 +333,58 @@ pub(super) fn acquire_receipt_lock(lock_path: &Path) -> Option<ReceiptLockGuard>
     None
 }
 
-pub(super) fn append_receipt(
+pub(super) fn append_receipt_logged(
     path: &Path,
     req: &EvalReq,
     verdict: &EvalVerdict,
     decision_override: Option<&str>,
     via_override: Option<&str>,
 ) -> Option<GateReceipt> {
+    match append_receipt(path, req, verdict, decision_override, via_override) {
+        Ok(receipt) => Some(receipt),
+        Err(err) => {
+            eprintln!(
+                "vestige-hook: audit receipt write failed ({}): {err}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+pub(super) fn append_receipt(
+    path: &Path,
+    req: &EvalReq,
+    verdict: &EvalVerdict,
+    decision_override: Option<&str>,
+    via_override: Option<&str>,
+) -> Result<GateReceipt, String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).ok()?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create receipt dir {} failed: {e}", parent.display()))?;
     }
     let lock_path = path.parent().map_or_else(
         || path.with_extension("jsonl.lock"),
         |p| p.join(".chain.lock"),
     );
-    let lock_guard = acquire_receipt_lock(&lock_path)?;
+    let lock_guard = acquire_receipt_lock(&lock_path)
+        .ok_or_else(|| format!("receipt lock timed out for {}", lock_path.display()))?;
     let today_last = read_last_receipt_digest(path);
     let today_empty = match fs::metadata(path) {
         Ok(m) => m.len() == 0,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
-        Err(_) => return None,
+        Err(err) => {
+            return Err(format!(
+                "stat receipt file {} failed: {err}",
+                path.display()
+            ));
+        }
     };
     if today_last == GENESIS_PREV && !today_empty {
-        return None;
+        return Err(format!(
+            "receipt chain genesis mismatch on non-empty {}",
+            path.display()
+        ));
     }
     let prev = if today_last == GENESIS_PREV {
         path.parent()
@@ -364,17 +425,19 @@ pub(super) fn append_receipt(
         provider_id: "vestige-hook-native".into(),
         latency_us: verdict.latency_us,
     };
-    let receipt_val = serde_json::to_value(&receipt).ok()?; // SILENT-OK: None fails closed without writing a corrupt chain line
+    let receipt_val = serde_json::to_value(&receipt)
+        .map_err(|e| format!("serialize receipt value failed: {e}"))?;
     receipt.digest = canonical_sha256_without_digest(&receipt_val);
-    let receipt_line = serde_json::to_string(&receipt).ok()?; // SILENT-OK: None fails closed without writing a corrupt chain line
+    let receipt_line = serde_json::to_string(&receipt)
+        .map_err(|e| format!("serialize receipt line failed: {e}"))?;
     let write_res = OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .and_then(|mut f| writeln!(f, "{receipt_line}"));
     drop(lock_guard);
-    write_res.ok()?;
-    Some(receipt)
+    write_res.map_err(|e| format!("append receipt {} failed: {e}", path.display()))?;
+    Ok(receipt)
 }
 
 #[cfg(test)]

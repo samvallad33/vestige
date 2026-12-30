@@ -14,6 +14,9 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
     last_prompt: &str,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
+    if draft_answer.trim().is_empty() && edited_files.is_empty() {
+        return reasons;
+    }
     let retired: BTreeSet<String> = match storage.superseded_node_ids() {
         Ok(ids) => ids.into_iter().collect(),
         Err(err) => {
@@ -121,7 +124,6 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
         .collect::<Vec<_>>()
         .join("\n");
     let low = no_inline_code.to_ascii_lowercase();
-    let low_with_code = prose_only.to_ascii_lowercase();
     let has_affirmative_pass_claim = |text: &str, phrase: &str| -> bool {
         for (pos, _) in text.match_indices(phrase) {
             let window_start = text.floor_char_boundary(pos.saturating_sub(36));
@@ -155,7 +157,7 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
         "verified passing",
     ]
     .iter()
-    .any(|p| has_affirmative_pass_claim(&low, p) || has_affirmative_pass_claim(&low_with_code, p));
+    .any(|p| has_affirmative_pass_claim(&low, p));
     if !edited_files.is_empty()
         && claims_verified_pass
         && passed_gates.is_empty()

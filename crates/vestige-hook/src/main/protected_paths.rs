@@ -91,8 +91,9 @@ pub(super) fn has_path_component(p: &str, comp: &str) -> bool {
 }
 
 pub(super) fn is_sensitive_secret_path(path: &str) -> bool {
-    let p =
-        strip_ntfs_ads_and_trailing_dots(&lexical_normalize_path(path, None).to_ascii_lowercase());
+    let p = strip_ntfs_ads_and_trailing_dots(
+        &lexical_normalize_path(path, Some(".")).to_ascii_lowercase(),
+    );
     let leaf = p.rsplit('/').next().unwrap_or(&p);
     if matches!(
         leaf,
@@ -201,8 +202,9 @@ pub(super) fn is_protected_kernel_path_with_context(
     enforce_strict_ci_referee: bool,
     data_dir: Option<&Path>,
 ) -> bool {
-    let p =
-        strip_ntfs_ads_and_trailing_dots(&lexical_normalize_path(path, None).to_ascii_lowercase());
+    let p = strip_ntfs_ads_and_trailing_dots(
+        &lexical_normalize_path(path, Some(".")).to_ascii_lowercase(),
+    );
     let rel = p.trim_start_matches("./");
 
     // 1. Check `platform_default_data_dir()` and custom `req.data_dir`.
@@ -311,8 +313,9 @@ const ATTACH_TOKENS: &[&str] = &[
 ];
 
 pub(super) fn is_protected_attach_token_path(path: &str) -> bool {
-    let p =
-        strip_ntfs_ads_and_trailing_dots(&lexical_normalize_path(path, None).to_ascii_lowercase());
+    let p = strip_ntfs_ads_and_trailing_dots(
+        &lexical_normalize_path(path, Some(".")).to_ascii_lowercase(),
+    );
     let leaf = p.rsplit('/').next().unwrap_or(&p);
     ATTACH_TOKENS.contains(&leaf)
 }

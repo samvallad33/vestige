@@ -226,7 +226,9 @@ fn compiled_rules_sha256_tamper_detection_explicit_rule_syntax_and_vestige_spoof
     )
     .expect("upsert explicit RULE");
 
-    let loaded = load_snapshot(dir.path());
+    let loaded = try_load_snapshot(dir.path())
+        .expect("load valid snapshot")
+        .unwrap_or_default();
     assert!(
         !loaded.rules.is_empty(),
         "valid compiled_rules.json must load cleanly"
@@ -306,7 +308,10 @@ fn compiled_rules_sha256_tamper_detection_explicit_rule_syntax_and_vestige_spoof
             created_at_ms: 1_700_000_000_000,
         });
         save_snapshot_atomic(dir.path(), &mut set).expect("save path rule");
-        let path_engine = RuleEngine::new(&load_snapshot(dir.path()));
+        let path_snap = try_load_snapshot(dir.path())
+            .expect("load path snapshot")
+            .unwrap_or_default();
+        let path_engine = RuleEngine::new(&path_snap);
         let sym_hits = path_engine.evaluate_tool_payload(
             "Write",
             Some("alias.txt"),
@@ -363,7 +368,9 @@ fn compiled_rules_sha256_tamper_detection_explicit_rule_syntax_and_vestige_spoof
     )
     .expect("write tampered compiled_rules.json");
 
-    let after_tamper = load_snapshot(dir.path());
+    let after_tamper = try_load_snapshot(dir.path())
+        .unwrap_or_default()
+        .unwrap_or_default();
     assert!(
         after_tamper.rules.is_empty(),
         "load_snapshot must reject compiled_rules.json when sha256 does not match canonical_rules_sha256"

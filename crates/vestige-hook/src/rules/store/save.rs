@@ -12,13 +12,13 @@ pub(super) fn save_snapshot_atomic_locked(
     set.schema_version = RULES_SCHEMA_VERSION;
     set.revision = set.revision.saturating_add(1);
     set.updated_at_ms = now_epoch_ms();
-    set.sha256 = canonical_rules_sha256(&set.rules);
+    set.sha256 = canonical_rules_sha256(&set.rules)?;
 
     let json =
         serde_json::to_vec_pretty(set).map_err(|e| format!("serialize rules failed: {e}"))?;
     let verified: CompiledRuleSet = serde_json::from_slice(&json)
         .map_err(|e| format!("verify serialized rules failed: {e}"))?;
-    let verified_sha = canonical_rules_sha256(&verified.rules);
+    let verified_sha = canonical_rules_sha256(&verified.rules)?;
     if verified.sha256 != verified_sha {
         return Err(format!(
             "verify serialized rules sha256 mismatch: expected {}, got {verified_sha}",

@@ -27,7 +27,9 @@ pub struct WaiverEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WaiverFile {
     version: u32,
+    #[serde(default)]
     entries: Vec<WaiverEntry>,
+    #[serde(default)]
     mac_blake3: String,
 }
 
@@ -120,7 +122,6 @@ pub fn load_active_waivers(data_dir: &Path) -> Result<Vec<WaiverEntry>, String> 
             path.display()
         ));
     }
-    let key = read_existing_offline_key(data_dir)?;
     let raw = fs::read_to_string(&path).map_err(|e| {
         format!(
             "OP-WAIVER-CORRUPT: failed reading `{}` ({e})",
@@ -133,6 +134,10 @@ pub fn load_active_waivers(data_dir: &Path) -> Result<Vec<WaiverEntry>, String> 
             path.display()
         )
     })?;
+    if file.version == 1 {
+        // Legacy unsigned v1 waivers grant zero active waivers without crashing clean Stop turns.
+        return Ok(Vec::new());
+    }
     if file.version != 2 {
         return Err(format!(
             "OP-WAIVER-CORRUPT: unsupported waivers version {} in `{}`",
@@ -140,6 +145,7 @@ pub fn load_active_waivers(data_dir: &Path) -> Result<Vec<WaiverEntry>, String> 
             path.display()
         ));
     }
+    let key = read_existing_offline_key(data_dir)?;
     let expected = compute_waiver_mac_hex(&key, file.version, &file.entries)?;
     if !constant_time_eq_ascii(&file.mac_blake3, &expected) {
         return Err(format!(
@@ -152,40 +158,20 @@ pub fn load_active_waivers(data_dir: &Path) -> Result<Vec<WaiverEntry>, String> 
 
 static NONCE: AtomicU64 = AtomicU64::new(1);
 
-struct WaiverLockGuard(PathBuf);
-
-impl Drop for WaiverLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0); // SILENT-OK: best-effort lock cleanup on drop
-    }
-}
-
-fn acquire_waivers_lock(data_dir: &Path) -> Result<WaiverLockGuard, String> {
+fn acquire_waivers_lock(data_dir: &Path) -> Result<fs::File, String> {
     let dir = data_dir.join("reflex");
     fs::create_dir_all(&dir).map_err(|e| format!("create reflex dir {}: {e}", dir.display()))?;
     let lock_path = dir.join("waivers.lock");
-    for _ in 0..20 {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(_) => return Ok(WaiverLockGuard(lock_path)),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(err) => {
-                return Err(format!(
-                    "acquire waivers lock {} failed: {err}",
-                    lock_path.display()
-                ));
-            }
-        }
-    }
-    Err(format!(
-        "timed out acquiring waivers lock {}",
-        lock_path.display()
-    ))
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("open waivers lock {} failed: {e}", lock_path.display()))?;
+    file.lock()
+        .map_err(|e| format!("acquire waivers lock {} failed: {e}", lock_path.display()))?;
+    Ok(file)
 }
 
 pub fn add_owner_waiver_with_key(
@@ -260,10 +246,40 @@ pub fn add_owner_waiver_with_key(
     let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
     let body = serde_json::to_string_pretty(&wf).map_err(|e| format!("serialize: {e}"))?;
     fs::write(&tmp, &body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, &path).map_err(|e| {
+    let mut last_err = None;
+    let backoffs = [5u64, 10, 20, 40, 80, 160];
+    let mut renamed = false;
+    for attempt in 0..=backoffs.len() {
+        match fs::rename(&tmp, &path) {
+            Ok(()) => {
+                renamed = true;
+                break;
+            }
+            Err(err)
+                if attempt < backoffs.len()
+                    && (err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32 | 33))) =>
+            {
+                last_err = Some(err);
+                if let Some(&ms) = backoffs.get(attempt) {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+    if !renamed {
         let _ = fs::remove_file(&tmp); // SILENT-OK: leftover temp file only; the rename error is reported
-        format!("rename {} -> {}: {e}", tmp.display(), path.display())
-    })?;
+        let detail = last_err.map_or_else(|| "unknown error".to_string(), |e| e.to_string());
+        return Err(format!(
+            "rename {} -> {}: {detail}",
+            tmp.display(),
+            path.display()
+        ));
+    }
     Ok(entry)
 }
 

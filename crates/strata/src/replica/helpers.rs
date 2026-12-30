@@ -274,9 +274,15 @@ pub(super) fn extend_file(path: &Path, offset: u64, bytes: &[u8]) -> Result<(), 
         }
         Ok(())
     })();
-    if res.is_err() {
-        let _ = file.set_len(offset); // SILENT-OK: best-effort truncate back after failed append/verify
-        let _ = sync::sync_file(&file, SyncPurpose::Segment); // SILENT-OK: best-effort sync after rollback truncate
+    if let Err(orig_err) = res {
+        let rb_len = file.set_len(offset);
+        let rb_sync = sync::sync_file(&file, SyncPurpose::Segment);
+        if let Err(rb_err) = rb_len.and(rb_sync) {
+            return Err(StrataError::Corrupt(format!(
+                "{orig_err}; rollback truncate/sync failed: {rb_err}"
+            )));
+        }
+        return Err(orig_err);
     }
     res
 }

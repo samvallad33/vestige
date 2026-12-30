@@ -168,8 +168,9 @@ use readonly_inline::{
     is_ident_byte, is_strictly_readonly_inline_script,
 };
 use receipts::{
-    append_receipt, compute_action_digest, ct_eq_hex_digest, read_tail_window, sha256_hex,
-    today_receipts_path, try_consume_single_use_permit, write_canonical_json,
+    append_receipt, append_receipt_logged, compute_action_digest, ct_eq_hex_digest,
+    read_tail_window, sha256_hex, today_receipts_path, try_consume_single_use_permit,
+    write_canonical_json,
 };
 use secrets_pipes::{
     check_encoded_pipe_exec_ast, check_remote_pipe_exec_ast, contains_high_confidence_secret,
@@ -182,8 +183,9 @@ use stdin_scripts::extract_stdin_script_fragments;
 use stop_rules::{
     check_stop_compiled_rules, emit_dispatch_stop_block_with_sys, extract_reflex_rule_code,
     format_dispatch_deny, format_stop_stderr, full_offline_rule_text, has_active_stop_output_rules,
-    has_pending_post_spool, replay_pending_post_spool, replay_pending_post_spool_with_timeout,
-    sanitize_tool_input_for_ipc, spool_pending_post, trim_ipc_field_str,
+    has_pending_post_spool, maybe_run_stop_ablate, record_ablate_post_tool_use_with_input,
+    replay_pending_post_spool_with_timeout, sanitize_tool_input_for_ipc, spool_pending_post,
+    trim_ipc_field_str,
 };
 use tamper_lessons::{check_offline_lessons, check_vestige_cli_tamper};
 use test_integrity::check_write_ironclad;
@@ -1220,10 +1222,37 @@ fn evaluate_gate_with_home(req: &EvalReq, home: &Path) -> EvalVerdict {
     let snap = match snap_res {
         Ok(s) => s,
         Err(err) => {
-            let _ = vestige_hook::rules::preserve_corrupt_snapshot_copy(&primary_data_dir);
+            if let Some(copy_path) =
+                vestige_hook::rules::preserve_corrupt_snapshot_copy(&primary_data_dir)
+            {
+                eprintln!(
+                    "vestige-hook: preserved corrupt snapshot copy at {}",
+                    copy_path.display()
+                );
+            }
             if read_or_vestige_exempt {
-                // The rules of the stores that still verify keep applying.
-                vestige_hook::rules::load_merged_snapshot(&primary_data_dir, &extra_dirs)
+                // Keep applying the rules from every store whose snapshot still verifies.
+                let mut merged = vestige_hook::rules::CompiledRuleSet::default();
+                let mut seen = std::collections::HashSet::new();
+                for dir in std::iter::once(&primary_data_dir).chain(extra_dirs.iter()) {
+                    match vestige_hook::rules::try_load_snapshot(dir) {
+                        Ok(Some(extra)) => {
+                            for rule in extra.rules {
+                                if seen.insert(rule.rule_id.clone()) {
+                                    merged.rules.push(rule);
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(load_err) => {
+                            eprintln!(
+                                "vestige-hook: skipping unreadable rules store {} on read: {load_err}",
+                                dir.display()
+                            );
+                        }
+                    }
+                }
+                merged
             } else {
                 return deny_verdict(started, "OP-RULES-CORRUPT", err.to_string());
             }
@@ -1403,15 +1432,15 @@ fn run_dispatch_cmd(args: &[String]) {
             | "afteragent"
             | "afteragentresponse"
             | "taskcomplete"
-            | "subagentstop"
-            | "subagent_stop"
             | "post_cascade_response"
     );
+    let is_stop_or_subagent_stop =
+        is_stop || matches!(ev_lower.as_str(), "subagentstop" | "subagent_stop");
     let emit_parse_fail = |err_msg: &str| {
         if mode == HookMode::Shadow {
             return;
         }
-        emit_dispatch_output(if is_stop {
+        emit_dispatch_output(if is_stop_or_subagent_stop {
             format_dispatch_stop_block(
                 &rt_lower,
                 &format!("Vestige gate (OP-PARSE-FAIL): {err_msg}"),
@@ -1575,6 +1604,12 @@ fn run_dispatch_cmd(args: &[String]) {
             let mut ctx_parts: Vec<String> = Vec::new();
             let mut sys_msgs: Vec<String> = Vec::new();
             let mut daemon_answered = false;
+            if !session_id.is_empty()
+                && !data_dir.join(".serve.endpoint").is_file()
+                && let Err(err) = try_autostart_daemon(&data_dir)
+            {
+                eprintln!("vestige-hook: daemon autostart failed on UserPromptSubmit: {err}");
+            }
             if !session_id.is_empty() && data_dir.join(".serve.endpoint").is_file() {
                 let shared_deadline = Instant::now() + Duration::from_millis(8_000);
                 let remaining_ms = || -> u64 {
@@ -1693,9 +1728,20 @@ fn run_dispatch_cmd(args: &[String]) {
             match read_transcript_last_assistant_message_detailed(tp) {
                 TranscriptReadOutcome::Found(msg) => msg,
                 TranscriptReadOutcome::ReadError { path, reason } => {
-                    eprintln!(
-                        "Vestige warning (OP-STOP-UNREADABLE disabled): transcript unreadable at `{path}` ({reason})."
-                    );
+                    let relax_fc = std::env::var("VESTIGE_RELAX_FAIL_CLOSED").as_deref() == Ok("1");
+                    if !no_enforce
+                        && !relax_fc
+                        && has_active_stop_output_rules(&data_dir).unwrap_or(true)
+                    {
+                        let block_msg = format!(
+                            "Vestige gate (OP-STOP-UNREADABLE): could not read transcript `{path}` ({reason}). Cannot verify Stop output rules safely."
+                        );
+                        let sys_msg = format!(
+                            "Vestige gate (OP-STOP-UNREADABLE): transcript unreadable at `{path}` ({reason})."
+                        );
+                        emit_dispatch_stop_block_with_sys(&rt_lower, &block_msg, Some(&sys_msg));
+                        return;
+                    }
                     String::new()
                 }
                 TranscriptReadOutcome::NoPath | TranscriptReadOutcome::NoText => String::new(),
@@ -1715,13 +1761,15 @@ fn run_dispatch_cmd(args: &[String]) {
                 } else {
                     (None, None)
                 };
-                let _ = append_receipt(
+                if let Err(err) = append_receipt(
                     &today_receipts_path(&operator_home_dir()),
                     &req,
                     &verdict,
                     dec_ov,
                     via_ov,
-                );
+                ) {
+                    eprintln!("vestige-hook: Stop audit receipt write failed: {err}");
+                }
             }
             if !no_enforce {
                 emit_dispatch_output(format_dispatch_stop_block(&rt_lower, &reason));
@@ -1738,17 +1786,43 @@ fn run_dispatch_cmd(args: &[String]) {
                 }
                 return;
             }
-            if has_pending_post_spool(&data_dir) && !no_enforce {
-                let probe_err = replay_pending_post_spool(&data_dir);
-                if probe_err.is_err() {
-                    let _ = try_autostart_daemon(&data_dir);
+            let stop_deadline = Instant::now() + Duration::from_millis(COLD_START_MS);
+            if has_pending_post_spool(&data_dir) {
+                let left_ms = u64::try_from(
+                    stop_deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis(),
+                )
+                .unwrap_or(0)
+                .min(2_500);
+                let mut replay_res = replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0);
+                if replay_res.is_err() && !no_enforce {
+                    if let Err(err) = try_autostart_daemon(&data_dir) {
+                        eprintln!("vestige-hook: daemon autostart failed: {err}");
+                    }
+                    let retry_ms = u64::try_from(
+                        stop_deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_millis(),
+                    )
+                    .unwrap_or(0)
+                    .min(2_500);
+                    if retry_ms > 0 {
+                        replay_res =
+                            replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500);
+                    }
                 }
-            }
-            if has_pending_post_spool(&data_dir)
-                && let Err(replay_err) =
-                    replay_pending_post_spool_with_timeout(&data_dir, 4_000, 2_000)
-            {
-                eprintln!("Vestige warning (spool replay deferred on Stop): {replay_err}");
+                if let Err(replay_err) = replay_res {
+                    let relax_fc = std::env::var("VESTIGE_RELAX_FAIL_CLOSED").as_deref() == Ok("1");
+                    if !no_enforce && !relax_fc {
+                        emit_dispatch_output(format_dispatch_stop_block(
+                            &rt_lower,
+                            &format!("Vestige gate (OP-FAIL-CLOSED): {replay_err}"),
+                        ));
+                        return;
+                    }
+                    eprintln!("Vestige warning (spool replay deferred on Stop): {replay_err}");
+                }
             }
             let rfx_params = json!({
                 "event": "Stop",
@@ -1759,21 +1833,41 @@ fn run_dispatch_cmd(args: &[String]) {
                 "agent": req.agent_id.as_deref().unwrap_or(""),
                 "last_assistant_message": stop_msg,
             });
-            let startup_retry_ms = if no_enforce { 0 } else { 1_500 };
+            let rpc_budget_ms = u64::try_from(
+                stop_deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis(),
+            )
+            .unwrap_or(500)
+            .clamp(500, BLOCKING_ANSWER_MS);
+            let startup_retry_ms = if no_enforce {
+                0
+            } else {
+                rpc_budget_ms.min(1_500)
+            };
             let mut stop_rpc = try_daemon_reflex_detailed_with_reload(
                 &data_dir,
                 &rfx_params,
-                BLOCKING_ANSWER_MS,
+                rpc_budget_ms,
                 startup_retry_ms,
                 !no_enforce,
             );
             if matches!(stop_rpc, DaemonRpcResult::Unreachable(_)) && !no_enforce {
-                let _ = try_autostart_daemon(&data_dir);
+                if let Err(err) = try_autostart_daemon(&data_dir) {
+                    eprintln!("vestige-hook: daemon autostart failed: {err}");
+                }
+                let retry_budget_ms = u64::try_from(
+                    stop_deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis(),
+                )
+                .unwrap_or(500)
+                .clamp(500, BLOCKING_ANSWER_MS);
                 stop_rpc = try_daemon_reflex_detailed_with_reload(
                     &data_dir,
                     &rfx_params,
-                    BLOCKING_ANSWER_MS,
-                    2_000,
+                    retry_budget_ms,
+                    retry_budget_ms.min(2_000),
                     false,
                 );
             }
@@ -1808,17 +1902,52 @@ fn run_dispatch_cmd(args: &[String]) {
                                 .and_then(Value::as_str)
                                 .unwrap_or("Vestige Reflex blocked Stop.");
                             emit_dispatch_stop_block_with_sys(&rt_lower, reason, sys_msg);
-                        } else if let Some(msg) = sys_msg
-                            && let Some(out) = attach_system_message_for_dialect(
+                            return;
+                        }
+                        let base_out = sys_msg.and_then(|msg| {
+                            attach_system_message_for_dialect(&rt_lower, "Stop", None, Some(msg))
+                        });
+                        let ablate_budget_ms = u64::try_from(
+                            stop_deadline
+                                .saturating_duration_since(Instant::now())
+                                .as_millis(),
+                        )
+                        .unwrap_or(0)
+                        .min(1_500);
+                        if ablate_budget_ms >= 150
+                            && let Some(ablate_out) = maybe_run_stop_ablate(
+                                &cwd,
+                                &session_id,
                                 &rt_lower,
-                                "Stop",
-                                None,
-                                Some(msg),
+                                &parsed,
+                                ablate_budget_ms,
                             )
                         {
+                            let merged = if let Some(b) = base_out {
+                                let mut obj = b.as_object().cloned().unwrap_or_default(); // SILENT-OK: dialect output is JSON object
+                                if let Some(a_obj) = ablate_out.as_object() {
+                                    for (k, v) in a_obj {
+                                        if k == "systemMessage"
+                                            && let (Some(prev), Some(next)) =
+                                                (obj.get(k).and_then(Value::as_str), v.as_str())
+                                        {
+                                            obj.insert(k.clone(), json!(format!("{prev}\n{next}")));
+                                        } else {
+                                            obj.insert(k.clone(), v.clone());
+                                        }
+                                    }
+                                }
+                                Value::Object(obj)
+                            } else {
+                                ablate_out
+                            };
+                            emit_dispatch_output((0, Some(merged), None));
+                        } else if let Some(out) = base_out {
                             emit_dispatch_output((0, Some(out), None));
                         }
+                        return;
                     }
+                    return;
                 }
                 DaemonRpcResult::Timeout(msg) => {
                     if !no_enforce {
@@ -1838,6 +1967,7 @@ fn run_dispatch_cmd(args: &[String]) {
                     ) {
                         emit_dispatch_output((0, Some(out), None));
                     }
+                    return;
                 }
                 DaemonRpcResult::Unreachable(_)
                 | DaemonRpcResult::ErrorReply(_)
@@ -1857,6 +1987,7 @@ fn run_dispatch_cmd(args: &[String]) {
                             "Vestige gate (OP-FAIL-CLOSED): Reflex server unreachable on Stop; blocked fail-closed.",
                         ));
                     }
+                    return;
                 }
             }
         } else if no_enforce
@@ -1868,6 +1999,12 @@ fn run_dispatch_cmd(args: &[String]) {
             )
         {
             emit_dispatch_output((0, Some(out), None));
+            return;
+        }
+        if let Some(ablate_out) =
+            maybe_run_stop_ablate(&cwd, &session_id, &rt_lower, &parsed, 1_500)
+        {
+            emit_dispatch_output((0, Some(ablate_out), None));
         }
         return;
     }
@@ -2108,13 +2245,15 @@ fn run_dispatch_cmd(args: &[String]) {
                     } else {
                         (None, None)
                     };
-                    let _ = append_receipt(
+                    if let Err(err) = append_receipt(
                         &today_receipts_path(&operator_home_dir()),
                         &req,
                         &verdict,
                         dec_ov,
                         via_ov,
-                    );
+                    ) {
+                        eprintln!("vestige-hook: SubagentStop audit receipt write failed: {err}");
+                    }
                 }
                 if !no_enforce {
                     emit_dispatch_output(format_dispatch_stop_block(&rt_lower, &reason));
@@ -2131,19 +2270,47 @@ fn run_dispatch_cmd(args: &[String]) {
                     }
                     return;
                 }
-                if has_pending_post_spool(&data_dir) && !no_enforce {
-                    let probe_err = replay_pending_post_spool(&data_dir);
-                    if probe_err.is_err() {
-                        let _ = try_autostart_daemon(&data_dir);
+                let sub_deadline = Instant::now() + Duration::from_millis(COLD_START_MS);
+                if has_pending_post_spool(&data_dir) {
+                    let left_ms = u64::try_from(
+                        sub_deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_millis(),
+                    )
+                    .unwrap_or(0)
+                    .min(2_500);
+                    let mut replay_res =
+                        replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0);
+                    if replay_res.is_err() && !no_enforce {
+                        if let Err(err) = try_autostart_daemon(&data_dir) {
+                            eprintln!("vestige-hook: daemon autostart failed: {err}");
+                        }
+                        let retry_ms = u64::try_from(
+                            sub_deadline
+                                .saturating_duration_since(Instant::now())
+                                .as_millis(),
+                        )
+                        .unwrap_or(0)
+                        .min(2_500);
+                        if retry_ms > 0 {
+                            replay_res =
+                                replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500);
+                        }
                     }
-                }
-                if has_pending_post_spool(&data_dir)
-                    && let Err(replay_err) =
-                        replay_pending_post_spool_with_timeout(&data_dir, 4_000, 2_000)
-                {
-                    eprintln!(
-                        "Vestige warning (spool replay deferred on SubagentStop): {replay_err}"
-                    );
+                    if let Err(replay_err) = replay_res {
+                        let relax_fc =
+                            std::env::var("VESTIGE_RELAX_FAIL_CLOSED").as_deref() == Ok("1");
+                        if !no_enforce && !relax_fc {
+                            emit_dispatch_output(format_dispatch_stop_block(
+                                &rt_lower,
+                                &format!("Vestige gate (OP-FAIL-CLOSED): {replay_err}"),
+                            ));
+                            return;
+                        }
+                        eprintln!(
+                            "Vestige warning (spool replay deferred on SubagentStop): {replay_err}"
+                        );
+                    }
                 }
                 let fwd_tool_input = sanitize_tool_input_for_ipc(&forward_subagent_tool_input(
                     canonical_ev,
@@ -2176,7 +2343,9 @@ fn run_dispatch_cmd(args: &[String]) {
                     startup_retry_ms,
                 );
                 if matches!(sub_rpc, DaemonRpcResult::Unreachable(_)) && !no_enforce {
-                    let _ = try_autostart_daemon(&data_dir);
+                    if let Err(err) = try_autostart_daemon(&data_dir) {
+                        eprintln!("vestige-hook: daemon autostart failed: {err}");
+                    }
                     sub_rpc = try_daemon_reflex_detailed(
                         &data_dir,
                         &rfx_params,
@@ -2250,7 +2419,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 "call": call_id,
                 "tool": req.tool_name,
                 "command": req.command.unwrap_or_default(),
-                "file": req.file_path.unwrap_or_default(),
+                "file": req.file_path.as_deref().unwrap_or(""),
                 "cwd": cwd,
                 "host": runtime,
                 "agent": req.agent_id.unwrap_or_default(),
@@ -2265,6 +2434,15 @@ fn run_dispatch_cmd(args: &[String]) {
             });
             match try_daemon_reflex_detailed(&data_dir, &rfx_params, 3_500, 0) {
                 DaemonRpcResult::Ok(rfx) => {
+                    if matches!(forward_ev, "PostToolUse" | "PostToolUseFailure") {
+                        record_ablate_post_tool_use_with_input(
+                            &cwd,
+                            &session_id,
+                            &req.tool_name,
+                            req.file_path.as_deref().unwrap_or(""),
+                            Some(&fwd_tool_input),
+                        );
+                    }
                     let base_sys = rfx.get("systemMessage").and_then(Value::as_str);
                     let eff_sys = (no_enforce && canonical_ev == "SessionStart")
                         .then(|| append_system_message(base_sys, ENFORCEMENT_OFF_MSG));
@@ -2332,6 +2510,13 @@ fn run_dispatch_cmd(args: &[String]) {
                 | DaemonRpcResult::ErrorReply(_)
                 | DaemonRpcResult::BadReply(_) => {
                     if matches!(forward_ev, "PostToolUse" | "PostToolUseFailure") {
+                        record_ablate_post_tool_use_with_input(
+                            &cwd,
+                            &session_id,
+                            &req.tool_name,
+                            req.file_path.as_deref().unwrap_or(""),
+                            Some(&fwd_tool_input),
+                        );
                         spool_pending_post(&data_dir, &session_id, &rfx_params);
                     } else if with_reflex
                         && matches!(canonical_ev, "SessionStart" | "SubagentStart")
@@ -2379,8 +2564,8 @@ fn run_dispatch_cmd(args: &[String]) {
     let hook_t0 = Instant::now();
     let (mut verdict, receipt) =
         eval_with_permit_and_receipt(&req, write_receipt && !with_reflex, mode);
-    let strict_noisy = std::env::var("VESTIGE_STRICT_NOISY_RULES").as_deref() == Ok("1");
-    if !strict_noisy
+    let relax_noisy = std::env::var("VESTIGE_RELAX_NOISY_RULES").as_deref() == Ok("1");
+    if relax_noisy
         && verdict.deny
         && matches!(verdict.rule_id.as_deref(), Some("OP-005" | "OP-008"))
     {
@@ -2393,7 +2578,7 @@ fn run_dispatch_cmd(args: &[String]) {
     }
     if !with_reflex || (verdict.deny && mode == HookMode::Enforce) {
         let final_receipt = if with_reflex && write_receipt && verdict.deny {
-            append_receipt(
+            append_receipt_logged(
                 &today_receipts_path(&env_dir_or("OPERATOR_HOME", ".operator")),
                 &req,
                 &verdict,
@@ -2435,23 +2620,36 @@ fn run_dispatch_cmd(args: &[String]) {
                 is_timeout: false,
             }
         } else {
-            if !exempt_read && has_pending_post_spool(&data_dir) && !no_enforce {
-                let probe_err = replay_pending_post_spool(&data_dir);
-                if probe_err.is_err() {
-                    let _ = try_autostart_daemon(&data_dir);
+            if !exempt_read && has_pending_post_spool(&data_dir) {
+                let left_ms = u64::try_from(
+                    cold_deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis(),
+                )
+                .unwrap_or(0)
+                .min(2_500);
+                let mut replay_res = replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0);
+                if replay_res.is_err() && !no_enforce {
+                    if let Err(err) = try_autostart_daemon(&data_dir) {
+                        eprintln!("vestige-hook: daemon autostart failed: {err}");
+                    }
+                    let retry_ms = u64::try_from(
+                        cold_deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_millis(),
+                    )
+                    .unwrap_or(0)
+                    .min(2_500);
+                    if retry_ms > 0 {
+                        replay_res =
+                            replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500);
+                    }
                 }
-            }
-            if !exempt_read
-                && has_pending_post_spool(&data_dir)
-                && let Err(replay_err) = {
-                    let left = cold_deadline.saturating_duration_since(Instant::now());
-                    let left_ms = u64::try_from(left.as_millis())
-                        .unwrap_or(2_500)
-                        .clamp(1_000, 5_000);
-                    replay_pending_post_spool_with_timeout(&data_dir, left_ms, 2_000)
+                if let Err(replay_err) = replay_res {
+                    eprintln!(
+                        "Vestige warning (spool replay deferred on PreToolUse): {replay_err}"
+                    );
                 }
-            {
-                eprintln!("Vestige warning (spool replay deferred on PreToolUse): {replay_err}");
             }
             {
                 let effective_call_id = if call_id.trim().is_empty() {
@@ -2470,6 +2668,10 @@ fn run_dispatch_cmd(args: &[String]) {
                     "host": runtime,
                     "agent": req.agent_id.as_deref().unwrap_or(""),
                     "completed_tools": req.completed_tools,
+                    "synthetic_probe": parsed
+                        .get("synthetic_probe")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                     "tool_input": sanitize_tool_input_for_ipc(&req.tool_input),
                 });
                 let mut rpc = try_daemon_reflex_detailed_with_reload(
@@ -2521,7 +2723,9 @@ fn run_dispatch_cmd(args: &[String]) {
                     latency_us: u64::from(gate_latency_us),
                 };
                 let allow_receipt = write_receipt
-                    .then(|| append_receipt(&op_receipts_path, &req, &allow_verdict, None, None))
+                    .then(|| {
+                        append_receipt_logged(&op_receipts_path, &req, &allow_verdict, None, None)
+                    })
                     .flatten();
                 if write_receipt && allow_receipt.is_none() && !exempt_read {
                     let fail_v = EvalVerdict {
@@ -2569,7 +2773,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 };
                 let stop_receipt = write_receipt
                     .then(|| {
-                        append_receipt(
+                        append_receipt_logged(
                             &op_receipts_path,
                             &req,
                             &deny_verdict,
@@ -2611,7 +2815,7 @@ fn run_dispatch_cmd(args: &[String]) {
                     };
                     let stop_receipt = write_receipt
                         .then(|| {
-                            append_receipt(
+                            append_receipt_logged(
                                 &op_receipts_path,
                                 &req,
                                 &fail_verdict,
@@ -2648,7 +2852,9 @@ fn run_dispatch_cmd(args: &[String]) {
                         );
                     }
                     let allow_receipt = write_receipt
-                        .then(|| append_receipt(&op_receipts_path, &req, &verdict, None, None))
+                        .then(|| {
+                            append_receipt_logged(&op_receipts_path, &req, &verdict, None, None)
+                        })
                         .flatten();
                     emit_pre_tool_telemetry(
                         &data_dir,

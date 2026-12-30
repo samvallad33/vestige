@@ -1,9 +1,70 @@
 use super::{
     GENESIS_PREV, GateReceipt, GuardDecision, GuardEvalRequest, GuardEvalVerdict, OpenOptions,
-    Path, Utc, Value, Write, acquire_receipt_lock, canonical_sha256_without_digest,
-    compute_action_digest, emit_pre_tool_telemetry, fs, json, read_last_chain_digest_in_dir,
-    read_last_receipt_digest,
+    Path, Utc, Value, Write, acquire_receipt_lock, compute_action_digest, emit_pre_tool_telemetry,
+    fs, read_last_chain_digest_in_dir, read_last_receipt_digest, sha256_hex_bytes,
 };
+
+fn push_json_string(s: &str, out: &mut String) {
+    use std::fmt::Write as _;
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32); // SILENT-OK: fmt::Write to String cannot fail
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+pub fn canonical_sha256_without_digest(val: &Value) -> String {
+    fn write_canonical(v: &Value, out: &mut String, top: bool) {
+        match v {
+            Value::Null => out.push_str("null"),
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Number(n) => out.push_str(&n.to_string()),
+            Value::String(s) => push_json_string(s, out),
+            Value::Array(a) => {
+                out.push('[');
+                for (i, x) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_canonical(x, out, false);
+                }
+                out.push(']');
+            }
+            Value::Object(o) => {
+                let mut keys: Vec<&String> =
+                    o.keys().filter(|k| !(top && *k == "digest")).collect();
+                keys.sort();
+                out.push('{');
+                for (i, k) in keys.into_iter().enumerate() {
+                    if let Some(child) = o.get(k) {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        push_json_string(k, out);
+                        out.push(':');
+                        write_canonical(child, out, false);
+                    }
+                }
+                out.push('}');
+            }
+        }
+    }
+    let mut text = String::new();
+    write_canonical(val, &mut text, true);
+    sha256_hex_bytes(text.as_bytes())
+}
 
 pub(super) fn append_receipt_with_decision_and_action(
     path: &Path,
@@ -78,11 +139,13 @@ pub(super) fn append_receipt_with_decision_and_action(
         provider_id: verdict.provider_id.clone(),
         latency_us: verdict.latency_us,
     };
-    receipt.digest = canonical_sha256_without_digest(
-        &serde_json::to_value(&receipt).unwrap_or_else(|_| json!({})), // SILENT-OK: GateReceipt contains only serializable scalars and Strings
-    );
+    let receipt_val = serde_json::to_value(&receipt)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    receipt.digest = canonical_sha256_without_digest(&receipt_val);
+    let receipt_line = serde_json::to_string(&receipt)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(f, "{}", serde_json::to_string(&receipt).unwrap_or_default())?; // SILENT-OK: GateReceipt serialization is infallible for plain structs
+    writeln!(f, "{receipt_line}")?;
     emit_pre_tool_telemetry(req, verdict, Some(&receipt));
     Ok(receipt)
 }

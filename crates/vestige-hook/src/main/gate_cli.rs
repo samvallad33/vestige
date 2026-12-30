@@ -140,10 +140,35 @@ pub(super) fn load_session_completed_tools(data_dir: &Path, session_id: &str) ->
     let Some(path) = completed_tools_path(data_dir, session_id) else {
         return Vec::new();
     };
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
+    let raw = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => {
+            eprintln!(
+                "vestige-hook: failed reading completed_tools {}: {err}",
+                path.display()
+            );
+            return Vec::new();
+        }
     };
-    serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()
+    match serde_json::from_str::<Vec<String>>(&raw) {
+        Ok(items) => items,
+        Err(err) => {
+            let corrupt = path.with_extension("json.corrupt");
+            eprintln!(
+                "vestige-hook: corrupt completed_tools {} ({err}); quarantining to {}",
+                path.display(),
+                corrupt.display()
+            );
+            if let Err(move_err) = fs::rename(&path, &corrupt) {
+                eprintln!(
+                    "vestige-hook: failed quarantining {}: {move_err}",
+                    path.display()
+                );
+            }
+            Vec::new()
+        }
+    }
 }
 
 pub(super) fn record_session_completed_tool(data_dir: &Path, session_id: &str, tool_name: &str) {

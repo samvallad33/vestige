@@ -48,7 +48,10 @@ fn is_shell_interpreter_base(base: &str) -> bool {
 fn flag_requests_shell_script(base: &str, flag: &str) -> bool {
     let low = flag.to_ascii_lowercase();
     if matches!(base, "pwsh" | "powershell") {
-        return matches!(low.as_str(), "-c" | "-command" | "/c");
+        return matches!(
+            low.as_str(),
+            "-c" | "-command" | "/c" | "-encodedcommand" | "-enc" | "-ec" | "-e"
+        );
     }
     if base == "cmd" {
         return matches!(low.as_str(), "/c" | "/k" | "/r");
@@ -59,7 +62,8 @@ fn flag_requests_shell_script(base: &str, flag: &str) -> bool {
     low.starts_with('-')
         && !low.starts_with("--")
         && low.len() > 1
-        && low.chars().skip(1).any(|c| c == 'c')
+        && low[1..].bytes().all(|b| b.is_ascii_alphabetic())
+        && low[1..].contains('c')
 }
 
 /// Unwraps leading `env` / `command` / `exec` / `nice` / `nohup` / `timeout` argv elements
@@ -152,6 +156,52 @@ pub(super) fn extract_shell_interpreter_script<'a>(
     while let Some(arg) = argv.get(idx) {
         if arg == "--" || (!arg.starts_with('-') && !arg.starts_with('/')) {
             break;
+        }
+        let low = arg.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "-o" | "+o" | "-O" | "--rcfile" | "--init-file"
+        ) || (matches!(cur_base.as_str(), "pwsh" | "powershell")
+            && matches!(
+                low.as_str(),
+                "-executionpolicy"
+                    | "-ep"
+                    | "-windowstyle"
+                    | "-w"
+                    | "-inputformat"
+                    | "-outputformat"
+                    | "-workingdirectory"
+                    | "-configurationname"
+                    | "-settingsfile"
+            ))
+        {
+            idx += 2;
+            continue;
+        }
+        let attached_len = if matches!(cur_base.as_str(), "cmd") {
+            ((low.starts_with("/c") || low.starts_with("/k") || low.starts_with("/r"))
+                && arg.len() > 2)
+                .then_some(2usize)
+        } else if !matches!(cur_base.as_str(), "pwsh" | "powershell") {
+            if low.starts_with("-c") && arg.len() > 2 {
+                Some(2usize)
+            } else if (low.starts_with("-lc")
+                || low.starts_with("-ec")
+                || low.starts_with("-ic")
+                || low.starts_with("-xc"))
+                && arg.len() > 3
+            {
+                Some(3usize)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(plen) = attached_len
+            && let Some(rest) = arg.get(plen..)
+        {
+            return Some(rest.trim_matches(['"', '\'']));
         }
         if flag_requests_shell_script(&cur_base, arg) {
             return argv.get(idx + 1).map(String::as_str);

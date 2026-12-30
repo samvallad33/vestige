@@ -1,0 +1,9 @@
+# CODEOWNERS-locked allowlist for `vestige-ast-audit --fail-open-audit`.
+# Only intentionally fail-open non-security modules may be listed here.
+paths = [
+  "crates/vestige-hook/src/main/stop_rules/ablate.rs", # Fail-open post-edit ablation attribution ledger
+  "crates/strata/src/mesh/transport.rs",              # QUIC FIN teardown timeout after response bytes already received
+  "crates/vestige-hook/src/rules/robdd.rs",           # Fail-closed bool wrappers (conflict->true, subsumes->false) over try_*
+  "crates/strata/src/mesh/pairing.rs",                # Tolerant mesh peer list reader (missing/corrupt peers.json -> empty list)
+  "crates/strata/src/migrate/source/row.rs",          # Legacy v3 SQLite tag array parser (NULL/malformed JSON -> empty Vec)
+]

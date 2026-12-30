@@ -6,10 +6,11 @@ members = [
     "crates/vestige-hook",
     "crates/vestige-mcp",
     "crates/vestige-telemetry",
-    "crates/vestige-audio",
-    "crates/vestige-observatory",
     "crates/vestige-ast-audit",
     "crates/vestige-wiring-audit",
+    "crates/vestige-ablate",
+    "crates/vestige-contract-tests",
+    "crates/xtask",
 ]
 default-members = [
     "crates/strata",
@@ -83,6 +84,12 @@ opt-level = "z"
 inherits = "release"
 debug = true
 strip = "none"
+
+[profile.ci-release]
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 16
 
 [profile.dev]
 opt-level = 0

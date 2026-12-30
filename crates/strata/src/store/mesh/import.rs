@@ -233,8 +233,14 @@ impl StrataStore {
             }
             Err(err) => {
                 let _ = fs::remove_dir_all(&new_log);
-                if had_meta && meta_backup.exists() {
-                    let _ = fs::rename(&meta_backup, &meta_live);
+                if had_meta
+                    && meta_backup.exists()
+                    && let Err(rb_err) = fs::rename(&meta_backup, &meta_live)
+                {
+                    return Err(crate::error::StrataError::Corrupt(format!(
+                        "{err}; rollback meta rename failed: {rb_err}"
+                    ))
+                    .into());
                 }
                 Err(err)
             }

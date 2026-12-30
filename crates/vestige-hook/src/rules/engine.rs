@@ -55,7 +55,10 @@ fn engine_cache() -> &'static std::sync::Mutex<EngineCacheMap> {
 
 impl RuleEngine {
     pub fn try_cached(set: &CompiledRuleSet) -> Result<std::sync::Arc<Self>, RuleCompileError> {
-        let computed_sha = super::store::canonical_rules_sha256(&set.rules);
+        let computed_sha = match super::store::canonical_rules_sha256(&set.rules) {
+            Ok(h) => h,
+            Err(err) => return Ok(std::sync::Arc::new(Self::new_with_error(set, err))),
+        };
         if !set.sha256.is_empty() && set.sha256 != computed_sha {
             return Ok(std::sync::Arc::new(Self::new_with_error(
                 set,

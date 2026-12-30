@@ -49,7 +49,7 @@ const SAFE_PATH_MARKERS: &[&str] = &[
 ];
 
 fn norm_lower(path: &str) -> String {
-    strip_ntfs_ads_and_trailing_dots(&lexical_normalize_path(path, None).to_ascii_lowercase())
+    strip_ntfs_ads_and_trailing_dots(&lexical_normalize_path(path, Some(".")).to_ascii_lowercase())
 }
 
 fn has_comp(p: &str, c: &str) -> bool {

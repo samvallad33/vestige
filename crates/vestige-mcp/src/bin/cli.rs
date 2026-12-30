@@ -157,7 +157,7 @@ fn emit_output(rendered: &str, out: Option<PathBuf>) -> anyhow::Result<()> {
 }
 
 fn canon_or_keep(path: PathBuf) -> PathBuf {
-    fs::canonicalize(&path).unwrap_or(path)
+    dunce::canonicalize(&path).unwrap_or(path)
 }
 
 fn parse_csv_tags(raw: Option<&str>) -> Vec<String> {
@@ -562,16 +562,32 @@ enum Commands {
         #[arg(long, default_value = "user")]
         scope: String,
     },
-    /// Halpern-Pearl counterfactual hunk ablation + tautological test check
+    /// Post-edit slop ablation (propose/apply/undo/stop-hook) or Halpern-Pearl commit ablation
     Ablate {
         #[arg(long, default_value = ".")]
         repo: PathBuf,
         #[arg(long, default_value = "HEAD")]
         commit: String,
         #[arg(long)]
-        oracle: String,
+        oracle: Option<String>,
         #[arg(long, default_value_t = 16)]
         max_hunks: usize,
+        #[arg(long)]
+        diff: Option<String>,
+        #[arg(long)]
+        apply: Option<String>,
+        #[arg(long)]
+        undo: Option<String>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long, default_value = "propose")]
+        mode: String,
+        #[arg(long)]
+        stop_hook: bool,
+        #[arg(long, default_value = "default")]
+        session: String,
+        #[arg(long, default_value = "claude")]
+        harness: String,
     },
     /// Concealment, secret-pattern, and Biba high-integrity PR audit
     Shield {
@@ -1253,21 +1269,100 @@ fn main() -> anyhow::Result<()> {
             commit,
             oracle,
             max_hunks,
+            diff,
+            apply,
+            undo,
+            force,
+            mode,
+            stop_hook,
+            session,
+            harness,
         } => {
-            let out = current_thread_rt()?
-                .block_on(vestige_mcp::tools::causal_frontier::execute_ablate(Some(
-                    json!({
-                        "repoPath": canon_or_keep(repo).display().to_string(),
-                        "commit": commit,
-                        "oracle_cmd": oracle,
-                        "max_hunks": max_hunks,
-                    }),
-                )))
-                .map_err(|e| anyhow::anyhow!(e))?;
-            print_json(&out)?;
-            if out.get("status") != Some(&json!("completed")) {
-                std::process::exit(2);
+            let repo_root = canon_or_keep(repo);
+            if let Some(id) = undo {
+                let verified = vestige_ablate::undo_receipt(&repo_root, &id, force)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                print_json(&json!({ "ok": true, "undo": id, "preAblationTreeDigest": verified }))?;
+                return Ok(());
             }
+            if let Some(id) = apply {
+                let msg = vestige_ablate::apply_proposal(&repo_root, &id)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                print_json(&json!({ "ok": true, "applied": id, "message": msg }))?;
+                return Ok(());
+            }
+            if let Some(id) = diff {
+                vestige_ablate::ledger::validate_snapshot_id(&id)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                let patch_path = vestige_ablate::ledger::ablate_root(&repo_root)
+                    .join("proposals")
+                    .join(format!("{id}.patch"));
+                let text = std::fs::read_to_string(&patch_path).map_err(|e| {
+                    anyhow::anyhow!("proposal `{}` not found: {e}", patch_path.display())
+                })?;
+                print!("{text}");
+                return Ok(());
+            }
+            if let Some(oracle_cmd) = oracle {
+                let out = current_thread_rt()?
+                    .block_on(vestige_mcp::tools::causal_frontier::execute_ablate(Some(
+                        json!({
+                            "repoPath": repo_root.display().to_string(),
+                            "commit": commit,
+                            "oracle_cmd": oracle_cmd,
+                            "max_hunks": max_hunks,
+                        }),
+                    )))
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                print_json(&out)?;
+                if out.get("status") != Some(&json!("completed")) {
+                    std::process::exit(2);
+                }
+                return Ok(());
+            }
+            let ablate_mode = if mode.eq_ignore_ascii_case("auto") {
+                vestige_ablate::AblateMode::Auto
+            } else {
+                vestige_ablate::AblateMode::Propose
+            };
+            let is_lib_crate = repo_root.join("src/lib.rs").is_file()
+                || fs::read_to_string(repo_root.join("Cargo.toml"))
+                    .is_ok_and(|t| t.contains("[lib]"));
+            let mut strata_guarded_paths = BTreeSet::new();
+            if let Some(home) = vestige_mcp::store_registry::vestige_home_dir() {
+                let lessons_path = home.join(".vestige/store/rules/offline_lessons.json");
+                if let Ok(raw) = fs::read_to_string(&lessons_path)
+                    && let Ok(val) = serde_json::from_str::<Value>(&raw)
+                    && let Some(arr) = val.get("lessons").and_then(Value::as_array)
+                {
+                    for item in arr {
+                        if let Some(fp) = item.get("file").and_then(Value::as_str) {
+                            let norm = fp.trim().trim_start_matches("./").replace('\\', "/");
+                            if !norm.is_empty() {
+                                strata_guarded_paths.insert(norm);
+                            }
+                        }
+                    }
+                }
+            }
+            let cfg = vestige_ablate::AblateConfig {
+                mode: ablate_mode,
+                session_id: session,
+                strata_guarded_paths,
+                is_lib_crate,
+            };
+            let res =
+                vestige_ablate::run_ablate(&repo_root, &cfg).map_err(|e| anyhow::anyhow!(e))?;
+            if stop_hook {
+                let h = vestige_ablate::Harness::from_runtime(&harness);
+                if let Some(feedback) = vestige_ablate::format_stop_feedback(h, &res) {
+                    print_json(&feedback)?;
+                } else {
+                    println!("{{}}");
+                }
+                return Ok(());
+            }
+            print_json(&serde_json::to_value(&res)?)?;
             Ok(())
         }
         Commands::Shield {

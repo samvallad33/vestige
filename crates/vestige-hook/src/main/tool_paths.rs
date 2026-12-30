@@ -1,7 +1,7 @@
 use super::{
-    EvalReq, EvalVerdict, GateReceipt, HashMap, HookMode, Path, append_receipt, base_exe_name,
-    compute_action_digest, decode_ps_encoded_command, env_non_empty, evaluate_gate, fs,
-    has_drive_prefix, is_ps_encoded_flag, is_strictly_readonly_shell_in_cwd, operator_home_dir,
+    EvalReq, EvalVerdict, GateReceipt, HashMap, HookMode, Path, append_receipt_logged,
+    base_exe_name, compute_action_digest, decode_ps_encoded_command, env_non_empty, evaluate_gate,
+    fs, has_drive_prefix, is_ps_encoded_flag, is_strictly_readonly_shell_in_cwd, operator_home_dir,
     split_top_level_segments_with_ops, strip_shell_wrappers, today_receipts_path,
     tokenize_shell_segment, try_consume_single_use_permit,
 };
@@ -31,7 +31,7 @@ pub(super) fn eval_with_permit_and_receipt(
     }
     let receipt = write_receipt
         .then(|| {
-            append_receipt(
+            append_receipt_logged(
                 &today_receipts_path(&operator_home_dir()),
                 req,
                 &verdict,
@@ -283,10 +283,47 @@ pub(super) fn lexical_normalize_path(raw: &str, cwd: Option<&str>) -> String {
     } else {
         parts.join("/")
     };
-    if cwd.is_some() && (leading_slash || lex.as_bytes().get(1) == Some(&b':')) {
-        let mut probe = Path::new(&lex);
+    if (!cfg!(windows) && leading_slash) || has_drive {
+        let mut cur = std::path::PathBuf::from(&lex);
+        for _ in 0..16 {
+            let Ok(meta) = fs::symlink_metadata(&cur) else {
+                break;
+            };
+            if !meta.file_type().is_symlink() {
+                break;
+            }
+            let Ok(target) = fs::read_link(&cur) else {
+                break;
+            };
+            cur = if target.is_absolute() {
+                target
+            } else {
+                cur.parent()
+                    .map_or_else(|| target.clone(), |p| p.join(&target))
+            };
+        }
+        let mut probe: &Path = &cur;
         let mut suffix = Vec::new();
         while !probe.exists() {
+            if let Ok(meta) = fs::symlink_metadata(probe)
+                && meta.file_type().is_symlink()
+                && let Ok(target) = fs::read_link(probe)
+            {
+                let resolved = if target.is_absolute() {
+                    target
+                } else {
+                    probe
+                        .parent()
+                        .map_or_else(|| target.clone(), |p| p.join(&target))
+                };
+                let mut rebuilt = resolved;
+                for comp in suffix.into_iter().rev() {
+                    rebuilt.push(comp);
+                }
+                return strip_windows_verbatim_prefix(
+                    &rebuilt.to_string_lossy().replace('\\', "/"),
+                );
+            }
             let (Some(name), Some(parent)) = (probe.file_name(), probe.parent()) else {
                 break;
             };
@@ -301,6 +338,7 @@ pub(super) fn lexical_normalize_path(raw: &str, cwd: Option<&str>) -> String {
             }
             return strip_windows_verbatim_prefix(&canon.to_string_lossy().replace('\\', "/"));
         }
+        return strip_windows_verbatim_prefix(&cur.to_string_lossy().replace('\\', "/"));
     }
     lex
 }

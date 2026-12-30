@@ -23,8 +23,8 @@ use std::sync::{Arc, Barrier};
 use serde_json::{Value, json};
 use vestige_core::{GuardAuthority, GuardEvalRequest, IngestInput};
 use vestige_hook::rules::{
-    RULES_SCHEMA_VERSION, load_merged_snapshot, load_snapshot, rules_snapshot_path,
-    upsert_memory_rules,
+    CompiledRuleSet, RULES_SCHEMA_VERSION, rules_snapshot_path, try_load_merged_snapshot,
+    try_load_snapshot, upsert_memory_rules,
 };
 use vestige_mcp::cognitive_kernel::{
     fold_subagent_stop, issue_subagent_passport, verify_subagent_tool,

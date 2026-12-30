@@ -406,19 +406,21 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
     let required_wh_slot = wh_slot_type_label(&inp.q.text);
     let oov_query_words: Vec<String> = {
         let mut oov = Vec::new();
-        for w in crate::retrieval::raw_tokens(&inp.q.text) {
-            if w.len() < 3 || !crate::retrieval::is_content(&w) {
-                continue;
-            }
-            let st_w = crate::retrieval::stem(&w);
-            let in_vocab = inp.ix.vocab.get(&w).is_some()
-                || inp
-                    .ix
-                    .vocab
-                    .get(&crate::retrieval::stem_term(&st_w))
-                    .is_some();
-            if !in_vocab && !oov.contains(&w) {
-                oov.push(w);
+        if virt_seeded == 0 {
+            for w in crate::retrieval::raw_tokens(&inp.q.text) {
+                if w.len() < 3 || !crate::retrieval::is_content(&w) {
+                    continue;
+                }
+                let st_w = crate::retrieval::stem(&w);
+                let in_vocab = inp.ix.vocab.get(&w).is_some()
+                    || inp
+                        .ix
+                        .vocab
+                        .get(&crate::retrieval::stem_term(&st_w))
+                        .is_some();
+                if !in_vocab && !oov.contains(&w) {
+                    oov.push(w);
+                }
             }
         }
         oov
@@ -884,6 +886,9 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
     let h0_opt = inp.final_turn_indices.first().copied();
     let has_wh_req = spec.has_wh_answer_class() || required_wh_slot.is_some();
     let h0_fails_sufficiency = h0_opt.map_or(true, |h0| {
+        let Some(h0_turn) = inp.ix.turns.get(h0) else {
+            return true;
+        };
         let h0_sup = turn_is_superseded(inp.ix, h0);
         let h0_cov = (inp.t_exact_mask.get(h0).copied().unwrap_or(0) & inp.q_group_mask)
             .count_ones() as usize;
@@ -892,9 +897,6 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
             && !q_is_neg
             && turn_is_negated(inp.ix, h0);
         let h0_wh_miss = has_wh_req && !turn_satisfies_wh_slot(h0);
-        let Some(h0_turn) = inp.ix.turns.get(h0) else {
-            return true;
-        };
         h0_sup
             || h0_neg
             || h0_turn.is_pure_info_question

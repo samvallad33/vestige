@@ -188,7 +188,8 @@ pub fn try_load_last_good_snapshot(
     }
     let parsed: CompiledRuleSet = serde_json::from_slice(&raw)
         .map_err(|e| RuleStoreError::CorruptJson(format!("{}: {e}", backup.display())))?;
-    let computed_sha = canonical_rules_sha256(&parsed.rules);
+    let computed_sha =
+        canonical_rules_sha256(&parsed.rules).map_err(RuleStoreError::CorruptJson)?;
     if parsed.sha256 != computed_sha {
         return Err(RuleStoreError::Sha256Mismatch {
             expected: parsed.sha256,
@@ -278,12 +279,14 @@ fn now_epoch_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-pub(super) fn canonical_rules_sha256(rules: &[CompiledRule]) -> String {
-    let digest = Sha256::digest(serde_json::to_vec(rules).unwrap_or_default());
-    digest.iter().fold(String::with_capacity(64), |mut hex, b| {
+pub(super) fn canonical_rules_sha256(rules: &[CompiledRule]) -> Result<String, String> {
+    let bytes =
+        serde_json::to_vec(rules).map_err(|e| format!("canonical rules serialize failed: {e}"))?;
+    let digest = Sha256::digest(bytes);
+    Ok(digest.iter().fold(String::with_capacity(64), |mut hex, b| {
         let _ = write!(hex, "{b:02x}");
         hex
-    })
+    }))
 }
 
 type SnapshotCacheMap = std::collections::HashMap<PathBuf, ([u8; 32], CompiledRuleSet)>;
@@ -350,7 +353,8 @@ pub fn try_load_snapshot(data_dir: &Path) -> Result<Option<CompiledRuleSet>, Rul
             expected: RULES_MIN_COMPAT_SCHEMA_VERSION,
         });
     }
-    let computed_sha = canonical_rules_sha256(&parsed.rules);
+    let computed_sha =
+        canonical_rules_sha256(&parsed.rules).map_err(RuleStoreError::CorruptJson)?;
     if parsed.sha256 != computed_sha {
         return Err(RuleStoreError::Sha256Mismatch {
             expected: parsed.sha256,
@@ -365,13 +369,6 @@ pub fn try_load_snapshot(data_dir: &Path) -> Result<Option<CompiledRuleSet>, Rul
     }
     guard.insert(path, (raw_hash, parsed.clone()));
     Ok(Some(parsed))
-}
-
-pub fn load_snapshot(data_dir: &Path) -> CompiledRuleSet {
-    try_load_snapshot(data_dir)
-        .ok() // SILENT-OK: non-strict compat wrapper; security gates use try_load_snapshot
-        .flatten()
-        .unwrap_or_default() // SILENT-OK: non-strict compat wrapper; security gates use try_load_snapshot
 }
 
 pub(super) fn holds_vestige_store(dir: &Path) -> bool {
@@ -392,9 +389,15 @@ pub fn platform_default_data_dir() -> PathBuf {
     if let Some(raw) = env_non_empty("VESTIGE_DATA_DIR") {
         return PathBuf::from(raw.trim());
     }
-    let home = env_non_empty("HOME")
-        .or_else(|| env_non_empty("USERPROFILE"))
-        .map_or_else(|| std::env::temp_dir().join("vestige-home"), PathBuf::from);
+    if let Some(raw) = env_non_empty("VESTIGE_HOME") {
+        return PathBuf::from(raw.trim()).join(".vestige/store");
+    }
+    let home = if cfg!(windows) {
+        env_non_empty("USERPROFILE").or_else(|| env_non_empty("HOME"))
+    } else {
+        env_non_empty("HOME").or_else(|| env_non_empty("USERPROFILE"))
+    }
+    .map_or_else(|| std::env::temp_dir().join("vestige-home"), PathBuf::from);
     if cfg!(target_os = "macos") {
         home.join("Library/Application Support/com.vestige.core")
     } else if cfg!(windows) {
@@ -449,27 +452,8 @@ pub fn try_load_merged_snapshot_with(
             }
         }
     }
-    base.sha256 = canonical_rules_sha256(&base.rules);
+    base.sha256 = canonical_rules_sha256(&base.rules).map_err(RuleStoreError::CorruptJson)?;
     Ok(base)
-}
-
-pub fn load_merged_snapshot(primary_dir: &Path, extra_dirs: &[PathBuf]) -> CompiledRuleSet {
-    let mut base = load_snapshot(primary_dir);
-    if extra_dirs.is_empty() {
-        return base;
-    }
-    let mut seen: HashSet<String> = base.rules.iter().map(|r| r.rule_id.clone()).collect();
-    for dir in extra_dirs {
-        if dir != primary_dir {
-            for rule in load_snapshot(dir).rules {
-                if seen.insert(rule.rule_id.clone()) {
-                    base.rules.push(rule);
-                }
-            }
-        }
-    }
-    base.sha256 = canonical_rules_sha256(&base.rules);
-    base
 }
 
 #[path = "store/save.rs"]
@@ -557,7 +541,9 @@ where
             (CompiledRuleSet::default(), Vec::new())
         }
         Err(_) => {
-            let _ = preserve_corrupt_snapshot_copy(data_dir); // SILENT-OK: extra copy only; the rules are rebuilt from the signed log
+            if let Some(copy_path) = preserve_corrupt_snapshot_copy(data_dir) {
+                let _ = copy_path; // SILENT-OK: extra backup copy only; rules are rebuilt from the signed log
+            }
             (CompiledRuleSet::default(), Vec::new())
         }
     };

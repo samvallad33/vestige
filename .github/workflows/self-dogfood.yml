@@ -1,0 +1,116 @@
+name: Self-Dogfood Proof-Carrying PR
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: self-dogfood-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  self-dogfood:
+    name: Base-Verifier Zero-Slop & Strata Proof Receipt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout base commit into _base
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: _base
+
+      - name: Checkout head commit into _head
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: _head
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo registry
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            _base
+            _head
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build verifier binary from base (or bootstrap head on initial PR)
+        id: verifier
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "_base/crates/vestige-ablate/Cargo.toml" ]; then
+            echo "Building trusted base-branch vestige verifier"
+            (cd _base && cargo build --locked --profile ci-release -p vestige-mcp --bin vestige)
+            VERIFIER_BIN="$PWD/_base/target/ci-release/vestige"
+            SOURCE="base"
+          else
+            echo "::notice::Bootstrap PR: base commit does not yet contain crates/vestige-ablate; building head verifier"
+            (cd _head && cargo build --locked --profile ci-release -p vestige-mcp --bin vestige)
+            VERIFIER_BIN="$PWD/_head/target/ci-release/vestige"
+            SOURCE="head-bootstrap"
+          fi
+          VERIFIER_SHA="$(sha256sum "$VERIFIER_BIN" | awk '{print $1}')"
+          {
+            echo "bin=${VERIFIER_BIN}"
+            echo "sha256=${VERIFIER_SHA}"
+            echo "source=${SOURCE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Run ablate proposal, strata-verify fixtures, and emit proof receipt
+        shell: bash
+        env:
+          VERIFIER_BIN: ${{ steps.verifier.outputs.bin }}
+          VERIFIER_SHA: ${{ steps.verifier.outputs.sha256 }}
+          VERIFIER_SRC: ${{ steps.verifier.outputs.source }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          "$VERIFIER_BIN" --version
+          ABLATE_JSON="$(mktemp)"
+          HOME="$(mktemp -d)" "$VERIFIER_BIN" ablate --repo "$PWD/_head" --mode propose > "$ABLATE_JSON"
+          ABLATE_SHA="$(sha256sum "$ABLATE_JSON" | awk '{print $1}')"
+
+          FIXTURES_VERIFIED=0
+          while IFS= read -r -d '' meta; do
+            STORE_DIR="$(dirname "$meta")"
+            echo "Verifying checked-in Strata fixture: $STORE_DIR"
+            "$VERIFIER_BIN" strata-verify "$STORE_DIR"
+            FIXTURES_VERIFIED=$((FIXTURES_VERIFIED + 1))
+          done < <(find _head -name 'store.meta' -not -path '*/target/*' -print0)
+
+          jq -n \
+            --arg schema "vestige.self-dogfood.v1" \
+            --arg base_sha "$BASE_SHA" \
+            --arg head_sha "$HEAD_SHA" \
+            --arg verifier_source "$VERIFIER_SRC" \
+            --arg verifier_sha256 "$VERIFIER_SHA" \
+            --arg ablate_output_sha256 "$ABLATE_SHA" \
+            --argjson fixtures_verified "$FIXTURES_VERIFIED" \
+            '{schema: $schema, baseSha: $base_sha, headSha: $head_sha, verifierSource: $verifier_source, verifierSha256: $verifier_sha256, ablateOutputSha256: $ablate_output_sha256, strataFixturesVerified: $fixtures_verified, status: "pass"}' \
+            > self-dogfood-receipt.json
+          cat self-dogfood-receipt.json
+
+      - name: Upload self-dogfood proof receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: self-dogfood-receipt
+          path: self-dogfood-receipt.json
+          if-no-files-found: error
+          retention-days: 14

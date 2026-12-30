@@ -14,6 +14,7 @@ use super::*;
 pub(super) const READ_ESCALATION_LIMIT: u32 = 2;
 pub(super) const CROSS_FILE_READ_LIMIT: u32 = 4;
 const IN_FLIGHT_READ_TTL_SECS: i64 = 60;
+const MAX_IN_FLIGHT_TRACKED: usize = 64;
 pub(super) const EXTERNAL_FAIL_ESCALATION_LIMIT: u32 = 2;
 
 pub(super) fn is_read_only_file_tool(tool: &str) -> bool {
@@ -193,7 +194,7 @@ pub(super) fn check_and_reserve_read_escalation(
     ledger: &mut TurnLedger,
     inp: &Input,
 ) -> Option<String> {
-    if inp.no_enforce || !is_read_only_file_tool(&inp.tool) {
+    if inp.no_enforce || inp.synthetic_probe || !is_read_only_file_tool(&inp.tool) {
         return None;
     }
     let key = read_target_key(inp)?;
@@ -234,9 +235,16 @@ pub(super) fn check_and_reserve_read_escalation(
             committed = ledger.unwalked_reads_total
         ));
     }
+    let call_trim = inp.call.trim();
+    if !call_trim.is_empty() {
+        ledger.in_flight_reads.retain(|(_, c, _)| c != call_trim);
+    }
+    if ledger.in_flight_reads.len() >= MAX_IN_FLIGHT_TRACKED {
+        ledger.in_flight_reads.remove(0);
+    }
     ledger.in_flight_reads.push((
         key,
-        inp.call.trim().to_string(),
+        call_trim.to_string(),
         now_sec.saturating_add(IN_FLIGHT_READ_TTL_SECS),
     ));
     None
@@ -346,4 +354,63 @@ pub(super) fn check_research_escalation(ledger: &TurnLedger, inp: &Input) -> Opt
         "Vestige Escalation Ladder [OP-RESEARCH-REQUIRED]: {} failed tool calls hit an external error, upstream API, crate/package version, or CLI usage error without a completed web/docs lookup. Call `search_web` or `fetch_url` first; retries unlock only after `PostToolUse` records a non-empty research result.",
         ledger.external_fails_without_research
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_read_input(event: &str, call: &str, file: &str) -> Input {
+        Input {
+            event: event.to_string(),
+            session: "warm-probe-sess".to_string(),
+            call: call.to_string(),
+            tool: "Read".to_string(),
+            file: file.to_string(),
+            cwd: "/repo".to_string(),
+            tool_input: serde_json::json!({"file_path": file}),
+            ..Input::default()
+        }
+    }
+
+    #[test]
+    fn op_walk_required_blocks_parallel_batch_and_allows_explicit_synthetic_probes() {
+        let mut ledger = TurnLedger::default();
+        // Explicit synthetic warm probes never consume read budget.
+        for i in 0..5 {
+            let mut probe = mk_read_input("PreToolUse", &format!("warm-{i}"), "src/retry.rs");
+            probe.synthetic_probe = true;
+            assert!(
+                check_and_reserve_read_escalation(&mut ledger, &probe).is_none(),
+                "synthetic probe {i} must not trip OP-WALK-REQUIRED"
+            );
+        }
+        // Real turn-1 parallel batch: reads #1 and #2 reserve in-flight slots, read #3 blocks immediately!
+        for i in 0..2 {
+            let inp = mk_read_input("PreToolUse", &format!("par-{i}"), "src/retry.rs");
+            assert!(check_and_reserve_read_escalation(&mut ledger, &inp).is_none());
+        }
+        let read3 = mk_read_input("PreToolUse", "par-2", "src/retry.rs");
+        let deny = check_and_reserve_read_escalation(&mut ledger, &read3)
+            .expect("parallel read #3 before PostToolUse must deny with OP-WALK-REQUIRED");
+        assert!(deny.contains("OP-WALK-REQUIRED"), "got: {deny}");
+
+        let walk = Input {
+            event: "PostToolUse".to_string(),
+            session: "warm-probe-sess".to_string(),
+            call: "cw-1".to_string(),
+            tool: "mcp__vestige__causal_walk".to_string(),
+            cwd: "/repo".to_string(),
+            tool_input: serde_json::json!({
+                "action": "walk",
+                "from_handle": "file:src/retry.rs"
+            }),
+            ..Input::default()
+        };
+        clear_walk_rung(&mut ledger, &walk, true);
+        assert!(
+            check_and_reserve_read_escalation(&mut ledger, &read3).is_none(),
+            "read #3 must unlock after successful causal_walk"
+        );
+    }
 }

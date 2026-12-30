@@ -168,9 +168,16 @@ pub(super) fn query_daemon_tag_nodes_sync(
             .pointer("/result/structuredContent")
             .cloned()
             .or_else(|| {
-                resp.pointer("/result/content/0/text")
-                    .and_then(Value::as_str)
-                    .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                let text = resp
+                    .pointer("/result/content/0/text")
+                    .and_then(Value::as_str)?;
+                match serde_json::from_str::<Value>(text) {
+                    Ok(v) => Some(v),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed parsing MCP content text JSON");
+                        None
+                    }
+                }
             })
             .ok_or_else(|| {
                 "missing structuredContent/text payload in recall response".to_string()

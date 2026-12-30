@@ -85,6 +85,7 @@ vestige-telemetry = { workspace = true }
 # always-off stubs (w1b).
 vestige-core = { version = "7.3.0", path = "../vestige-core", default-features = false }
 vestige-hook = { path = "../vestige-hook" }
+vestige-ablate = { path = "../vestige-ablate" }
 # Witness records, DSSE envelopes and tree hashes for proof-carrying PRs. The
 # same crate builds the standalone offline verifier.
 

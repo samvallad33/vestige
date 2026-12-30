@@ -115,3 +115,50 @@ pub(super) fn check_command_permit_or_repeat(
     }
     false
 }
+
+pub(super) fn strict_workflow_enabled(inp: &Input) -> bool {
+    inp.strict_workflow_override
+        .unwrap_or_else(|| std::env::var("VESTIGE_STRICT_WORKFLOW").as_deref() == Ok("1"))
+}
+
+pub(super) fn check_workflow_gates(g: &mut Global, inp: &Input, d: &mut HostDecision) -> bool {
+    if strict_workflow_enabled(inp) {
+        if !inp.no_enforce
+            && !inp.tool.trim().is_empty()
+            && !is_vestige_tool_name(&inp.tool)
+            && !is_non_code_ui_tool(&inp.tool)
+            && g.sessions.get(&inp.session).is_some_and(|s| {
+                s.ledger.require_causal_walk_this_turn && !s.ledger.causal_walk_satisfied_this_turn
+            })
+        {
+            let suggested = extract_all_candidate_paths(&inp.file, &inp.tool_input)
+                .into_iter()
+                .next()
+                .map(|p| normalize_repo_path(&p, &inp.cwd))
+                .filter(|p| !p.is_empty())
+                .map_or_else(|| "vst:focusing".to_string(), |p| format!("file:{p}"));
+            d.deny_pre_tool(format!(
+                "Vestige Causal-First Gate [OP-CAUSAL-FIRST]: this prompt reported a bug, regression, or failure. Call `causal_walk(action=\"walk\", from_handle=\"{suggested}\")` first before reading, searching, editing files, or running shell commands. `causal_walk` and `recall` remain open, and all tools unlock immediately once `causal_walk` succeeds."
+            ));
+            return true;
+        }
+        if let Some(reason) = g
+            .sessions
+            .get(&inp.session)
+            .and_then(|s| super::super::escalation::check_research_escalation(&s.ledger, inp))
+        {
+            d.deny_pre_tool(reason);
+            return true;
+        }
+    }
+    if super::super::escalation::is_read_only_file_tool(&inp.tool)
+        && let Some(reason) = super::super::escalation::check_and_reserve_read_escalation(
+            &mut g.session(&inp.session).ledger,
+            inp,
+        )
+    {
+        d.deny_pre_tool(reason);
+        return true;
+    }
+    false
+}

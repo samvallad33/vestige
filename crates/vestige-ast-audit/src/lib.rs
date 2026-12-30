@@ -9,8 +9,12 @@
 //! - **AST-004**: Zero sloppy, tautological, zero-assertion, mock-daemon (`"vestige-attached/1"`),
 //!   unauthorized `--control-plane`, or `|| true` exit-code-masked tests.
 
+pub mod fail_open;
+pub mod junit;
 pub mod lexer;
+pub mod line_ceiling;
 mod scripts_ui;
+pub mod silent_failures;
 mod tests_audit;
 
 use std::ffi::OsStr;

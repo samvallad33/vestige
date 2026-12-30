@@ -33,7 +33,7 @@ impl StrataStore {
             f.write_all(&bytes)?;
             f.sync_all()?;
         }
-        std::fs::rename(&tmp, target)?;
+        crate::log::rename_with_windows_retry(&tmp, target)?;
         if tag == "live" {
             let _ = std::fs::remove_file(self.pending_meta_path());
         }

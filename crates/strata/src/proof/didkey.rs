@@ -98,6 +98,9 @@ impl TrustedKey {
         let bytes = to_public_key(did)?;
         let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
             .map_err(|e| ProofError(format!("{did:?} is not a valid Ed25519 point: {e}")))?;
+        if key.is_weak() {
+            return err(format!("{did:?} is a weak/small-order Ed25519 key"));
+        }
         Ok(Self {
             did: did.to_string(),
             key,
@@ -111,5 +114,53 @@ impl TrustedKey {
             .filter(|l| !l.is_empty())
             .map(Self::parse)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proof::dsse;
+
+    #[test]
+    fn rejects_small_order_ed25519_keys_and_neutral_r_forgery() {
+        let weak_points: [[u8; 32]; 4] = [
+            [0u8; 32],
+            {
+                let mut p = [0u8; 32];
+                p[0] = 1;
+                p
+            },
+            {
+                let mut p = [0xffu8; 32];
+                p[0] = 0xec;
+                p[31] = 0x7f;
+                p
+            },
+            [
+                0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10,
+                0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77,
+                0x92, 0xac, 0x03, 0x7a,
+            ],
+        ];
+        for bytes in weak_points {
+            let did = from_public_key(&bytes);
+            assert!(
+                TrustedKey::parse(&did).is_err(),
+                "small-order or weak Ed25519 key must be rejected: {did}"
+            );
+        }
+
+        // Valid key must still reject forged signature with neutral R (order 1) and S = 0.
+        let valid_seed = [42u8; 32];
+        let sk = ed25519_dalek::SigningKey::from_bytes(&valid_seed);
+        let did = from_public_key(sk.verifying_key().as_bytes());
+        let trusted = TrustedKey::parse(&did).expect("valid Ed25519 key");
+        let forged_env = dsse::seal(dsse::INTOTO_PAYLOAD_TYPE, b"{}", &did, |_| {
+            let mut sig = [0u8; 64];
+            sig[0] = 1;
+            sig
+        });
+        assert!(dsse::open(&forged_env, &[trusted], dsse::INTOTO_PAYLOAD_TYPE).is_err());
     }
 }

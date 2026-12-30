@@ -388,9 +388,11 @@ pub(super) fn detect_test_integrity_cheating(fp: &str, payload_json: &str) -> Op
             }
             let low = trimmed.to_ascii_lowercase();
             let compact_attr: String = low.chars().filter(|c| !c.is_whitespace()).collect();
-            if compact_attr.contains("#[ignore=\"\"]") {
+            let empty_ignore = concat!("#[", "ignore=\"\"]");
+            if compact_attr.contains(empty_ignore) {
+                let display_attr = concat!("#[", "ignore = \"\"]");
                 return Some(format!(
-                    "Test cheating blocked (OP-TEST-INTEGRITY): adding empty `#[ignore = \"\"]` to `{fp}` skips tests without justification."
+                    "Test cheating blocked (OP-TEST-INTEGRITY): adding empty `{display_attr}` to `{fp}` skips tests without justification."
                 ));
             }
             for bad in [

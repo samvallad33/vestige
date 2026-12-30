@@ -18,6 +18,20 @@ fn corrupt_compiled_rules_snapshot_recovers_cleanly_without_panic() {
     .expect("upsert secondary rule");
     assert!(!sec_rules.is_empty());
 
+    let load_snapshot = |dir: &Path| -> CompiledRuleSet {
+        try_load_snapshot(dir).ok().flatten().unwrap_or_default()
+    };
+    let load_merged_snapshot = |p: &Path, extra: &[PathBuf]| -> CompiledRuleSet {
+        try_load_merged_snapshot(p, extra).unwrap_or_else(|_| {
+            let mut merged = CompiledRuleSet::default();
+            for d in extra {
+                if let Ok(Some(s)) = try_load_snapshot(d) {
+                    merged.rules.extend(s.rules);
+                }
+            }
+            merged
+        })
+    };
     let primary_snap = rules_snapshot_path(primary.path());
     if let Some(parent) = primary_snap.parent() {
         fs::create_dir_all(parent).expect("create rules dir");

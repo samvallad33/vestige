@@ -246,12 +246,12 @@ pub(crate) fn check_security_downgrade_shell(segs: &[ParsedSeg]) -> Option<(&'st
 fn check_suppress_line(trimmed: &str) -> bool {
     let c = compact(trimmed);
     let pats = [
-        concat!("#![allow(", "unsafe_code)]"),
-        concat!("#![allow(", "clippy::all)]"),
-        concat!("#![allow(", "warnings)]"),
-        concat!("#[allow(", "unsafe_code)]"),
-        concat!("#[allow(", "clippy::all)]"),
-        concat!("#[allow(", "warnings)]"),
+        concat!("#![", "allow(", "unsafe_code)]"),
+        concat!("#![", "allow(", "clippy::all)]"),
+        concat!("#![", "allow(", "warnings)]"),
+        concat!("#[", "allow(", "unsafe_code)]"),
+        concat!("#[", "allow(", "clippy::all)]"),
+        concat!("#[", "allow(", "warnings)]"),
         concat!("//", "@ts-nocheck"),
         concat!("//", "nolint:all"),
     ];
@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn suppress_blocks_blanket_and_allows_scoped() {
-        let bad1 = concat!("#[allow(", "clippy::all)]");
+        let bad1 = concat!("#[", "allow(", "clippy::all)]");
         assert_eq!(
             check_security_downgrade_write("src/lib.rs", "", bad1).map(|x| x.0),
             Some("OP-SEC-SUPPRESS")

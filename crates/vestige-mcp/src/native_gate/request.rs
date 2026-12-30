@@ -8,9 +8,9 @@ use vestige_hook::rules::{UnreadableRegistry, try_discover_registered_store_dirs
 
 /// The stores the registry under the user's home names.
 pub(crate) fn registered_rule_dirs() -> Result<Vec<PathBuf>, UnreadableRegistry> {
-    directories::BaseDirs::new().map_or_else(
+    crate::store_registry::vestige_home_dir().map_or_else(
         || Ok(Vec::new()),
-        |base| try_discover_registered_store_dirs(base.home_dir()),
+        |home| try_discover_registered_store_dirs(&home),
     )
 }
 

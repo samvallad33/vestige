@@ -6,13 +6,13 @@ pub(super) fn format_compact_memory_pointers(
 ) -> (Option<String>, Option<String>) {
     let cap = max_chars.min(9_000);
     let mut rule_items: Vec<vestige_hook::rules::OfflineRuleContextItem> = Vec::new();
-    let mut shown_rule_ids: HashSet<String> = HashSet::new();
+    let mut shown_rule_keys: HashSet<(String, String)> = HashSet::new();
     if let Some(rules_arr) = packet.get("rules").and_then(Value::as_array) {
         for r in rules_arr {
             if let Ok(item) =
                 serde_json::from_value::<vestige_hook::rules::OfflineRuleContextItem>(r.clone())
             {
-                shown_rule_ids.insert(item.id.clone());
+                shown_rule_keys.insert((item.id.clone(), item.content.clone()));
                 rule_items.push(item);
             }
         }
@@ -67,10 +67,10 @@ pub(super) fn format_compact_memory_pointers(
                 let Some(id) = row.get("id").and_then(Value::as_str) else {
                     continue;
                 };
-                if shown_rule_ids.contains(id) {
+                let raw_text = row.get("content").and_then(Value::as_str).unwrap_or("");
+                if shown_rule_keys.contains(&(id.to_string(), raw_text.to_string())) {
                     continue;
                 }
-                let raw_text = row.get("content").and_then(Value::as_str).unwrap_or("");
                 let clean: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
                 if clean.is_empty() {
                     continue;

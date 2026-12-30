@@ -72,6 +72,31 @@ pub(super) fn existing_log_has_writes(dir: &Path) -> Result<bool, StrataError> {
     Ok(false)
 }
 
+pub(crate) fn rename_with_windows_retry(src: &Path, dst: &Path) -> io::Result<()> {
+    let backoffs = [5u64, 10, 20, 40, 80, 160];
+    let mut last_err = None;
+    for attempt in 0..=backoffs.len() {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if attempt < backoffs.len()
+                    && (err.kind() == io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32 | 33))) =>
+            {
+                last_err = Some(err);
+                if let Some(&ms) = backoffs.get(attempt) {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("rename failed")))
+}
+
 pub(super) fn ensure_writer_pub_on_disk(dir: &Path, signing: &SigningKey) -> io::Result<()> {
     let pub_path = dir.join(WRITER_PUB);
     let pk_bytes = signing.verifying_key().to_bytes();
@@ -83,7 +108,7 @@ pub(super) fn ensure_writer_pub_on_disk(dir: &Path, signing: &SigningKey) -> io:
     f.write_all(&pk_bytes)?;
     sync::sync_file(&f, SyncPurpose::Metadata)?;
     drop(f);
-    fs::rename(&tmp, &pub_path)?;
+    rename_with_windows_retry(&tmp, &pub_path)?;
     sync::sync_dir(dir)
 }
 
@@ -132,7 +157,7 @@ pub(super) fn load_or_create_key(
         let _ = fs::remove_file(&tmp_path); // SILENT-OK: best-effort rollback cleanup; original write error returned
         return Err(e.into());
     }
-    if let Err(e) = fs::rename(&tmp_path, &path) {
+    if let Err(e) = rename_with_windows_retry(&tmp_path, &path) {
         let _ = fs::remove_file(&tmp_path); // SILENT-OK: best-effort rollback cleanup; original rename error returned
         return Err(e.into());
     }

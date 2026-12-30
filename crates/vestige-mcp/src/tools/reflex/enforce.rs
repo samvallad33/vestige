@@ -152,6 +152,8 @@ mod tests {
             no_enforce: false,
             completed_tools: Vec::new(),
             command_unreadable: false,
+            strict_workflow_override: Some(true),
+            synthetic_probe: false,
         }
     }
 

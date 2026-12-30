@@ -35,9 +35,18 @@ pub(super) fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
     let tool_input_non_object = raw_input_val.is_some_and(|rv| match rv {
         Value::Null | Value::Object(_) => false,
         Value::String(s) => {
-            let parsed = serde_json::from_str::<Value>(s).ok();
             let is_patch = s.contains("*** ") || s.contains("diff --git ") || s.contains("+++ ");
-            !(is_patch || parsed.is_some_and(|p| p.is_object()))
+            if is_patch {
+                false
+            } else {
+                match serde_json::from_str::<Value>(s) {
+                    Ok(v) => !v.is_object(),
+                    Err(err) => {
+                        eprintln!("vestige-hook: non-object string tool_input: {err}");
+                        true
+                    }
+                }
+            }
         }
         _ => true,
     });

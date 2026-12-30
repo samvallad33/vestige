@@ -15,8 +15,12 @@ pub fn fold(
         return;
     };
     let started = Instant::now();
-    let Some(global) = global_for(storage) else {
-        return;
+    let global = match try_global_for(storage) {
+        Ok(g) => g,
+        Err(err) => {
+            tracing::warn!(error = %err, "reflex state unavailable");
+            return;
+        }
     };
     let pending_ledger = {
         let Ok(mut g) = global.lock() else {

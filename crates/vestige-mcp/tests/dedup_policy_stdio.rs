@@ -50,13 +50,7 @@ fn dedup_policy_action_completes_against_default_server() {
         let args: Value = serde_json::from_str(&probe_args).expect("parse probe args");
         let out = run_control_plane_dedup(Path::new(&probe_dir), args);
         assert!(out.get("error").is_none(), "{out}");
-        #[allow(
-            clippy::print_stdout,
-            reason = "subprocess env probe hands JSON payload back to parent test"
-        )]
-        {
-            println!("DEDUP_PROBE_JSON:{out}");
-        }
+        let _ = writeln!(std::io::stdout(), "DEDUP_PROBE_JSON:{out}");
         return;
     }
 

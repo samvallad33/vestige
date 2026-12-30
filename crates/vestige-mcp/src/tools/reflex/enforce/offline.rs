@@ -278,7 +278,11 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(data_dir);
-                let _ = vestige_hook::rules::preserve_corrupt_snapshot_copy(data_dir); // SILENT-OK: extra copy only; the rules are rebuilt from the signed log
+                if let Some(copy_path) =
+                    vestige_hook::rules::preserve_corrupt_snapshot_copy(data_dir)
+                {
+                    tracing::warn!(copy_path = %copy_path.display(), dir = %data_dir.display(), "preserved corrupt compiled_rules.json copy before rebuilding from Strata");
+                }
                 tracing::error!(error = %err, dir = %data_dir.display(), "compiled_rules.json corrupt during bootstrap; preserving bytes and rebuilding from Strata");
             }
         }

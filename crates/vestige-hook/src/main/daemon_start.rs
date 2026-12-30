@@ -198,7 +198,7 @@ pub(super) fn arm_hook_watchdog() {
         .min(vestige_hook::HOOK_WATCHDOG_MS);
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(ms));
-        if std::env::var("VESTIGE_STRICT_FAIL_CLOSED").as_deref() == Ok("1") {
+        if std::env::var("VESTIGE_ALLOW_TIMEOUT_FAIL_OPEN").as_deref() != Ok("1") {
             exit_fail_closed(
                 &rt_lower,
                 is_stop,
@@ -237,14 +237,6 @@ pub(super) fn resolve_mcp_binary_for_autostart() -> Result<PathBuf, String> {
     Ok(PathBuf::from(exe_name))
 }
 
-pub(super) struct AutostartLockGuard(pub(super) PathBuf);
-
-impl Drop for AutostartLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 pub(super) fn wait_for_endpoint(data_dir: &Path, timeout_ms: u64) -> bool {
     let ep = data_dir.join(".serve.endpoint");
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -257,37 +249,37 @@ pub(super) fn wait_for_endpoint(data_dir: &Path, timeout_ms: u64) -> bool {
     fs::metadata(&ep).is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
+fn try_acquire_autostart_lock(data_dir: &Path) -> Result<Option<fs::File>, String> {
+    let lock_path = data_dir.join(".serve.autostart.lock");
+    let mut lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("autostart lock open failed: {e}"))?;
+    match lock_file.try_lock() {
+        Ok(()) => {
+            if let Err(err) = lock_file.set_len(0) {
+                eprintln!("vestige-hook: failed truncating autostart lockfile: {err}");
+            }
+            let _ = writeln!(lock_file, "{}", std::process::id()); // SILENT-OK: diagnostic pid inside lockfile
+            let _ = lock_file.flush(); // SILENT-OK: lock ownership is OS advisory File::lock
+            Ok(Some(lock_file))
+        }
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(err)) => Err(format!("autostart lock failed: {err}")),
+    }
+}
+
 pub(super) fn try_autostart_daemon(data_dir: &Path) -> Result<bool, String> {
     let bin = resolve_mcp_binary_for_autostart()?;
     if let Err(e) = fs::create_dir_all(data_dir) {
         return Err(format!("create data dir failed: {e}"));
     }
-    let lock_path = data_dir.join(".serve.autostart.lock");
-    if let Ok(meta) = fs::metadata(&lock_path)
-        && let Ok(age) = meta.modified().and_then(|m| {
-            std::time::SystemTime::now()
-                .duration_since(m)
-                .map_err(|_| std::io::Error::other("clock skew"))
-        })
-        && age > Duration::from_secs(15)
-    {
-        let _ = fs::remove_file(&lock_path);
-    }
-    let mut lock_file = match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock_path)
-    {
-        Ok(f) => f,
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Ok(wait_for_endpoint(data_dir, 7_000));
-        }
-        Err(err) => return Err(format!("autostart lock failed: {err}")),
+    let Some(_lock) = try_acquire_autostart_lock(data_dir)? else {
+        return Ok(wait_for_endpoint(data_dir, 7_000));
     };
-    let _guard = AutostartLockGuard(lock_path);
-    let _ = writeln!(lock_file, "{}", std::process::id());
-    let _ = lock_file.flush();
-    drop(lock_file);
 
     if let Err(err) = detached::spawn_server(&bin, data_dir) {
         return Err(format!("spawn `{}` failed: {err}", bin.display()));
@@ -379,32 +371,9 @@ pub(super) fn reload_stale_daemon(data_dir: &Path, reply_sha: &str) -> Result<bo
     }
     check_reload_cooldown(data_dir, reply_sha)?;
 
-    let lock_path = data_dir.join(".serve.autostart.lock");
-    if let Ok(meta) = fs::metadata(&lock_path)
-        && let Ok(age) = meta.modified().and_then(|m| {
-            std::time::SystemTime::now()
-                .duration_since(m)
-                .map_err(|_| std::io::Error::other("clock skew"))
-        })
-        && age > Duration::from_secs(15)
-    {
-        let _ = fs::remove_file(&lock_path); // SILENT-OK: stale lock cleanup before create_new
-    }
-    let mut lock_file = match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock_path)
-    {
-        Ok(f) => f,
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Ok(wait_for_endpoint(data_dir, 7_000));
-        }
-        Err(err) => return Err(format!("reload lock failed: {err}")),
+    let Some(_lock) = try_acquire_autostart_lock(data_dir)? else {
+        return Ok(wait_for_endpoint(data_dir, 7_000));
     };
-    let _guard = AutostartLockGuard(lock_path);
-    let _ = writeln!(lock_file, "{}", std::process::id()); // SILENT-OK: diagnostic pid inside lockfile
-    let _ = lock_file.flush(); // SILENT-OK: lockfile ownership is atomic creation
-    drop(lock_file);
 
     check_reload_cooldown(data_dir, reply_sha)?;
 

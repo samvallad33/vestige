@@ -371,29 +371,18 @@ pub(super) fn run_suite(repo_path: &Path, command: Option<&str>) -> ((u8, Vec<u8
                 );
             }
             if rest.iter().any(|a| {
-                let low = a.to_ascii_lowercase();
-                matches!(
-                    low.as_str(),
-                    "-c" | "--config"
-                        | "--call"
-                        | "-e"
-                        | "--eval"
-                        | "-y"
-                        | "--yes"
-                        | "-p"
-                        | "--package"
-                        | "-o"
-                        | "--override-ini"
-                        | "exec"
-                ) || low.starts_with("--config=")
-                    || low.starts_with("--call=")
-                    || low.starts_with("--eval=")
-                    || low.starts_with("--package=")
-                    || low.starts_with("--override-ini=")
-                    || low.starts_with("-o=")
-                    || low.starts_with("rustc-wrapper")
-            }) {
-                return fail(b"testCommand contains a disallowed flag that can execute arbitrary code");
+                a.bytes()
+                    .any(|b| matches!(b, b'%' | b'^' | b'!' | b'(' | b')' | b'\0'))
+            }) || program
+                .bytes()
+                .any(|b| matches!(b, b'%' | b'^' | b'!' | b'(' | b')' | b'\0'))
+            {
+                return fail(b"testCommand contains disallowed shell metacharacters");
+            }
+            if !test_flags_allowed(prog_base, &rest) {
+                return fail(
+                    b"testCommand contains a disallowed flag outside the strict per-runner allowlist",
+                );
             }
             (program, rest)
         }
@@ -433,9 +422,29 @@ pub(super) fn run_suite(repo_path: &Path, command: Option<&str>) -> ((u8, Vec<u8
     cmd_builder
         .args(&run_args)
         .current_dir(repo_path)
+        .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for key in [
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "TERM",
+        "SYSTEMROOT",
+        "WINDIR",
+        "PATHEXT",
+        "COMSPEC",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd_builder.env(key, val);
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -492,6 +501,10 @@ pub(super) fn run_suite(repo_path: &Path, command: Option<&str>) -> ((u8, Vec<u8
         }
     }
 }
+
+#[path = "allowlist.rs"]
+mod allowlist;
+use allowlist::test_flags_allowed;
 
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)

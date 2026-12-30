@@ -62,9 +62,9 @@ pub(in crate::retrieval) fn solve_qpp_hodgerank_btl_q16(
             .iter()
             .map(|&v| {
                 let d = v.abs_diff(mean) as u128;
-                d * d
+                d.saturating_mul(d)
             })
-            .sum::<u128>()
+            .fold(0u128, |a, x| a.saturating_add(x))
             / k_cal as u128;
         let std_dev = isqrt_u64(var.min(u64::MAX as u128) as u64);
         if std_dev == 0 {
@@ -194,7 +194,7 @@ pub(in crate::retrieval) fn solve_qpp_hodgerank_btl_q16(
         }
         let diag = a[col][col];
         if diag.abs() <= 256 {
-            continue;
+            return abstain;
         }
         for r in (col + 1)..dim {
             let Some(num) = a[r][col].checked_shl(Q32_SHIFT) else {
@@ -207,7 +207,11 @@ pub(in crate::retrieval) fn solve_qpp_hodgerank_btl_q16(
                     overflow = true;
                     break;
                 };
-                a[r][c2] = a[r][c2].saturating_sub(prod >> Q32_SHIFT);
+                let Some(next_a) = a[r][c2].checked_sub(prod >> Q32_SHIFT) else {
+                    overflow = true;
+                    break;
+                };
+                a[r][c2] = next_a;
             }
             if overflow {
                 break;
@@ -216,7 +220,11 @@ pub(in crate::retrieval) fn solve_qpp_hodgerank_btl_q16(
                 overflow = true;
                 break;
             };
-            b[r] = b[r].saturating_sub(b_prod >> Q32_SHIFT);
+            let Some(next_b) = b[r].checked_sub(b_prod >> Q32_SHIFT) else {
+                overflow = true;
+                break;
+            };
+            b[r] = next_b;
         }
         if overflow {
             return abstain;
@@ -228,7 +236,10 @@ pub(in crate::retrieval) fn solve_qpp_hodgerank_btl_q16(
             let Some(prod) = a[r][c2].checked_mul(sol_q32[c2]) else {
                 return abstain;
             };
-            sum = sum.saturating_sub(prod >> Q32_SHIFT);
+            let Some(next_sum) = sum.checked_sub(prod >> Q32_SHIFT) else {
+                return abstain;
+            };
+            sum = next_sum;
         }
         sol_q32[r] = if a[r][r].abs() > 256 {
             match sum.checked_shl(Q32_SHIFT) {
@@ -236,14 +247,20 @@ pub(in crate::retrieval) fn solve_qpp_hodgerank_btl_q16(
                 None => return abstain,
             }
         } else {
-            0
+            return abstain;
         };
         let half = if sol_q32[r] >= 0 {
             1i128 << (Q16_TO_Q32_SHIFT - 1)
         } else {
             -(1i128 << (Q16_TO_Q32_SHIFT - 1))
         };
-        s_star[r + 1] = ((sol_q32[r] + half) >> Q16_TO_Q32_SHIFT) as i64;
+        let Some(rounded) = sol_q32[r].checked_add(half) else {
+            return abstain;
+        };
+        let Ok(narrowed) = i64::try_from(rounded >> Q16_TO_Q32_SHIFT) else {
+            return abstain;
+        };
+        s_star[r + 1] = narrowed;
     }
 
     // 4. Compute Exact Hodge Curl-Ratio gamma_curl = ||Y - delta s*||_W^2 / ||Y||_W^2.
@@ -256,7 +273,7 @@ pub(in crate::retrieval) fn solve_qpp_hodgerank_btl_q16(
                 continue;
             }
             let y_ij = y_flow[i][j] as i128;
-            let grad = (s_star[j] - s_star[i]) as i128;
+            let grad = i128::from(s_star[j]) - i128::from(s_star[i]);
             let err = (y_ij - grad).unsigned_abs();
             let mag = y_ij.unsigned_abs();
             resid_sq = resid_sq.saturating_add(w.saturating_mul(err.saturating_mul(err)));

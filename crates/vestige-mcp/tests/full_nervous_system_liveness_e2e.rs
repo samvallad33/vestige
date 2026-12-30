@@ -237,20 +237,34 @@ fn four_crate_workspace_and_shipped_binaries_are_alive() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     dirs.sort();
+    let cargo_toml =
+        std::fs::read_to_string(root.join("Cargo.toml")).expect("read workspace Cargo.toml");
+    let mut in_members = false;
+    let mut expected_crates: Vec<String> = Vec::new();
+    for line in cargo_toml.lines() {
+        let t = line.trim();
+        if t == "members = [" {
+            in_members = true;
+            continue;
+        }
+        if in_members {
+            if t == "]" {
+                break;
+            }
+            let cleaned = t.trim_end_matches(',').trim_matches('"');
+            if let Some(name) = cleaned.strip_prefix("crates/") {
+                expected_crates.push(name.to_string());
+            }
+        }
+    }
+    expected_crates.sort();
+    assert!(
+        expected_crates.len() >= 10,
+        "expected workspace members parsed from Cargo.toml, got {expected_crates:?}"
+    );
     assert_eq!(
-        dirs,
-        vec![
-            "strata",
-            "vestige-ast-audit",
-            "vestige-audio",
-            "vestige-core",
-            "vestige-hook",
-            "vestige-mcp",
-            "vestige-observatory",
-            "vestige-telemetry",
-            "vestige-wiring-audit"
-        ],
-        "workspace must match the 9 stacked load-bearing crates"
+        dirs, expected_crates,
+        "workspace crate dirs must match Cargo.toml members"
     );
 
     for bin in [
@@ -695,7 +709,9 @@ fn full_nervous_system_end_to_end_wiring_and_liveness() {
         up_code, 0,
         "UserPromptSubmit dispatch must allow casual task prompt: {up_err}"
     );
-    let snap_after_casual = vestige_hook::rules::load_snapshot(&data_dir);
+    let snap_after_casual = vestige_hook::rules::try_load_snapshot(&data_dir)
+        .expect("load rules after casual prompt")
+        .unwrap_or_default();
     assert_eq!(
         snap_after_casual.rules.len(),
         0,
@@ -715,7 +731,9 @@ fn full_nervous_system_end_to_end_wiring_and_liveness() {
         owner_rule_resp["result"]["isError"] != Value::Bool(true),
         "explicit RULE: owner-directive remember failed: {owner_rule_resp}"
     );
-    let snap_after_explicit = vestige_hook::rules::load_snapshot(&data_dir);
+    let snap_after_explicit = vestige_hook::rules::try_load_snapshot(&data_dir)
+        .expect("load rules after explicit rule")
+        .unwrap_or_default();
     assert!(
         !snap_after_explicit.rules.is_empty(),
         "explicit RULE: owner directive must compile into compiled_rules.json"
@@ -982,6 +1000,7 @@ fn strict_zero_unit_tests_and_2027_ecosystem_hygiene() {
         "tests/hooks",
         "packages/vestige-init",
         "packages/vestige-guard",
+        "packages/vestige-client-py",
     ] {
         assert!(
             !root.join(retired).exists(),
@@ -989,18 +1008,17 @@ fn strict_zero_unit_tests_and_2027_ecosystem_hygiene() {
         );
     }
 
-    // 2. Verify server.json includes pypi, oci, and npm at 7.2.1
+    // 2. Verify server.json includes oci (published container image; zero Python/PyPI or unpublished npm entries)
     let server_json: Value = serde_json::from_str(
         &std::fs::read_to_string(root.join("server.json")).expect("read server.json"),
     )
     .expect("parse server.json");
     let pkgs = server_json["packages"].as_array().expect("packages array");
-    for reg in ["pypi", "oci", "npm"] {
-        assert!(
-            pkgs.iter().any(|p| p["registryType"].as_str() == Some(reg)),
-            "server.json missing {reg} package entry"
-        );
-    }
+    let reg = "oci";
+    assert!(
+        pkgs.iter().any(|p| p["registryType"].as_str() == Some(reg)),
+        "server.json missing {reg} package entry"
+    );
 
     // 3. Verify Dockerfile.airgap pins rust:1.100.1-alpine and native Codex init emits zero unsupported `onFailure` keys.
     let airgap =

@@ -258,10 +258,7 @@ pub(super) fn proactive_handle_lines(
         &mut resolved_handles,
     );
     for extra_dir in crate::store_registry::list_registered_store_dirs(storage.data_dir()) {
-        if candidates.len() >= MAX_PROACTIVE_LINES {
-            break;
-        }
-        if let Ok(extra_store) = crate::strata_memory::open(&extra_dir) {
+        if let Ok(extra_store) = crate::strata_memory::open_cached(&extra_dir) {
             collect_proactive_from_store(
                 extra_store.as_ref(),
                 &handles,
@@ -435,6 +432,8 @@ mod tests {
             no_enforce: false,
             completed_tools: Vec::new(),
             command_unreadable: false,
+            strict_workflow_override: None,
+            synthetic_probe: false,
         };
 
         let lines = proactive_handle_lines(&mut g, &inp, &storage);

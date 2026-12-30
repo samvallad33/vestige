@@ -124,6 +124,86 @@ pub fn open(dir: impl AsRef<Path>) -> Result<Arc<Storage>, StorageError> {
     Ok(memory)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StoreDiskFingerprint {
+    meta: Option<(u64, u128)>,
+    latest_seg: Option<(String, u64, u128)>,
+}
+
+fn file_sig(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?; // SILENT-OK: missing metadata means store not yet initialized or rotated
+    let len = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok() // SILENT-OK: platforms without mtime fall back to 0 so size/name still fingerprint
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) // SILENT-OK: pre-epoch mtime treated as 0
+        .map_or(0, |d| d.as_nanos());
+    Some((len, mtime_ns))
+}
+
+fn store_disk_fingerprint(dir: &Path) -> StoreDiskFingerprint {
+    let meta = file_sig(&dir.join("store.meta")).or_else(|| file_sig(&dir.join("head.state")));
+    let mut latest: Option<(String, u64, u128)> = None;
+    if let Ok(entries) = std::fs::read_dir(dir.join("log")) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("seg") {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if latest.as_ref().is_none_or(|(cur, _, _)| name > *cur)
+                && let Some((len, ns)) = file_sig(&p)
+            {
+                latest = Some((name, len, ns));
+            }
+        }
+    }
+    StoreDiskFingerprint {
+        meta,
+        latest_seg: latest,
+    }
+}
+
+struct CachedStoreEntry {
+    key: PathBuf,
+    fingerprint: StoreDiskFingerprint,
+    storage: Arc<Storage>,
+}
+
+const MAX_CACHED_STORES: usize = 16;
+static CACHED_STORES: Mutex<Vec<CachedStoreEntry>> = Mutex::new(Vec::new());
+
+/// Opens a Strata store through a bounded strong-reference LRU cache keyed by
+/// canonical directory path, refreshing only when `store.meta` or the latest `.seg` changes.
+pub fn open_cached(dir: impl AsRef<Path>) -> Result<Arc<Storage>, StorageError> {
+    let key = dunce::canonicalize(dir.as_ref()).unwrap_or_else(|_| dir.as_ref().to_path_buf());
+    let fp = store_disk_fingerprint(&key);
+    {
+        let mut cache = CACHED_STORES.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = cache
+            .iter()
+            .position(|e| e.key == key && e.fingerprint == fp)
+        {
+            let entry = cache.remove(pos);
+            let out = Arc::clone(&entry.storage);
+            cache.push(entry);
+            return Ok(out);
+        }
+    }
+    let storage = open(&key)?;
+    let mut cache = CACHED_STORES.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.retain(|e| e.key != key);
+    if cache.len() >= MAX_CACHED_STORES {
+        cache.remove(0);
+    }
+    cache.push(CachedStoreEntry {
+        key,
+        fingerprint: fp,
+        storage: Arc::clone(&storage),
+    });
+    Ok(storage)
+}
+
 pub fn open_with_serve_lock(
     dir: impl AsRef<Path>,
     serve_lock: Arc<std::fs::File>,
@@ -212,7 +292,8 @@ pub fn supersede_with_successor(
         .map(|r| r.id)
         .collect();
     for comp in compositions {
-        let _ = retire_live(&mut store, &comp, strata::store::RULE_SUPPRESS, false);
+        retire_live(&mut store, &comp, strata::store::RULE_SUPPRESS, false)
+            .map_err(|e| e.to_string())?;
     }
     Ok(true)
 }
@@ -242,6 +323,7 @@ fn live_memory(storage: &Storage) -> Option<Arc<StrataMemory>> {
     let mut open = OPEN_LOGS.lock().unwrap_or_else(PoisonError::into_inner);
     open.retain(|(_, weak)| weak.strong_count() > 0);
     open.iter()
+        .rev()
         .find(|(log_dir, _)| log_dir == &path)
         .and_then(|(_, weak)| weak.upgrade())
 }
@@ -587,7 +669,9 @@ impl MemoryStoreSend for StrataMemory {
 
     fn sidecar_dir(&self, name: &str) -> PathBuf {
         let path = self.data_dir.join(name);
-        let _ = std::fs::create_dir_all(&path);
+        if let Err(err) = std::fs::create_dir_all(&path) {
+            tracing::warn!(error = %err, dir = %path.display(), "failed creating sidecar dir");
+        }
         path
     }
 
@@ -666,7 +750,9 @@ impl MemoryStoreSend for StrataMemory {
 
     fn backup_to(&self, path: &Path) -> Result<(), StorageError> {
         self.lock().backup_to(path).map_err(map_store)?;
-        let _ = self.record_maintenance_stamp("lastBackupMs", Utc::now());
+        if let Err(err) = self.record_maintenance_stamp("lastBackupMs", Utc::now()) {
+            tracing::warn!(error = %err, "failed recording lastBackupMs maintenance stamp");
+        }
         Ok(())
     }
 

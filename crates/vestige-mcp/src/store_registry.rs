@@ -33,6 +33,16 @@ const fn default_version() -> u32 {
     1
 }
 
+pub fn vestige_home_dir() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("VESTIGE_HOME") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
+}
+
 pub fn default_registry_path() -> Option<PathBuf> {
     if let Ok(override_path) = std::env::var(STORES_REGISTRY_ENV) {
         let trimmed = override_path.trim();
@@ -40,27 +50,23 @@ pub fn default_registry_path() -> Option<PathBuf> {
             return Some(PathBuf::from(trimmed));
         }
     }
-    BaseDirs::new().map(|dirs| dirs.home_dir().join(".vestige").join("stores.json"))
+    vestige_home_dir().map(|home| home.join(".vestige").join("stores.json"))
 }
 
 fn normalize_store_path(path: &Path) -> PathBuf {
-    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    #[cfg(windows)]
-    if let Some(rest) = resolved.to_string_lossy().strip_prefix(r"\\?\") {
-        return PathBuf::from(rest);
-    }
-    resolved
+    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn comparison_key(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    let fwd = trimmed.replace('\\', "/");
     #[cfg(windows)]
     {
-        trimmed.replace('/', "\\").to_lowercase()
+        fwd.to_lowercase()
     }
     #[cfg(not(windows))]
     {
-        trimmed.to_string()
+        fwd
     }
 }
 
@@ -73,8 +79,7 @@ fn is_ephemeral_temp_path(path: &Path) -> bool {
     let temp_key = comparison_key(&normalize_store_path(&std::env::temp_dir()).to_string_lossy());
     let norm_key = comparison_key(&normalize_store_path(path).to_string_lossy());
     if !temp_key.is_empty()
-        && (norm_key == temp_key
-            || norm_key.starts_with(&format!("{temp_key}{}", std::path::MAIN_SEPARATOR)))
+        && (norm_key == temp_key || norm_key.starts_with(&format!("{temp_key}/")))
     {
         return true;
     }
@@ -101,9 +106,9 @@ pub fn derive_store_name(store_dir: &Path) -> String {
             if let Some(grand_dir) = parent.parent()
                 && let Some(grand) = grand_dir.file_name()
             {
-                if BaseDirs::new().is_some_and(|home| {
+                if vestige_home_dir().is_some_and(|home| {
                     comparison_key(&grand_dir.to_string_lossy())
-                        == comparison_key(&home.home_dir().to_string_lossy())
+                        == comparison_key(&home.to_string_lossy())
                 }) {
                     return "default".to_string();
                 }
@@ -172,7 +177,7 @@ pub fn register_store_at(
         .create(true)
         .truncate(false)
         .open(&lock_path)?;
-    fs4::FileExt::lock(&lock_file)?;
+    lock_file.lock()?;
 
     // Only a missing registry starts an empty one: rewriting a broken one would drop the other stores.
     let mut reg = match fs::read_to_string(registry_path) {
@@ -219,24 +224,30 @@ pub fn register_store_at(
         std::process::id()
     );
     let tmp_path = registry_path.with_file_name(tmp_name);
-    fs::write(&tmp_path, format!("{body}\n"))?;
+    {
+        use std::io::Write as _;
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(format!("{body}\n").as_bytes())?;
+        f.sync_all()?;
+    }
     let mut last_err = None;
-    let mut delay_ms = 5u64;
     let mut renamed = false;
-    for attempt in 0..16u8 {
+    let backoffs = [5u64, 10, 20, 40, 80, 160];
+    for attempt in 0..=backoffs.len() {
         match fs::rename(&tmp_path, registry_path) {
             Ok(()) => {
                 renamed = true;
                 break;
             }
             Err(err)
-                if attempt < 15
+                if attempt < backoffs.len()
                     && (err.kind() == io::ErrorKind::PermissionDenied
                         || matches!(err.raw_os_error(), Some(5 | 32 | 33))) =>
             {
                 last_err = Some(err);
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                delay_ms = (delay_ms * 2).min(50);
+                if let Some(&delay_ms) = backoffs.get(attempt) {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
             }
             Err(err) => {
                 last_err = Some(err);

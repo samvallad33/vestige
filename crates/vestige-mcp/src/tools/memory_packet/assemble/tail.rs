@@ -168,7 +168,23 @@ fn mem_sort_key(row: &Value, store_rank: usize, pos: usize) -> MemSortKey {
     )
 }
 
-fn push_unique(out: &mut Vec<Value>, seen: &mut HashSet<String>, item: &Value, key: String) {
+fn item_dedup_key(item: &Value, id: &str, rank: usize) -> (String, String) {
+    let content = item
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    match content {
+        Some(text) => (id.to_string(), text.to_string()),
+        None => (id.to_string(), format!("rank:{rank}")),
+    }
+}
+
+fn push_unique(
+    out: &mut Vec<Value>,
+    seen: &mut HashSet<(String, String)>,
+    item: &Value,
+    key: (String, String),
+) {
     if seen.insert(key) {
         out.push(item.clone());
     }
@@ -199,11 +215,14 @@ pub(crate) fn packet_all_stores(
     .unwrap_or(8);
     let mut total_count = 0u64;
     let mut entities = BTreeSet::new();
-    let (mut rules, mut seen_rules) = (Vec::new(), HashSet::new());
-    let (mut mems, mut seen_mems): (Vec<(MemSortKey, Value)>, HashSet<String>) =
+    let (mut rules, mut seen_rules): (Vec<Value>, HashSet<(String, String)>) =
         (Vec::new(), HashSet::new());
-    let (mut bridges, mut seen_bridges) = (Vec::new(), HashSet::new());
-    let (mut receipts, mut seen_receipts) = (Vec::new(), HashSet::new());
+    let (mut mems, mut seen_mems): (Vec<(MemSortKey, Value)>, HashSet<(String, String)>) =
+        (Vec::new(), HashSet::new());
+    let (mut bridges, mut seen_bridges): (Vec<Value>, HashSet<(String, String)>) =
+        (Vec::new(), HashSet::new());
+    let (mut receipts, mut seen_receipts): (Vec<Value>, HashSet<(String, String)>) =
+        (Vec::new(), HashSet::new());
     let mut best_selection = String::from("abstained_below_floor");
 
     let mut fold = |pkt: &Value, rank: usize| {
@@ -217,19 +236,24 @@ pub(crate) fn packet_all_stores(
         );
         for r in arr("rules") {
             if let Some(id) = r.get("id").and_then(Value::as_str) {
-                push_unique(&mut rules, &mut seen_rules, r, id.to_string());
+                push_unique(&mut rules, &mut seen_rules, r, item_dedup_key(r, id, rank));
             }
         }
         for (pos, m) in arr("memories").enumerate() {
             if let Some(id) = m.get("id").and_then(Value::as_str)
-                && seen_mems.insert(id.to_string())
+                && seen_mems.insert(item_dedup_key(m, id, rank))
             {
                 mems.push((mem_sort_key(m, rank, pos), m.clone()));
             }
         }
         for b in arr("bridges") {
             if let Some(id) = b.get("id").and_then(Value::as_str) {
-                push_unique(&mut bridges, &mut seen_bridges, b, id.to_string());
+                push_unique(
+                    &mut bridges,
+                    &mut seen_bridges,
+                    b,
+                    item_dedup_key(b, id, rank),
+                );
             }
         }
         for r in arr("backfill_receipts") {
@@ -247,7 +271,12 @@ pub(crate) fn packet_all_stores(
                 },
                 str::to_string,
             );
-            push_unique(&mut receipts, &mut seen_receipts, r, key);
+            let reason = r
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            push_unique(&mut receipts, &mut seen_receipts, r, (key, reason));
         }
         if best_selection == "abstained_below_floor"
             && let Some(sel) = pkt.get("selection").and_then(Value::as_str)
@@ -259,7 +288,7 @@ pub(crate) fn packet_all_stores(
 
     fold(&primary, 0);
     for (idx, extra_dir) in extra_dirs.iter().enumerate() {
-        let Ok(extra_store) = crate::strata_memory::open(extra_dir) else {
+        let Ok(extra_store) = crate::strata_memory::open_cached(extra_dir) else {
             continue;
         };
         let Ok(extra_pkt) = super::packet(extra_store.as_ref(), scope, args) else {

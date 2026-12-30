@@ -30,7 +30,6 @@ env:
   MCP_REGISTRY_URL: https://registry.modelcontextprotocol.io
   MCP_SERVER_NAME: io.github.samvallad33/vestige
   NPM_PACKAGE: vestige-mcp-server
-  PYPI_PACKAGE: vestige-mcp
   MCP_PUBLISHER_VERSION: "1.8.1"
   MCP_PUBLISHER_TARBALL: mcp-publisher_linux_amd64.tar.gz
   MCP_PUBLISHER_SHA256: a06c9096dcb9727c13555b6be26c7effa707b01f06a4c561ba7a3635443cf2cc
@@ -81,8 +80,8 @@ jobs:
       - name: Enforce manifest version parity, zero-reqwest & zero-private-cloud
         run: |
           set -euo pipefail
-          python3 scripts/prepare-release.py check-version --version "${{ steps.meta.outputs.version }}"
-          python3 -B -m unittest discover -s tests -p "test_*.py"
+          cargo run --locked -p xtask -- check-version --version "${{ steps.meta.outputs.version }}"
+          cargo test --locked -p xtask
           bash scripts/check-release-no-reqwest.sh
           bash scripts/check-no-private-cloud.sh
 
@@ -108,7 +107,7 @@ jobs:
             cargo_flags: ""
             cross_arm64_linux: false
           - target: aarch64-apple-darwin
-            os: macos-15-intel
+            os: macos-15
             cargo_flags: ""
             cross_arm64_linux: false
           - target: x86_64-pc-windows-msvc
@@ -150,11 +149,6 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Setup Python 3.12
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.12"
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
@@ -184,9 +178,39 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          export CARGO_INCREMENTAL=0
+          export SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)"
+          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup -C debuginfo=0 -C codegen-units=1"
           cargo build --locked --release -p vestige-mcp --target "${{ matrix.target }}" ${{ matrix.cargo_flags }}
           cargo build --locked --release -p vestige-hook --target "${{ matrix.target }}"
           cargo build --locked --release -p vestige-mcp --features migrate-to-strata --bin vestige-upgrade --target "${{ matrix.target }}"
+
+      - name: Binary hygiene, forbidden-crate tree & raw leak scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          TREE_OUT="$(cargo tree -p vestige-mcp --locked --edges normal --target "${{ matrix.target }}")"
+          if printf '%s\n' "$TREE_OUT" | grep -E '\b(reqwest|openssl-sys|ort)\b'; then
+            echo "::error::Forbidden crate entered normal release dependency tree for ${{ matrix.target }}"
+            exit 1
+          fi
+          BIN_DIR="target/${{ matrix.target }}/release"
+          for name in vestige vestige-mcp vestige-hook vestige-upgrade; do
+            BIN_PATH="${BIN_DIR}/${name}"
+            if [ "${{ matrix.target }}" = "x86_64-pc-windows-msvc" ]; then
+              BIN_PATH="${BIN_PATH}.exe"
+            fi
+            SIZE_BYTES="$(wc -c < "$BIN_PATH")"
+            echo "$BIN_PATH: $SIZE_BYTES bytes"
+            if [ "$SIZE_BYTES" -gt 125829120 ]; then
+              echo "::error::Release binary $BIN_PATH exceeds 120 MiB ceiling ($SIZE_BYTES bytes)"
+              exit 1
+            fi
+            if grep -a -E 'vestige-edge|\.onnx|\.gguf|sk-ant-|sk-proj-|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20}|/home/runner|/Users/runner' "$BIN_PATH"; then
+              echo "::error::Release binary $BIN_PATH leaked forbidden string or host path"
+              exit 1
+            fi
+          done
 
       - name: Verify Linux GLIBC_2.35 ceiling & native smoke test
         if: matrix.os == 'ubuntu-22.04'
@@ -199,15 +223,28 @@ jobs:
           bash scripts/check-linux-glibc.sh "target/${{ matrix.target }}/release/vestige-upgrade"
           if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
             bash scripts/smoke-vestige-mcp.sh "target/${{ matrix.target }}/release/vestige-mcp"
+            VESTIGE_CONTRACT_BIN_DIR="$PWD/target/${{ matrix.target }}/release" \
+              cargo test --locked -p vestige-contract-tests --test nervous_system_live_contract -- --include-ignored --test-threads=1 --nocapture
           fi
+
+      - name: Verify Windows release binary contract smoke & hostile paths
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: bash
+        env:
+          VESTIGE_CONTRACT_BIN_DIR: ${{ github.workspace }}/target/x86_64-pc-windows-msvc/release
+        run: |
+          set -euo pipefail
+          cargo test --locked -p vestige-contract-tests --test nervous_system_live_contract -- --include-ignored --test-threads=1 --nocapture
+          SPACE_DIR="$RUNNER_TEMP/Vestige Clean Test/bin dir"
+          mkdir -p "$SPACE_DIR"
+          cp "$VESTIGE_CONTRACT_BIN_DIR"/vestige*.exe "$SPACE_DIR/"
+          HOME="$RUNNER_TEMP/alt-home" USERPROFILE="$RUNNER_TEMP/alt-profile" "$SPACE_DIR/vestige.exe" --version
 
       - name: Package archive & generate SHA-256 checksum
         shell: bash
         run: |
           set -euo pipefail
-          PY_BIN=python3
-          command -v python3 >/dev/null 2>&1 || PY_BIN=python
-          "$PY_BIN" scripts/prepare-release.py archive --target "${{ matrix.target }}" --output dist/release
+          cargo run --locked -p xtask -- archive --target "${{ matrix.target }}" --output dist/release
           for archive in dist/release/vestige-mcp-*; do
             case "$archive" in
               *.sha256) continue ;;
@@ -283,7 +320,7 @@ jobs:
             echo "::error::vestige-mcp links a non-bionic library on Android"
             exit 1
           fi
-          python3 scripts/prepare-release.py archive --target aarch64-linux-android --output dist/release
+          cargo run --locked -p xtask -- archive --target aarch64-linux-android --output dist/release
           bash scripts/check-release-archive.sh dist/release/vestige-mcp-aarch64-linux-android.tar.gz
 
       - name: Upload verified Android artifact
@@ -309,6 +346,11 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.checkout_ref }}
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+
       - name: Download all platform release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -319,7 +361,7 @@ jobs:
       - name: Verify complete 6-target archive members & SHA-256 checksums
         run: |
           set -euo pipefail
-          python3 scripts/prepare-release.py verify --assets dist/assets
+          cargo run --locked -p xtask -- verify --assets dist/assets
           (cd dist/assets && sha256sum -c ./*.sha256)
 
       - name: Generate CycloneDX SBOM
@@ -417,75 +459,9 @@ jobs:
             io.artifacthub.package.license=AGPL-3.0-only
           tags: ${{ steps.meta.outputs.tags }}
 
-  build-pypi-wheels:
-    name: Build PEP 425 Binary Wheels
-    needs: [preflight, github-release]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Checkout release tag
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ needs.preflight.outputs.checkout_ref }}
-
-      - name: Setup Python 3.12
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.12"
-
-      - name: Download verified release archives
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: release-asset-*
-          path: dist/assets
-          merge-multiple: true
-
-      - name: Build and test PEP 425 platform wheels
-        run: |
-          set -euo pipefail
-          python3 scripts/build_pypi_wheels.py \
-            --version "${{ needs.preflight.outputs.version }}" \
-            --assets-dir dist/assets \
-            --out-dir dist/wheels
-          for whl in dist/wheels/*.whl; do
-            python3 -m zipfile -t "${whl}"
-          done
-          ls -lh dist/wheels
-
-      - name: Upload wheel artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: vestige-pypi-wheels
-          path: dist/wheels/*.whl
-          if-no-files-found: error
-          retention-days: 7
-
-  publish-pypi:
-    name: Publish Binary Wheels to PyPI (OIDC)
-    needs: [preflight, build-pypi-wheels]
-    if: ${{ inputs.dry_run != true }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    environment:
-      name: pypi
-      url: https://pypi.org/p/vestige-mcp
-    permissions:
-      id-token: write
-    steps:
-      - name: Download wheel artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: vestige-pypi-wheels
-          path: dist/wheels
-
-      - name: Publish wheels to PyPI
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
-        with:
-          packages-dir: dist/wheels/
-
   publish-mcp-registry:
     name: Publish server.json to Official MCP Registry (OIDC)
-    needs: [preflight, github-release, publish-ghcr, publish-pypi]
+    needs: [preflight, github-release, publish-ghcr]
     if: ${{ inputs.dry_run != true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -498,33 +474,17 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.checkout_ref }}
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+
       - name: Verify server.json matches release version
         env:
           EXPECTED_VER: ${{ needs.preflight.outputs.version }}
         run: |
           set -euo pipefail
-          python3 - << 'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          expected = os.environ["EXPECTED_VER"]
-          expected_name = os.environ["MCP_SERVER_NAME"]
-          server = json.loads(Path("server.json").read_text(encoding="utf-8"))
-          if server.get("name") != expected_name:
-              raise SystemExit(f"server.json name {server.get('name')!r} != {expected_name!r}")
-          if server.get("version") != expected:
-              raise SystemExit(f"server.json version {server.get('version')!r} != {expected!r}")
-          for idx, pkg in enumerate(server.get("packages") or []):
-              reg = pkg.get("registryType")
-              ident = pkg.get("identifier") or ""
-              if reg == "oci":
-                  if not ident.endswith(f":{expected}"):
-                      raise SystemExit(f"packages[{idx}] OCI tag {ident!r} must end with :{expected}")
-              elif pkg.get("version") != expected:
-                  raise SystemExit(f"packages[{idx}] version {pkg.get('version')!r} != {expected!r}")
-          print(f"Verified server.json version {expected} for {expected_name}")
-          PY
+          cargo run --locked -p xtask -- verify-server-json --version "${EXPECTED_VER}" --name "${MCP_SERVER_NAME}"
 
       - name: Install pinned mcp-publisher CLI (SHA-256 verified)
         run: |
@@ -542,7 +502,7 @@ jobs:
           set -euo pipefail
           ./mcp-publisher validate ./server.json
           ./mcp-publisher login github-oidc --registry "${MCP_REGISTRY_URL}"
-          encoded_name="$(python3 -c 'import os, urllib.parse; print(urllib.parse.quote(os.environ["MCP_SERVER_NAME"], safe=""))')"
+          encoded_name="$(cargo run --locked -q -p xtask -- url-encode "${MCP_SERVER_NAME}")"
           status="$(curl -sS -o /tmp/mcp-reg.json -w "%{http_code}" "${MCP_REGISTRY_URL}/v0.1/servers/${encoded_name}/versions/${RELEASE_VERSION}")"
           if [ "${status}" = "200" ]; then
             echo "MCP Registry already lists ${MCP_SERVER_NAME}@${RELEASE_VERSION}; skipping duplicate publish."

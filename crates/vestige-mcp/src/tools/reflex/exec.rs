@@ -29,14 +29,20 @@ pub(super) fn shape(inp: &Input, text: &str, decision: &enforce::HostDecision) -
         format!("{}\n{}", text, decision.rewrite_notes.join(" "))
     };
     let mut out = enforce::host_json(&inp.event, &inp.format, &merged_text, decision);
-    if inp.event == "PreToolUse"
+    if matches!(inp.event.as_str(), "PreToolUse" | "Stop" | "SubagentStop")
         && let Some(obj) = out.as_object_mut()
     {
-        let verdict = match decision.permission_decision.as_deref() {
-            Some("deny") => "deny",
-            _ if decision.halt_loop => "deny",
-            _ if inp.session.is_empty() => "could_not_check",
-            _ => "allow",
+        let verdict = if inp.event == "PreToolUse" {
+            match decision.permission_decision.as_deref() {
+                Some("deny") => "deny",
+                _ if decision.halt_loop => "deny",
+                _ if inp.session.is_empty() => "could_not_check",
+                _ => "allow",
+            }
+        } else if obj.get("decision").and_then(Value::as_str) == Some("block") {
+            "deny"
+        } else {
+            "allow"
         };
         obj.insert(
             "vestigeVerdict".into(),

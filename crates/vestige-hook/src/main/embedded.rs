@@ -238,7 +238,9 @@ pub(super) fn strip_shell_wrappers(toks: &[String]) -> &[String] {
         let bytes = tok.as_bytes();
         let fd_end = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
         if let Some(after_fd) = bytes.get(fd_end..)
-            && (after_fd.starts_with(b">") || after_fd.starts_with(b"<"))
+            && (after_fd.starts_with(b">")
+                || after_fd.starts_with(b"<")
+                || after_fd.starts_with(b"&>"))
         {
             let op_end = after_fd
                 .iter()

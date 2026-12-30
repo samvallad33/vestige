@@ -20,46 +20,7 @@ pub fn default_receipts_path() -> PathBuf {
     today_receipts_path(&operator_home_dir())
 }
 
-pub fn canonical_sha256_without_digest(val: &Value) -> String {
-    fn write_canonical(v: &Value, out: &mut String, top: bool) {
-        match v {
-            Value::Null => out.push_str("null"),
-            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Value::Number(n) => out.push_str(&n.to_string()),
-            Value::String(s) => out.push_str(&serde_json::to_string(s).unwrap_or_default()),
-            Value::Array(a) => {
-                out.push('[');
-                for (i, x) in a.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    write_canonical(x, out, false);
-                }
-                out.push(']');
-            }
-            Value::Object(o) => {
-                let mut keys: Vec<&String> =
-                    o.keys().filter(|k| !(top && *k == "digest")).collect();
-                keys.sort();
-                out.push('{');
-                for (i, k) in keys.into_iter().enumerate() {
-                    if let Some(child) = o.get(k) {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        out.push_str(&serde_json::to_string(k).unwrap_or_default());
-                        out.push(':');
-                        write_canonical(child, out, false);
-                    }
-                }
-                out.push('}');
-            }
-        }
-    }
-    let mut text = String::new();
-    write_canonical(val, &mut text, true);
-    sha256_hex_bytes(text.as_bytes())
-}
+pub use write::canonical_sha256_without_digest;
 
 pub fn compute_action_digest(req: &GuardEvalRequest) -> String {
     let tool_input = if req.payload_json.trim().is_empty() {
@@ -242,6 +203,8 @@ pub(super) fn parse_permit_expiry_epoch(val: &Value) -> Option<i64> {
         .map(|dt| dt.timestamp())
 }
 
+static PERMIT_TMP_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub fn try_consume_single_use_permit(operator_home: &Path, action_digest: &str) -> bool {
     use std::sync::atomic::{AtomicU64, Ordering};
     static CLAIM_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -257,11 +220,38 @@ pub fn try_consume_single_use_permit(operator_home: &Path, action_digest: &str) 
         "{action_digest}.json.claim.{claim_pid}.{claim_nonce}"
     ));
     // Atomically claim the permit file before reading/verifying so concurrent callers cannot both consume it.
-    if fs::rename(&permit_path, &claimed_path).is_err() {
+    let mut claimed = false;
+    let backoffs = [5u64, 10, 20, 40, 80, 160];
+    for attempt in 0..=backoffs.len() {
+        match fs::rename(&permit_path, &claimed_path) {
+            Ok(()) => {
+                claimed = true;
+                break;
+            }
+            Err(err)
+                if attempt < backoffs.len()
+                    && (err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32 | 33))) =>
+            {
+                if let Some(&ms) = backoffs.get(attempt) {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if !claimed {
         return false;
     }
     let restore = |claimed: &Path, orig: &Path| {
-        let _ = fs::rename(claimed, orig); // SILENT-OK: best-effort restore of unconsumed permit on refusal
+        if let Err(err) = fs::rename(claimed, orig) {
+            tracing::warn!(
+                error = %err,
+                from = %claimed.display(),
+                to = %orig.display(),
+                "failed restoring unconsumed permit on refusal"
+            );
+        }
     };
     let Ok(raw) = fs::read_to_string(&claimed_path) else {
         restore(&claimed_path, &permit_path);
@@ -288,7 +278,14 @@ pub fn try_consume_single_use_permit(operator_home: &Path, action_digest: &str) 
             let fallback = permits.join(format!(
                 "{action_digest}.json.expired.{claim_pid}.{claim_nonce}"
             ));
-            let _ = fs::rename(&claimed_path, fallback); // SILENT-OK: expired claim cleanup fallback
+            if let Err(err) = fs::rename(&claimed_path, &fallback) {
+                tracing::warn!(
+                    error = %err,
+                    from = %claimed_path.display(),
+                    to = %fallback.display(),
+                    "failed archiving expired permit claim"
+                );
+            }
         }
         return false;
     }
@@ -405,7 +402,7 @@ pub fn grant_single_use_permit(
         &stop_session,
         stop_receipt.as_deref().unwrap_or(""),
     );
-    let _ = append_receipt_with_decision_and_action(
+    let _receipt = append_receipt_with_decision_and_action(
         &receipts_path,
         &req,
         &verdict,
@@ -414,13 +411,44 @@ pub fn grant_single_use_permit(
         stop_receipt,
         Some((expires, receipt_sig)),
     )?;
-    let tmp_path = permit_path.with_extension("json.tmp");
+    let seq = PERMIT_TMP_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = permit_path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
     let permit_json = serde_json::to_string_pretty(&body)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    fs::write(&tmp_path, permit_json)?;
-    if let Err(err) = fs::rename(&tmp_path, &permit_path) {
+    {
+        use std::io::Write as _;
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(permit_json.as_bytes())?;
+        f.sync_all()?;
+    }
+    let backoffs = [5u64, 10, 20, 40, 80, 160];
+    let mut last_err = None;
+    let mut renamed = false;
+    for attempt in 0..=backoffs.len() {
+        match fs::rename(&tmp_path, &permit_path) {
+            Ok(()) => {
+                renamed = true;
+                break;
+            }
+            Err(err)
+                if attempt < backoffs.len()
+                    && (err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32 | 33))) =>
+            {
+                last_err = Some(err);
+                if let Some(&ms) = backoffs.get(attempt) {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+    if !renamed {
         let _ = fs::remove_file(&tmp_path); // SILENT-OK: temp cleanup before returning rename error
-        return Err(err);
+        return Err(last_err.unwrap_or_else(|| std::io::Error::other("permit rename failed")));
     }
     Ok(permit_path)
 }

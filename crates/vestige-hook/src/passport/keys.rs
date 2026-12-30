@@ -274,8 +274,3 @@ pub fn try_is_passport_revoked(
     }
     read_revoked_set_unlocked(data_dir).map(|s| s.contains(trimmed))
 }
-
-/// Checks the live revocation ledger under shared file lock; fails closed (`true`) on error.
-pub fn is_passport_revoked(data_dir: &Path, passport_id: &str) -> bool {
-    try_is_passport_revoked(data_dir, passport_id).unwrap_or(true)
-}

@@ -1,0 +1,26 @@
+[package]
+name = "vestige-ablate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust 3-tier post-edit slop ablation engine, transactional undo, and DSSE proof-carrying receipts for Vestige"
+publish = false
+
+[dependencies]
+blake3.workspace = true
+chrono.workspace = true
+diffy = "0.5"
+dunce.workspace = true
+imara-diff = "0.2"
+ra_ap_syntax = "0.0.373"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+strata = { path = "../strata" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

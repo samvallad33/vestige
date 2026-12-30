@@ -347,12 +347,20 @@ fn publish(staging: &Path, dest: &Path) -> Result<(), MigrationError> {
             Ok(())
         })();
         if let Err(err) = copy_res {
-            let _ = rename_with_windows_retry(&bak, dest); // SILENT-OK: best-effort restore of original directory before returning copy error
-            return Err(err.into());
+            return match rename_with_windows_retry(&bak, dest) {
+                Ok(()) => Err(err.into()),
+                Err(rb_err) => Err(MigrateError::Io(std::io::Error::other(format!(
+                    "{err}; rollback rename failed: {rb_err}"
+                )))),
+            };
         }
         if let Err(err) = rename_with_windows_retry(staging, dest) {
-            let _ = rename_with_windows_retry(&bak, dest); // SILENT-OK: best-effort restore of original directory before returning rename error
-            return Err(err.into());
+            return match rename_with_windows_retry(&bak, dest) {
+                Ok(()) => Err(err.into()),
+                Err(rb_err) => Err(MigrateError::Io(std::io::Error::other(format!(
+                    "{err}; rollback rename failed: {rb_err}"
+                )))),
+            };
         }
         sync_parent_dir(dest)?;
         let _ = std::fs::remove_dir_all(&bak); // SILENT-OK: published destination is already live
