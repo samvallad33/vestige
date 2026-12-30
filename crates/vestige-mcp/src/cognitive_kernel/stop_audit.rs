@@ -1,5 +1,5 @@
 use super::{
-    BTreeSet, HashSet, PoisonError, ReflexPostVerdict, Storage, check_claim_against_memories,
+    BTreeSet, HashSet, ReflexPostVerdict, Storage, check_claim_against_memories,
     collect_active_conflict_holds, kernel_registry, labile_memory_ids, pole_summary_for_stop,
     verify_completion_claim, verify_post_generation,
 };
@@ -14,11 +14,14 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
     last_prompt: &str,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
+    if draft_answer.trim().is_empty() && edited_files.is_empty() {
+        return reasons;
+    }
     let retired: BTreeSet<String> = match storage.superseded_node_ids() {
         Ok(ids) => ids.into_iter().collect(),
         Err(err) => {
             reasons.push(format!(
-                "Output Operator warning [STORAGE-DEGRADED]: failed to load superseded_node_ids ({err}); overruling audit incomplete."
+                "Output Operator blocked [OP-STORAGE-DEGRADED]: failed to load superseded_node_ids ({err}); overruling audit incomplete."
             ));
             BTreeSet::new()
         }
@@ -106,13 +109,27 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
         }
     }
 
-    let low = draft_answer.to_ascii_lowercase();
+    let prose_only = vestige_hook::rules::automaton::extract_prose_segments(draft_answer, false);
+    // Spans are paired per line. A line with a stray backtick is read whole, so one backtick
+    // cannot hide a claim from this check.
+    let no_inline_code = prose_only
+        .lines()
+        .map(|line| {
+            if line.matches('`').count() % 2 == 0 {
+                line.split('`').step_by(2).collect::<String>()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let low = no_inline_code.to_ascii_lowercase();
     let has_affirmative_pass_claim = |text: &str, phrase: &str| -> bool {
         for (pos, _) in text.match_indices(phrase) {
             let window_start = text.floor_char_boundary(pos.saturating_sub(36));
             let prefix = text.get(window_start..pos).unwrap_or("");
             let clause = prefix
-                .rsplit(['.', '!', '?', ';', '\n'])
+                .rsplit(['.', '!', '?', ';', '\n', ','])
                 .next()
                 .unwrap_or(prefix);
             let negated = [
@@ -130,6 +147,10 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
     let claims_verified_pass = [
         "all tests pass",
         "tests passed",
+        "tests pass now",
+        "tests are green",
+        "suite is green",
+        "pytest succeeded",
         "cargo test passed",
         "clippy clean",
         "0 warnings",
@@ -143,13 +164,15 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
         && let Err(code) = verify_completion_claim("tests completed and fixed", None)
     {
         reasons.push(format!(
-            "Output Operator blocked ({code}): claimed passing tests after editing [{}] with zero passing witness gates this turn.",
+            "Output Operator blocked ([OP-STALE-GREEN] / {code}): claimed passing tests after editing [{}] with zero post-edit passing witness gates this turn.",
             edited_files.join(", ")
         ));
     }
 
     let mut forbid_phrases = Vec::new();
-    for id in held_ids.iter().take(24) {
+    let mut sorted_held: Vec<&String> = held_ids.iter().collect();
+    sorted_held.sort_unstable();
+    for id in sorted_held {
         match storage.get_node(id) {
             Ok(Some(node)) => {
                 for tag in &node.tags {
@@ -163,7 +186,7 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
             Ok(None) => {}
             Err(err) => {
                 reasons.push(format!(
-                    "Output Operator warning [STORAGE-DEGRADED]: failed to load forbid-rule memory {id} ({err})."
+                    "Output Operator blocked [OP-STORAGE-DEGRADED]: failed to load forbid-rule memory {id} ({err})."
                 ));
             }
         }
@@ -191,9 +214,13 @@ pub fn push_due_intentions(storage: &Storage, due_items: &[(String, String)]) {
         return;
     }
     let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut reg = match kernel_registry().lock() {
+        Ok(guard) => guard,
+        Err(err) => {
+            tracing::warn!(error = %err, "context_intention_lines: kernel registry mutex poisoned");
+            err.into_inner()
+        }
+    };
     let k = reg.entry(dir).or_default();
     for (id, summary) in due_items {
         if k.announced_due.insert(id.clone()) {
@@ -204,9 +231,13 @@ pub fn push_due_intentions(storage: &Storage, due_items: &[(String, String)]) {
 
 /// Drain pending due intentions on the very next `UserPromptSubmit` or `PreToolUse` hook firing.
 pub fn drain_due_intention_lines(storage: &Storage) -> Vec<String> {
-    let mut reg = kernel_registry()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut reg = match kernel_registry().lock() {
+        Ok(guard) => guard,
+        Err(err) => {
+            tracing::warn!(error = %err, "context_intention_lines: kernel registry mutex poisoned");
+            err.into_inner()
+        }
+    };
     let Some(k) = reg.get_mut(storage.data_dir()) else {
         return Vec::new();
     };
@@ -215,4 +246,81 @@ pub fn drain_due_intention_lines(storage: &Storage) -> Vec<String> {
         .take(4)
         .map(|(id, summary)| format!("Prospective Trigger due ({id}): {summary}"))
         .collect()
+}
+
+/// Synchronously evaluate active context-triggered intentions on `UserPromptSubmit` / `PreToolUse`.
+pub fn context_intention_lines(
+    storage: &Storage,
+    cwd: &str,
+    prompt: &str,
+    file: &str,
+    tool: &str,
+) -> Vec<String> {
+    if !crate::strata_memory::is_strata_backend(storage) {
+        return Vec::new();
+    }
+    let intentions = match storage.get_active_intentions() {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::debug!(error = %err, "context_intention_lines: get_active_intentions failed");
+            return Vec::new();
+        }
+    };
+    let now = chrono::Utc::now();
+    let active_files = if file.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![file.trim().to_string()]
+    };
+    let recent_events = if tool.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![tool.trim().to_string()]
+    };
+    let context = vestige_core::neuroscience::prospective_memory::Context {
+        timestamp: now,
+        project_path: (!cwd.trim().is_empty()).then(|| cwd.trim().to_string()),
+        active_files,
+        recent_events: recent_events.clone(),
+        conversation_context: (!prompt.trim().is_empty()).then(|| prompt.trim().to_string()),
+        ..Default::default()
+    };
+    let mut reg = match kernel_registry().lock() {
+        Ok(guard) => guard,
+        Err(err) => {
+            tracing::warn!(error = %err, "context_intention_lines: kernel registry mutex poisoned");
+            err.into_inner()
+        }
+    };
+    let k = reg.entry(storage.data_dir().to_path_buf()).or_default();
+    let mut out = Vec::new();
+    for intention in intentions {
+        if intention.snoozed_until.is_some_and(|until| until > now)
+            || intention.trigger_type != "context"
+        {
+            continue;
+        }
+        let trigger = match crate::tools::intention_unified::stored_prospective_trigger(&intention)
+        {
+            Ok(Some(t)) => t,
+            Ok(None) => continue,
+            Err(err) => {
+                tracing::debug!(error = %err, id = %intention.id, "context_intention_lines: trigger parse skipped");
+                continue;
+            }
+        };
+        if trigger.is_triggered(&context, &recent_events)
+            && k.announced_due.insert(format!("ctx:{}", intention.id))
+        {
+            let summary: String = intention.content.chars().take(160).collect();
+            out.push(format!(
+                "Prospective Context Trigger ({}): {summary}",
+                intention.id
+            ));
+            if out.len() >= 3 {
+                break;
+            }
+        }
+    }
+    out
 }

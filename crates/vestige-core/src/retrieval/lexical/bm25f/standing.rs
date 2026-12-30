@@ -6,14 +6,14 @@ pub(in crate::retrieval) fn rank_standing_rules(
     q: &Query,
     plan: &QueryPlan,
     eff_it: &QueryIntent,
-    episodic_user_quote: bool,
+    _episodic_user_quote: bool,
     t_mask: &[u64],
     top_k: usize,
 ) -> Vec<RankedItem> {
     let q_text = q.text.as_str();
     let q_scope = q.scope();
     let is_code_q = is_technical_code_query(q_text, q_scope);
-    if ix.standing_rules.is_empty() || episodic_user_quote {
+    if ix.standing_rules.is_empty() {
         return Vec::new();
     }
     let it = eff_it;
@@ -91,7 +91,7 @@ pub(in crate::retrieval) fn rank_standing_rules(
         DetHashMap::default();
     for (ri, r) in ix.standing_rules.iter().enumerate() {
         let rule_scope = ix.turns.get(r.turn).map_or("", |t| t.scope.as_str());
-        if (!q_scope.is_empty() || !rule_scope.is_empty()) && rule_scope != q_scope {
+        if !rule_scope.is_empty() && rule_scope != q_scope {
             continue;
         }
         let mut scope_hits = r

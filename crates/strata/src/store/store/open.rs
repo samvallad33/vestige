@@ -249,15 +249,21 @@ impl StrataStore {
                     CheckpointPayload::Neither => {}
                 }
             } else if frame.kind == strata::migrate::records::KIND_SUPERSESSION {
-                if let Ok(link) = strata::migrate::records::decode_supersession(&frame.payload) {
-                    self.apply_imported_supersession(&link);
-                }
+                let link =
+                    strata::migrate::records::decode_supersession(&frame.payload).map_err(|e| {
+                        StoreError::Encode(format!("bad supersession frame at seq {seq}: {e}"))
+                    })?;
+                self.apply_imported_supersession(&link);
             } else if frame.kind == strata::migrate::records::KIND_FSRS_REVIEW {
-                let imported_snapshot = self.replay_imported_ids.clone();
-                self.apply_imported_review(&frame.payload, seq, &imported_snapshot)?;
-            } else if frame.kind == strata::migrate::records::KIND_FSRS_STATE
-                && let Ok(record) = strata::migrate::records::decode_fsrs_state(&frame.payload)
-            {
+                let imported_snapshot = std::mem::take(&mut self.replay_imported_ids);
+                let res = self.apply_imported_review(&frame.payload, seq, &imported_snapshot);
+                self.replay_imported_ids = imported_snapshot;
+                res?;
+            } else if frame.kind == strata::migrate::records::KIND_FSRS_STATE {
+                let record =
+                    strata::migrate::records::decode_fsrs_state(&frame.payload).map_err(|e| {
+                        StoreError::Encode(format!("bad fsrs_state frame at seq {seq}: {e}"))
+                    })?;
                 self.apply_imported_fsrs_state(&record, seq)?;
             }
             self.last_replayed_seq = seq;

@@ -59,7 +59,7 @@ mod enabled {
     use crate::strata_memory::with_store;
     use strata::mesh::{
         IrohSession, RelaySetting, accept_response, apply_export, load_peers, offer_ticket,
-        pack_export, peer_addr, respond_ticket, serve, unpair,
+        pack_export, peer_addr, peer_id, respond_ticket, serve, unpair,
     };
     use strata::store::mesh_grant_context;
 
@@ -194,10 +194,17 @@ mod enabled {
         let session = open_session(&dir, None).await?;
         let ack = dir.join("mesh/acks.log");
         if listen {
+            let allowed: std::collections::BTreeSet<_> = peers
+                .iter()
+                .filter_map(|p| peer_id(&p.endpoint_id).ok()) // SILENT-OK: invalid peer entries are excluded from allowlist
+                .collect();
+            if allowed.is_empty() {
+                return Err("no paired peer has a valid endpoint id; nothing can connect".into());
+            }
             let mut served = 0usize;
             loop {
                 session
-                    .accept_one(|request| {
+                    .accept_one_from(&allowed, |request| {
                         with_store(storage.as_ref(), |store| {
                             serve(store, request, Some(&ack)).map_err(|err| err.to_string())
                         })

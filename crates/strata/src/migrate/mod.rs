@@ -80,7 +80,7 @@ pub fn migrate_with_options(
     let snapshot = source::load_snapshot(&files)?;
 
     if options.dry_run {
-        return Ok(unwritten_report(&snapshot, &blake3_before, None, started));
+        return unwritten_report(&snapshot, &blake3_before, None, started);
     }
 
     stage_import(

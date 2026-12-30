@@ -438,7 +438,9 @@ fn pure_three_tool_agent_wire_lifecycle_and_vestige_hook_ipc_zero_deadlock_e2e()
         !is_hook_blocked(up_code, &up_stdout),
         "UserPromptSubmit must allow task prompt: code={up_code} stdout={up_stdout} stderr={up_stderr}"
     );
-    let compiled_after_prompt = vestige_hook::rules::load_snapshot(&data_dir);
+    let compiled_after_prompt = vestige_hook::rules::try_load_snapshot(&data_dir)
+        .expect("load rules after prompt")
+        .unwrap_or_default();
     assert_eq!(
         compiled_after_prompt.rules.len(),
         0,

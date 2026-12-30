@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use serde_json::{Map, Value, json};
 
 const ROOT_DESCRIPTION_CAP: usize = 60;
-const SELECTOR_DESCRIPTION_CAP: usize = 50;
+const SELECTOR_DESCRIPTION_CAP: usize = 220;
 const ITEMS_FLATTEN_DEPTH: usize = 2;
 const OBJECT_FLATTEN_DEPTH: usize = 3;
 

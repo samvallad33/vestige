@@ -124,6 +124,8 @@ pub(super) struct Input {
     pub(super) no_enforce: bool,
     pub(super) completed_tools: Vec<String>,
     pub(super) command_unreadable: bool,
+    pub(super) strict_workflow_override: Option<bool>,
+    pub(super) synthetic_probe: bool,
 }
 
 pub(super) fn is_unfilled_placeholder(t: &str) -> bool {

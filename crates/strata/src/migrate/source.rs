@@ -188,9 +188,14 @@ pub fn prepare_source(
     {
         let conn = rusqlite::Connection::open(&db_copy)
             .map_err(|e| MigrationError::Source(format!("checkpoint snapshot copy: {e}")))?;
-        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-            r.get::<_, i64>(0)
-        });
+        let busy: i64 = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .map_err(|e| MigrationError::Source(format!("wal_checkpoint failed: {e}")))?;
+        if busy != 0 {
+            return Err(MigrationError::Source(format!(
+                "wal_checkpoint busy={busy}; refusing incomplete snapshot"
+            )));
+        }
     }
     Ok((
         SourceFiles {

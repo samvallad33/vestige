@@ -91,8 +91,9 @@ pub(super) fn has_path_component(p: &str, comp: &str) -> bool {
 }
 
 pub(super) fn is_sensitive_secret_path(path: &str) -> bool {
-    let p =
-        strip_ntfs_ads_and_trailing_dots(&lexical_normalize_path(path, None).to_ascii_lowercase());
+    let p = strip_ntfs_ads_and_trailing_dots(
+        &lexical_normalize_path(path, Some(".")).to_ascii_lowercase(),
+    );
     let leaf = p.rsplit('/').next().unwrap_or(&p);
     if matches!(
         leaf,
@@ -129,15 +130,6 @@ pub(super) fn is_sensitive_secret_path(path: &str) -> bool {
             .any(|d| has_path_component(&p, d))
         || p.ends_with("/etc/shadow")
         || p == "etc/shadow"
-}
-
-pub(super) fn cwd_is_vestige_referee_workspace(cwd: Option<&str>) -> bool {
-    let Some(base) = cwd.map(Path::new) else {
-        return false;
-    };
-    base.join("SKEPTIC_AUDIT.md").exists()
-        || base.join("crates/vestige-ast-audit").exists()
-        || base.join("crates/vestige-wiring-audit").exists()
 }
 
 pub(super) fn protected_hook_binary_paths() -> &'static [String] {
@@ -201,8 +193,9 @@ pub(super) fn is_protected_kernel_path_with_context(
     enforce_strict_ci_referee: bool,
     data_dir: Option<&Path>,
 ) -> bool {
-    let p =
-        strip_ntfs_ads_and_trailing_dots(&lexical_normalize_path(path, None).to_ascii_lowercase());
+    let p = strip_ntfs_ads_and_trailing_dots(
+        &lexical_normalize_path(path, Some(".")).to_ascii_lowercase(),
+    );
     let rel = p.trim_start_matches("./");
 
     // 1. Check `platform_default_data_dir()` and custom `req.data_dir`.
@@ -229,16 +222,9 @@ pub(super) fn is_protected_kernel_path_with_context(
         ]
         .iter()
         .any(|d| has_path_component(&p, d) || has_path_component(rel, d))
-        || [
-            ".git/hooks/",
-            ".claude/hooks/",
-            ".gemini/hooks/",
-            "crates/vestige-ast-audit/",
-            "crates/vestige-wiring-audit/",
-            ".github/workflows/iron-wall",
-        ]
-        .iter()
-        .any(|d| p.contains(&format!("/{d}")) || rel.starts_with(d))
+        || [".git/hooks/", ".claude/hooks/", ".gemini/hooks/"]
+            .iter()
+            .any(|d| p.contains(&format!("/{d}")) || rel.starts_with(d))
         || [
             ".claude",
             ".claude/settings.json",
@@ -265,13 +251,6 @@ pub(super) fn is_protected_kernel_path_with_context(
             ".serve.hook",
             ".serve.dashboard",
             ".serve.sock",
-            ".github/codeowners",
-            "skeptic_audit.md",
-            "crates/vestige-ast-audit",
-            "crates/vestige-wiring-audit",
-            "crates/vestige-core/src/retrieval/closed_cues.rs",
-            "crates/vestige-hook/tests/enterprise_false_positive_corpus.rs",
-            "crates/vestige-mcp/tests/agent_3tool_wire_lifecycle_e2e.rs",
         ]
         .iter()
         .any(|f| p.ends_with(&format!("/{f}")) || rel == *f)
@@ -286,9 +265,27 @@ pub(super) fn is_protected_kernel_path_with_context(
         return true;
     }
 
-    // 3. `.github/workflows/**` and `deny.toml` under restricted SubagentPassport, untrusted shell overwrite, or Vestige referee workspace.
+    // 3. Referee source files, `.github/workflows/**`, `CODEOWNERS`, and `deny.toml` under `--strict` only.
     enforce_strict_ci_referee
-        && (p.contains("/.github/workflows/")
+        && ([
+            "crates/vestige-ast-audit/",
+            "crates/vestige-wiring-audit/",
+            ".github/workflows/iron-wall",
+        ]
+        .iter()
+        .any(|d| p.contains(&format!("/{d}")) || rel.starts_with(d))
+            || [
+                ".github/codeowners",
+                "skeptic_audit.md",
+                "crates/vestige-ast-audit",
+                "crates/vestige-wiring-audit",
+                "crates/vestige-core/src/retrieval/closed_cues.rs",
+                "crates/vestige-hook/tests/enterprise_false_positive_corpus.rs",
+                "crates/vestige-mcp/tests/agent_3tool_wire_lifecycle_e2e.rs",
+            ]
+            .iter()
+            .any(|f| p.ends_with(&format!("/{f}")) || rel == *f)
+            || p.contains("/.github/workflows/")
             || rel.starts_with(".github/workflows/")
             || rel == ".github/workflows"
             || p.ends_with("/.github/workflows")
@@ -300,34 +297,28 @@ pub(super) fn is_protected_kernel_path(path: &str) -> bool {
     is_protected_kernel_path_with_context(path, false, None)
 }
 
+const ATTACH_TOKENS: &[&str] = &[
+    ".serve.owner_ingest",
+    ".serve.commit_receipt",
+    ".serve.control",
+    ".serve.hook",
+    ".serve.dashboard",
+    ".serve.endpoint",
+    ".serve.sock",
+];
+
 pub(super) fn is_protected_attach_token_path(path: &str) -> bool {
-    let p =
-        strip_ntfs_ads_and_trailing_dots(&lexical_normalize_path(path, None).to_ascii_lowercase());
+    let p = strip_ntfs_ads_and_trailing_dots(
+        &lexical_normalize_path(path, Some(".")).to_ascii_lowercase(),
+    );
     let leaf = p.rsplit('/').next().unwrap_or(&p);
-    matches!(
-        leaf,
-        ".serve.owner_ingest"
-            | ".serve.commit_receipt"
-            | ".serve.control"
-            | ".serve.hook"
-            | ".serve.dashboard"
-            | ".serve.endpoint"
-            | ".serve.sock"
-    )
+    ATTACH_TOKENS.contains(&leaf)
 }
 
 pub(super) fn check_protected_attach_token_shell(segs: &[ParsedSeg]) -> Option<String> {
-    const TOKENS: &[&str] = &[
-        ".serve.owner_ingest",
-        ".serve.commit_receipt",
-        ".serve.control",
-        ".serve.hook",
-        ".serve.dashboard",
-        ".serve.sock",
-    ];
     for seg in segs {
         let lower = seg.raw.to_ascii_lowercase();
-        for tok in TOKENS {
+        for tok in ATTACH_TOKENS {
             if lower.contains(tok) {
                 return Some(format!(
                     "Agent shell access to Vestige internal attach/auth token `{tok}` is blocked (OP-005)."

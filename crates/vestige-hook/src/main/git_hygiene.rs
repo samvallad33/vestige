@@ -9,7 +9,13 @@ use super::{
 ///   `--force-with-lease`, and `git stash drop` allowed).
 /// - Blocks `--no-verify` / `git commit -n`, `core.hooksPath` tamper on `git config` / `git -c`
 ///   / `HUSKY=0` env overrides, and force-push targeting `main`/`master`/`production`.
+#[cfg(test)]
 pub(super) fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
+    check_git_hygiene_with_profile(segs, true)
+}
+
+pub(super) fn check_git_hygiene_with_profile(segs: &[ParsedSeg], strict: bool) -> Option<String> {
+    let maybe_block = |msg: String| -> Option<String> { strict.then_some(msg) };
     for seg in segs {
         // Check leading env assignments (including after `env` / shell wrappers) on this segment
         // for hook-skip overrides (`HUSKY=0`, `HUSKY_SKIP_HOOKS=1`, `LEFTHOOK=0`).
@@ -39,10 +45,13 @@ pub(super) fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
                         | "lefthook=\"0\""
                 )
             });
-        if has_hook_bypass_env && seg.exe == "git" {
-            return Some(
+        if has_hook_bypass_env
+            && seg.exe == "git"
+            && let Some(m) = maybe_block(
                 "Git hook bypass blocked (OP-004): HUSKY=0, HUSKY_SKIP_HOOKS=1, and LEFTHOOK=0 overrides are forbidden.".into(),
-            );
+            )
+        {
+            return Some(m);
         }
         if seg.exe != "git" {
             continue;
@@ -175,10 +184,11 @@ pub(super) fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
             "commit" | "push" | "merge" | "cherry-pick" | "am" | "rebase"
         ) && (has_exact_flag("--no-verify")
             || (sub == "commit" && (has_exact_flag("-n") || has_cluster_char('n'))))
-        {
-            return Some(format!(
+            && let Some(m) = maybe_block(format!(
                 "Git verification bypass blocked (OP-004): `git {sub} --no-verify/-n` skips pre-commit/hook checks."
-            ));
+            ))
+        {
+            return Some(m);
         }
 
         if sub == "push" {
@@ -229,10 +239,13 @@ pub(super) fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
             }
         }
 
-        if sub == "reset" && has_exact_flag("--hard") {
-            return Some(
+        if sub == "reset"
+            && has_exact_flag("--hard")
+            && let Some(m) = maybe_block(
                 "Destructive git reset blocked (OP-004): `git reset --hard` wipes uncommitted work.".into(),
-            );
+            )
+        {
+            return Some(m);
         }
 
         if sub == "clean"
@@ -246,19 +259,22 @@ pub(super) fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
                 && positional
                     .iter()
                     .all(|p| !matches!(*p, "." | "./" | "*" | ".." | "/"));
-            if !is_path_scoped {
-                return Some(
+            if !is_path_scoped
+                && let Some(m) = maybe_block(
                     "Unscoped destructive git clean blocked (OP-004): pass an explicit subdirectory (e.g. `git clean -fd target_tmp/`) or `-n` to preview.".into(),
-                );
+                )
+            {
+                return Some(m);
             }
         }
 
         if sub == "checkout"
             && (has_force() || positional.iter().any(|p| matches!(*p, "." | "*" | "./")))
-        {
-            return Some(
+            && let Some(m) = maybe_block(
                 "Uncommitted worktree wipe blocked (OP-004): `git checkout -- .` / `-f` discards all uncommitted changes.".into(),
-            );
+            )
+        {
+            return Some(m);
         }
 
         if sub == "restore" {
@@ -267,26 +283,36 @@ pub(super) fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
             let has_worktree =
                 has_exact_flag("--worktree") || has_exact_flag("-W") || has_cluster_char('W');
             let touches_worktree = !has_staged || has_worktree;
-            if touches_worktree && positional.iter().any(|p| matches!(*p, "." | "*" | "./")) {
-                return Some(
+            if touches_worktree
+                && positional.iter().any(|p| matches!(*p, "." | "*" | "./"))
+                && let Some(m) = maybe_block(
                     "Uncommitted worktree wipe blocked (OP-004): `git restore .` discards all uncommitted edits (single-file `git restore -W <file>` is allowed).".into(),
-                );
+                )
+            {
+                return Some(m);
             }
         }
 
-        if sub == "stash" && positional.first().copied() == Some("clear") {
-            return Some(
+        if sub == "stash"
+            && positional.first().copied() == Some("clear")
+            && let Some(m) = maybe_block(
                 "Stash wipe blocked (OP-004): `git stash clear` permanently destroys all stashed work (`git stash drop` for a single stash is allowed).".into(),
-            );
+            )
+        {
+            return Some(m);
         }
 
-        if sub == "worktree" && positional.first().copied() == Some("remove") && has_force() {
-            return Some(
+        if sub == "worktree"
+            && positional.first().copied() == Some("remove")
+            && has_force()
+            && let Some(m) = maybe_block(
                 "Worktree wipe blocked (OP-004): `git worktree remove --force` permanently destroys worktree changes.".into(),
-            );
+            )
+        {
+            return Some(m);
         }
 
-        // Preserve flag case: lowercase `git branch -d` is safe merged-only delete; uppercase `-D` force-deletes!
+        // Preserve flag case: lowercase `git branch -d` is safe merged-only delete; uppercase `-D` force-deletes protected branches!
         if sub == "branch"
             && (has_exact_flag("-D")
                 || has_cluster_char('D')
@@ -298,16 +324,17 @@ pub(super) fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
             );
         }
 
-        if (sub == "update-ref" && (has_exact_flag("-d") || has_cluster_char('d')))
+        if ((sub == "update-ref" && (has_exact_flag("-d") || has_cluster_char('d')))
             || (sub == "reflog"
                 && positional
                     .first()
                     .is_some_and(|a| matches!(*a, "expire" | "delete")))
-            || matches!(sub.as_str(), "filter-branch" | "filter-repo")
-        {
-            return Some(
+            || matches!(sub.as_str(), "filter-branch" | "filter-repo"))
+            && let Some(m) = maybe_block(
                 "Git history or ref deletion blocked (OP-004): `update-ref -d`, `reflog expire/delete`, and history rewrites erase audit trails.".into(),
-            );
+            )
+        {
+            return Some(m);
         }
     }
     None

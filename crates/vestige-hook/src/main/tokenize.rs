@@ -102,7 +102,11 @@ pub(super) fn split_shell_segments_with_ops_depth(
                     push_sub(&mut expanded, &mut limit_exceeded, sub);
                 }
             } else if toks.len() >= 2 && (is_shell_bin(&bin) || is_shell_var) {
-                for idx in 1..toks.len() {
+                let is_posix_shell = is_shell_var
+                    || matches!(bin.as_str(), "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh");
+                let is_ps_shell = matches!(bin.as_str(), "pwsh" | "powershell");
+                let mut idx = 1usize;
+                while idx < toks.len() {
                     let Some(tok_i) = toks.get(idx) else {
                         break;
                     };
@@ -111,39 +115,93 @@ pub(super) fn split_shell_segments_with_ops_depth(
                         .split_once([':', '='])
                         .map_or((tok_s, None), |(h, v)| (h, Some(v)));
                     let flag = flag_head.to_ascii_lowercase();
-                    if matches!(bin.as_str(), "pwsh" | "powershell") && is_ps_encoded_flag(&flag) {
-                        let payload = attached_val
-                            .unwrap_or_else(|| toks.get(idx + 1).map_or("", String::as_str));
-                        if payload.starts_with('$') {
-                            push_sub(
-                                &mut expanded,
-                                &mut limit_exceeded,
-                                ("__vestige_unparseable_encoded_command__".into(), None),
-                            );
+                    if is_ps_shell {
+                        if matches!(
+                            flag.as_str(),
+                            "-executionpolicy"
+                                | "-ep"
+                                | "-windowstyle"
+                                | "-w"
+                                | "-inputformat"
+                                | "-outputformat"
+                                | "-workingdirectory"
+                                | "-configurationname"
+                                | "-settingsfile"
+                        ) {
+                            idx += if attached_val.is_some() { 1 } else { 2 };
+                            continue;
+                        }
+                        if is_ps_encoded_flag(&flag) {
+                            let payload = attached_val
+                                .unwrap_or_else(|| toks.get(idx + 1).map_or("", String::as_str));
+                            if payload.starts_with('$') {
+                                push_sub(
+                                    &mut expanded,
+                                    &mut limit_exceeded,
+                                    ("__vestige_unparseable_encoded_command__".into(), None),
+                                );
+                                break;
+                            }
+                            if let Some(decoded) = decode_ps_encoded_command(payload) {
+                                for sub in split_shell_segments_with_ops_depth(&decoded, depth + 1)
+                                {
+                                    push_sub(&mut expanded, &mut limit_exceeded, sub);
+                                }
+                            } else {
+                                push_sub(
+                                    &mut expanded,
+                                    &mut limit_exceeded,
+                                    ("__vestige_unparseable_encoded_command__".into(), None),
+                                );
+                            }
                             break;
                         }
-                        if let Some(decoded) = decode_ps_encoded_command(payload) {
-                            for sub in split_shell_segments_with_ops_depth(&decoded, depth + 1) {
+                    }
+                    let attached_prefix_len = if is_posix_shell {
+                        if flag.starts_with("-c") && flag.len() > 2 {
+                            Some(2usize)
+                        } else if (flag.starts_with("-lc")
+                            || flag.starts_with("-ec")
+                            || flag.starts_with("-ic")
+                            || flag.starts_with("-xc"))
+                            && flag.len() > 3
+                        {
+                            Some(3usize)
+                        } else {
+                            None
+                        }
+                    } else if bin == "cmd"
+                        && (flag.starts_with("/c")
+                            || flag.starts_with("/k")
+                            || flag.starts_with("/r"))
+                        && flag.len() > 2
+                    {
+                        Some(2usize)
+                    } else {
+                        None
+                    };
+                    if let Some(plen) = attached_prefix_len {
+                        let inner_raw = tok_s.get(plen..).unwrap_or("").trim_matches(['"', '\'']);
+                        if !inner_raw.is_empty() {
+                            for sub in split_shell_segments_with_ops_depth(inner_raw, depth + 1) {
                                 push_sub(&mut expanded, &mut limit_exceeded, sub);
                             }
-                        } else {
-                            push_sub(
-                                &mut expanded,
-                                &mut limit_exceeded,
-                                ("__vestige_unparseable_encoded_command__".into(), None),
-                            );
+                            break;
                         }
-                        break;
                     }
+                    let is_combined_c = is_posix_shell
+                        && flag.starts_with('-')
+                        && !flag.starts_with("--")
+                        && flag.len() > 2
+                        && flag[1..].bytes().all(|b| b.is_ascii_alphabetic())
+                        && flag[1..].contains('c');
                     if idx + 1 < toks.len()
-                        && matches!(
+                        && (matches!(
                             flag.as_str(),
                             "-c" | "/c" | "/k" | "/r" | "-command" | "-lc" | "-ic" | "-xc" | "-ec"
-                        )
+                        ) || is_combined_c)
                     {
-                        let inner = if is_shell_var
-                            || matches!(bin.as_str(), "sh" | "bash" | "zsh" | "dash")
-                        {
+                        let inner = if is_posix_shell {
                             toks.get(idx + 1).cloned().unwrap_or_default()
                         } else {
                             toks.get(idx + 1..).unwrap_or(&[]).join(" ")
@@ -153,6 +211,7 @@ pub(super) fn split_shell_segments_with_ops_depth(
                         }
                         break;
                     }
+                    idx += 1;
                 }
             }
             if bin == "xargs" && toks.len() >= 2 {
@@ -271,6 +330,11 @@ pub(super) fn tokenize_shell_segment_for_dialect(seg: &str, is_ps: bool) -> Vec<
             && (!in_double || matches!(next_ch, '"' | '\\' | '$' | '`'))
         {
             cur.push(next_ch);
+            i += 2;
+            continue;
+        }
+        if !in_single && !in_double && c == '$' && chars.get(i + 1) == Some(&'"') {
+            in_double = true;
             i += 2;
             continue;
         }

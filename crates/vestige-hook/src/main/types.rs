@@ -78,6 +78,7 @@ pub(super) struct EvalReq {
     pub(super) completed_tools: Vec<String>,
     pub(super) passport_token: Option<String>,
     pub(super) agent_id: Option<String>,
+    pub(super) strict_profile: bool,
 }
 
 impl EvalReq {
@@ -164,8 +165,13 @@ pub(super) fn env_non_empty(key: &str) -> Option<String> {
 }
 
 pub(super) fn home_dir() -> PathBuf {
-    env_non_empty("HOME")
-        .or_else(|| env_non_empty("USERPROFILE"))
+    let primary = if cfg!(windows) {
+        env_non_empty("USERPROFILE").or_else(|| env_non_empty("HOME"))
+    } else {
+        env_non_empty("HOME").or_else(|| env_non_empty("USERPROFILE"))
+    };
+    env_non_empty("VESTIGE_HOME")
+        .or(primary)
         .map_or_else(|| std::env::temp_dir().join("vestige-home"), PathBuf::from)
 }
 

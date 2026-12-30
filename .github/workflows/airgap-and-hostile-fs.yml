@@ -1,0 +1,159 @@
+name: Air-Gap & Hostile-FS Proof
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: airgap-hostile-fs-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  airgap-linux-docker:
+    name: Air-Gap Proof (--network=none --read-only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build ci-release trio and contract test binary on host
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --profile ci-release -p vestige-hook --bin vestige-hook
+          cargo build --locked --profile ci-release -p vestige-mcp --bin vestige --bin vestige-mcp
+          CONTRACT_BIN="$(cargo test --locked --no-run -p vestige-contract-tests --test nervous_system_live_contract --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -n 1)"
+          if [ -z "$CONTRACT_BIN" ] || [ ! -x "$CONTRACT_BIN" ]; then
+            echo "::error::Could not locate compiled nervous_system_live_contract binary"
+            exit 1
+          fi
+          mkdir -p airgap-stage
+          cp target/ci-release/vestige target/ci-release/vestige-mcp target/ci-release/vestige-hook airgap-stage/
+          cp "$CONTRACT_BIN" airgap-stage/nervous_system_live_contract
+          chmod 755 airgap-stage/*
+
+      - name: Execute contract suite inside --network=none --read-only container
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build -t vestige-airgap-runtime - <<'EOF'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+          EOF
+          docker run --rm \
+            --network=none \
+            --read-only \
+            --user "$(id -u):$(id -g)" \
+            --tmpfs /tmp:rw,exec,size=512m \
+            -e CARGO_NET_OFFLINE=true \
+            -e HOME=/tmp/airgap-home \
+            -e VESTIGE_CONTRACT_BIN_DIR=/bins \
+            -v "$PWD/airgap-stage:/bins:ro" \
+            vestige-airgap-runtime \
+            bash -lc '
+              set -euo pipefail
+              mkdir -p "$HOME"
+              if timeout 2 bash -c "exec 3<>/dev/tcp/1.1.1.1/443" 2>/dev/null; then
+                echo "FAIL: Air-gap self-test reached 1.1.1.1:443 with network enabled!" >&2
+                exit 1
+              fi
+              echo "Air-gap negative self-test OK: outbound TCP to 1.1.1.1:443 blocked."
+              /bins/nervous_system_live_contract --include-ignored --test-threads=1 --nocapture
+            '
+
+  hostile-fs-windows:
+    name: Hostile-FS Proof (Windows spaces, Unicode, HOME!=USERPROFILE, junction)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build ci-release trio
+        shell: pwsh
+        run: |
+          cargo build --locked --profile ci-release -p vestige-hook --bin vestige-hook
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --profile ci-release -p vestige-mcp --bin vestige --bin vestige-mcp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run hostile-path smoke (spaces, Unicode, HOME != USERPROFILE, junction)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $binDir = Join-Path $env:RUNNER_TEMP "Vestige Clean Test\bin dir"
+          $hostileHome = Join-Path $env:RUNNER_TEMP "Jöhn Dõe\My Projects\app's home"
+          $hostileProfile = Join-Path $env:RUNNER_TEMP "Jöhn Dõe\My Projects\app's profile"
+          $hostileRepo = Join-Path $env:RUNNER_TEMP "Jöhn Dõe\My Projects\app's repo"
+          $junction = Join-Path $env:RUNNER_TEMP "vestige junction link"
+          $storeDir = Join-Path $hostileProfile ".vestige\store"
+
+          New-Item -ItemType Directory -Force -Path $binDir, $hostileHome, $hostileProfile, $hostileRepo, $storeDir | Out-Null
+          Copy-Item "target\ci-release\vestige.exe","target\ci-release\vestige-mcp.exe","target\ci-release\vestige-hook.exe" $binDir -Force
+          cmd /c "mklink /J `"$junction`" `"$hostileRepo`"" | Out-Null
+
+          $env:HOME = $hostileHome
+          $env:USERPROFILE = $hostileProfile
+          Remove-Item Env:VESTIGE_HOME -ErrorAction SilentlyContinue
+          Remove-Item Env:VESTIGE_DATA_DIR -ErrorAction SilentlyContinue
+
+          $vestige = Join-Path $binDir "vestige.exe"
+          $mcp = Join-Path $binDir "vestige-mcp.exe"
+          $hook = Join-Path $binDir "vestige-hook.exe"
+
+          & $vestige --version; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $mcp --version; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $hook --version; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $payload = (@{
+            hook_event_name = "UserPromptSubmit"
+            session_id = "hostile-fs-win"
+            prompt = "inspect hostile path"
+            cwd = $junction
+          } | ConvertTo-Json -Compress)
+          $payload | & $hook dispatch claude UserPromptSubmit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $stopPayload = (@{
+            hook_event_name = "Stop"
+            session_id = "hostile-fs-win"
+            cwd = $junction
+            last_assistant_message = "Done."
+          } | ConvertTo-Json -Compress)
+          $stopPayload | & $hook dispatch claude Stop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Write-Output "HOSTILE_FS_WINDOWS_OK"

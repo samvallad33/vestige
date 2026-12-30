@@ -252,8 +252,12 @@ fn spawn_telemetry_udp_listener(state: AppState) {
             .map(std::path::PathBuf::from)
         {
             let store_dir = home.join(".vestige").join("store");
-            let _ = std::fs::create_dir_all(&store_dir);
-            let _ = std::fs::write(store_dir.join(".telemetry.udp"), &addr_str);
+            let env_override = std::env::var_os("VESTIGE_DATA_DIR")
+                .is_some_and(|d| !d.is_empty());
+            if !env_override && store_data_dir == store_dir {
+                let _ = std::fs::create_dir_all(&store_dir); // SILENT-OK: best-effort telemetry discovery dir creation
+                let _ = std::fs::write(store_dir.join(".telemetry.udp"), &addr_str); // SILENT-OK: best-effort UDP telemetry port hint
+            }
         }
         let mut buf = [0u8; 512];
         let stopped = state.stopped();
@@ -265,9 +269,9 @@ fn spawn_telemetry_udp_listener(state: AppState) {
                     match res {
                         Ok((n, _)) => {
                             if let Some(slice) = buf.get(..n)
-                                && let Some(frame) = vestige_telemetry::TelemetryFrame::from_bytes(slice)
+                                && let Some(frame) = vestige_telemetry::TelemetryFrame::read_unaligned(slice)
                             {
-                                state.emit_telemetry(*frame);
+                                state.emit_telemetry(frame);
                             }
                         }
                         Err(_) => break,
@@ -298,9 +302,9 @@ pub async fn bind_test_udp_listener(state: AppState) -> SocketAddr {
                     match res {
                         Ok((n, _)) => {
                             if let Some(slice) = buf.get(..n)
-                                && let Some(frame) = vestige_telemetry::TelemetryFrame::from_bytes(slice)
+                                && let Some(frame) = vestige_telemetry::TelemetryFrame::read_unaligned(slice)
                             {
-                                state.emit_telemetry(*frame);
+                                state.emit_telemetry(frame);
                             }
                         }
                         Err(_) => break,

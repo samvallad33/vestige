@@ -15,7 +15,14 @@ pub(super) fn ledger_digest(row: &Value) -> String {
 pub(super) fn last_ledger_digest(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     let line = text.lines().rev().find(|l| !l.trim().is_empty())?;
-    v_str(&serde_json::from_str::<Value>(line).ok()?, &["digest"]).map(str::to_string)
+    let parsed: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(error = %err, path = %path.display(), "corrupt last line in reflex ledger");
+            return None;
+        }
+    };
+    v_str(&parsed, &["digest"]).map(str::to_string)
 }
 
 pub(super) struct PendingLedgerWrite {

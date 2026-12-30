@@ -115,7 +115,22 @@ fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<(), String> {
 }
 
 pub fn load_lease(data_dir: &Path) -> Option<ExecutionLease> {
-    serde_json::from_str(&fs::read_to_string(lease_path(data_dir)).ok()?).ok()
+    let path = lease_path(data_dir);
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            tracing::warn!(error = %err, path = %path.display(), "failed reading execution lease");
+            return None;
+        }
+    };
+    match serde_json::from_str(&raw) {
+        Ok(lease) => Some(lease),
+        Err(err) => {
+            tracing::warn!(error = %err, path = %path.display(), "corrupt execution lease JSON");
+            None
+        }
+    }
 }
 
 pub fn save_lease(data_dir: &Path, lease: &ExecutionLease) -> Result<(), String> {
@@ -172,10 +187,22 @@ pub fn set_emergency_halt(
 }
 
 pub fn load_steer_queue(data_dir: &Path) -> SteerQueue {
-    fs::read_to_string(steer_path(data_dir))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    let path = steer_path(data_dir);
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return SteerQueue::default(),
+        Err(err) => {
+            tracing::warn!(error = %err, path = %path.display(), "failed reading steer queue");
+            return SteerQueue::default();
+        }
+    };
+    match serde_json::from_str(&raw) {
+        Ok(q) => q,
+        Err(err) => {
+            tracing::warn!(error = %err, path = %path.display(), "corrupt steer queue JSON");
+            SteerQueue::default()
+        }
+    }
 }
 
 pub fn push_steer(
@@ -238,8 +265,8 @@ pub fn consume_steers_for_session(data_dir: &Path, session: &str) -> (Vec<String
             ));
         }
     }
-    if changed {
-        let _ = write_json_atomic(&path, &q);
+    if changed && let Err(err) = write_json_atomic(&path, &q) {
+        tracing::warn!(error = %err, path = %path.display(), "failed persisting steer queue after consume");
     }
     (lines, halt_reason)
 }
@@ -257,7 +284,22 @@ pub fn pending_halt_steer(data_dir: &Path, session: &str) -> Option<String> {
 }
 
 pub fn load_mutex(data_dir: &Path) -> Option<CommandMutex> {
-    serde_json::from_str(&fs::read_to_string(mutex_path(data_dir)).ok()?).ok()
+    let path = mutex_path(data_dir);
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            tracing::warn!(error = %err, path = %path.display(), "failed reading command mutex");
+            return None;
+        }
+    };
+    match serde_json::from_str(&raw) {
+        Ok(m) => Some(m),
+        Err(err) => {
+            tracing::warn!(error = %err, path = %path.display(), "corrupt command mutex JSON");
+            None
+        }
+    }
 }
 
 pub fn release_mutex_for_session(data_dir: &Path, session: &str) {

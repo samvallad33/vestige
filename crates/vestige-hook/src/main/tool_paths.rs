@@ -1,7 +1,7 @@
 use super::{
-    EvalReq, EvalVerdict, GateReceipt, HashMap, HookMode, Path, append_receipt, base_exe_name,
-    compute_action_digest, decode_ps_encoded_command, env_non_empty, evaluate_gate, fs,
-    has_drive_prefix, is_ps_encoded_flag, is_strictly_readonly_shell_in_cwd, operator_home_dir,
+    EvalReq, EvalVerdict, GateReceipt, HashMap, HookMode, Path, append_receipt_logged,
+    base_exe_name, compute_action_digest, decode_ps_encoded_command, env_non_empty, evaluate_gate,
+    fs, has_drive_prefix, is_ps_encoded_flag, is_strictly_readonly_shell_in_cwd, operator_home_dir,
     split_top_level_segments_with_ops, strip_shell_wrappers, today_receipts_path,
     tokenize_shell_segment, try_consume_single_use_permit,
 };
@@ -22,7 +22,7 @@ pub(super) fn eval_with_permit_and_receipt(
             verdict.reason = "Authorized by single-use owner permit.".into();
             decision_override = Some("ALLOW");
         } else if mode == HookMode::Shadow {
-            decision_override = Some("SHADOW_STOP");
+            decision_override = Some("AUDIT_STOP");
             via_override = Some("shadow");
         }
     } else if mode == HookMode::Shadow {
@@ -31,7 +31,7 @@ pub(super) fn eval_with_permit_and_receipt(
     }
     let receipt = write_receipt
         .then(|| {
-            append_receipt(
+            append_receipt_logged(
                 &today_receipts_path(&operator_home_dir()),
                 req,
                 &verdict,
@@ -98,12 +98,34 @@ pub(super) fn is_exact_native_read_tool(tool: &str) -> bool {
     )
 }
 
+pub(super) fn is_nonmutating_status_or_research_tool(tool: &str) -> bool {
+    let raw = tool.trim().to_ascii_lowercase();
+    if raw.starts_with("mcp__") {
+        return false;
+    }
+    matches!(
+        raw.as_str(),
+        "search_web"
+            | "web_search"
+            | "websearch"
+            | "fetch_url"
+            | "webfetch"
+            | "google_web_search"
+            | "read_url_content"
+            | "update_focus"
+            | "command_status"
+    )
+}
+
 pub(super) fn is_fail_closed_exempt_read(req: &EvalReq) -> bool {
     let raw_tool = req.tool_name.trim();
     if raw_tool.is_empty() {
         return false;
     }
-    if is_exact_native_read_tool(raw_tool) || is_vestige_readonly_mcp_tool(raw_tool) {
+    if is_exact_native_read_tool(raw_tool)
+        || is_nonmutating_status_or_research_tool(raw_tool)
+        || is_vestige_readonly_mcp_tool(raw_tool)
+    {
         return true;
     }
     if raw_tool.to_ascii_lowercase().starts_with("mcp__") {
@@ -135,40 +157,46 @@ pub(super) fn is_shell_tool(tool: &str) -> bool {
 
 pub(super) fn is_read_tool(tool: &str) -> bool {
     let low = strip_mcp_prefix(tool).to_ascii_lowercase();
-    low.starts_with("browser_")
-        || matches!(
-            low.as_str(),
-            "read"
-                | "read_file"
-                | "read_files"
-                | "read_many_files"
-                | "read_resource"
-                | "list_resources"
-                | "list_code_definition_names"
-                | "list"
-                | "view"
-                | "view_file"
-                | "view_file_outline"
-                | "view_code_item"
-                | "cat"
-                | "grep"
-                | "grep_search"
-                | "ripgrep"
-                | "search"
-                | "search_files"
-                | "find_in_files"
-                | "glob"
-                | "find_by_name"
-                | "list_dir"
-                | "list_files"
-                | "websearch"
-                | "webfetch"
-                | "search_web"
-                | "web_search"
-                | "read_url_content"
-                | "fetch_url"
-                | "google_web_search"
-        )
+    matches!(
+        low.as_str(),
+        "browser_snapshot"
+            | "browser_screenshot"
+            | "browser_get_url"
+            | "browser_console_logs"
+            | "browser_get_text"
+    ) || matches!(
+        low.as_str(),
+        "read"
+            | "read_file"
+            | "read_files"
+            | "read_many_files"
+            | "read_resource"
+            | "list_resources"
+            | "list_code_definition_names"
+            | "list"
+            | "view"
+            | "view_file"
+            | "view_file_outline"
+            | "view_code_item"
+            | "cat"
+            | "grep"
+            | "grep_search"
+            | "ripgrep"
+            | "search"
+            | "search_files"
+            | "find_in_files"
+            | "glob"
+            | "find_by_name"
+            | "list_dir"
+            | "list_files"
+            | "websearch"
+            | "webfetch"
+            | "search_web"
+            | "web_search"
+            | "read_url_content"
+            | "fetch_url"
+            | "google_web_search"
+    )
 }
 
 pub(super) fn is_write_tool(tool: &str) -> bool {
@@ -255,10 +283,47 @@ pub(super) fn lexical_normalize_path(raw: &str, cwd: Option<&str>) -> String {
     } else {
         parts.join("/")
     };
-    if cwd.is_some() && (leading_slash || lex.as_bytes().get(1) == Some(&b':')) {
-        let mut probe = Path::new(&lex);
+    if (!cfg!(windows) && leading_slash) || has_drive {
+        let mut cur = std::path::PathBuf::from(&lex);
+        for _ in 0..16 {
+            let Ok(meta) = fs::symlink_metadata(&cur) else {
+                break;
+            };
+            if !meta.file_type().is_symlink() {
+                break;
+            }
+            let Ok(target) = fs::read_link(&cur) else {
+                break;
+            };
+            cur = if target.is_absolute() {
+                target
+            } else {
+                cur.parent()
+                    .map_or_else(|| target.clone(), |p| p.join(&target))
+            };
+        }
+        let mut probe: &Path = &cur;
         let mut suffix = Vec::new();
         while !probe.exists() {
+            if let Ok(meta) = fs::symlink_metadata(probe)
+                && meta.file_type().is_symlink()
+                && let Ok(target) = fs::read_link(probe)
+            {
+                let resolved = if target.is_absolute() {
+                    target
+                } else {
+                    probe
+                        .parent()
+                        .map_or_else(|| target.clone(), |p| p.join(&target))
+                };
+                let mut rebuilt = resolved;
+                for comp in suffix.into_iter().rev() {
+                    rebuilt.push(comp);
+                }
+                return strip_windows_verbatim_prefix(
+                    &rebuilt.to_string_lossy().replace('\\', "/"),
+                );
+            }
             let (Some(name), Some(parent)) = (probe.file_name(), probe.parent()) else {
                 break;
             };
@@ -273,6 +338,7 @@ pub(super) fn lexical_normalize_path(raw: &str, cwd: Option<&str>) -> String {
             }
             return strip_windows_verbatim_prefix(&canon.to_string_lossy().replace('\\', "/"));
         }
+        return strip_windows_verbatim_prefix(&cur.to_string_lossy().replace('\\', "/"));
     }
     lex
 }

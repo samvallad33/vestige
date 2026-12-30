@@ -286,6 +286,11 @@ impl Input {
                         .collect()
                 }),
             command_unreadable,
+            strict_workflow_override: None,
+            synthetic_probe: a
+                .get("synthetic_probe")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         }
     }
 }

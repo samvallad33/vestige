@@ -107,9 +107,19 @@ pub(super) fn parse_full_wordnet() -> FullLexicon {
     lex
 }
 
-pub(super) fn full_table() -> &'static FullLexicon {
+fn full_table_slot() -> &'static OnceLock<FullLexicon> {
     static FULL: OnceLock<FullLexicon> = OnceLock::new();
-    FULL.get_or_init(parse_full_wordnet)
+    &FULL
+}
+
+/// Returns `true` once the 4-POS WordNet 3.1 full lexicon has finished initializing.
+#[must_use]
+pub fn is_full_lexicon_ready() -> bool {
+    full_table_slot().get().is_some()
+}
+
+pub(super) fn full_table() -> &'static FullLexicon {
+    full_table_slot().get_or_init(parse_full_wordnet)
 }
 
 pub(super) const FULL_MORPH_DETACH: &[(&str, &str)] = &[

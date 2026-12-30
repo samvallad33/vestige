@@ -247,6 +247,9 @@ pub(super) fn verify_effect_snapshots(
             }
             continue;
         }
+        if came_from_git(ledger, base, &rel) {
+            continue;
+        }
         push_unique(&mut ledger.edited, &rel);
         ledger.note_edit_root(&rel, find_git_root_for(base));
         let old_s = String::from_utf8_lossy(&prev_snap.bytes);

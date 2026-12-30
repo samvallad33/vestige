@@ -338,8 +338,11 @@ impl BloomFilterEncryption {
             }
         }
         self.puncture_count = self.puncture_count.saturating_add(1);
-        if self.zeroed_slots.saturating_mul(2) >= BFE_SLOT_COUNT {
-            let _ = self.rollover_epoch();
+        if self.zeroed_slots.saturating_mul(2) >= BFE_SLOT_COUNT
+            && let Err(_err) = self.rollover_epoch()
+        {
+            // Wipe state remains punctured; next key check fails closed.
+            self.puncture_count = self.puncture_count.saturating_add(1);
         }
     }
 }

@@ -155,26 +155,71 @@ impl IrohSession {
         addr: impl Into<iroh::EndpointAddr>,
         request: &[u8],
     ) -> Result<Vec<u8>, MeshError> {
-        let connection = self
-            .endpoint
-            .connect(addr, ALPN)
+        const MAX_MESH_MSG: usize = 8 * 1024 * 1024;
+        let io_timeout = std::time::Duration::from_secs(30);
+        let connection = tokio::time::timeout(io_timeout, self.endpoint.connect(addr, ALPN))
             .await
+            .map_err(|_| MeshError::Transport("connect timed out".into()))?
             .map_err(|err| MeshError::Transport(err.to_string()))?;
-        let (mut send, mut recv) = connection
-            .open_bi()
+        let (mut send, mut recv) = tokio::time::timeout(io_timeout, connection.open_bi())
             .await
+            .map_err(|_| MeshError::Transport("open_bi timed out".into()))?
             .map_err(|err| MeshError::Transport(err.to_string()))?;
-        send.write_all(request)
+        tokio::time::timeout(io_timeout, send.write_all(request))
             .await
+            .map_err(|_| MeshError::Transport("write timed out".into()))?
             .map_err(|err| MeshError::Transport(err.to_string()))?;
         send.finish()
             .map_err(|err| MeshError::Transport(err.to_string()))?;
-        let response = recv
-            .read_to_end(32 * 1024 * 1024)
+        let response = tokio::time::timeout(io_timeout, recv.read_to_end(MAX_MESH_MSG))
             .await
+            .map_err(|_| MeshError::Transport("read timed out".into()))?
             .map_err(|err| MeshError::Transport(err.to_string()))?;
-        let _ = send.stopped().await;
+        let _ = tokio::time::timeout(io_timeout, send.stopped()).await; // SILENT-OK: FIN is already queued and response is received; peer teardown can close early
         Ok(response)
+    }
+
+    /// Accept one bidi stream from an allowlisted peer, hand bytes to `respond`, and write the answer.
+    pub async fn accept_one_from<F>(
+        &self,
+        allowed: &std::collections::BTreeSet<iroh::EndpointId>,
+        respond: F,
+    ) -> Result<(), MeshError>
+    where
+        F: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+    {
+        const MAX_MESH_MSG: usize = 8 * 1024 * 1024;
+        let io_timeout = std::time::Duration::from_secs(30);
+        loop {
+            let incoming = self
+                .endpoint
+                .accept()
+                .await
+                .ok_or_else(|| MeshError::Transport("endpoint closed".into()))?;
+            // A stranger's failed handshake must not stop the listener.
+            let Ok(Ok(connection)) = tokio::time::timeout(io_timeout, incoming).await else {
+                continue; // SILENT-OK: nothing was authenticated, so there is no peer to report to
+            };
+            if !allowed.contains(&connection.remote_id()) {
+                connection.close(1u32.into(), b"unauthorized peer");
+                continue;
+            }
+            let (mut send, mut recv) = tokio::time::timeout(io_timeout, connection.accept_bi())
+                .await
+                .map_err(|_| MeshError::Transport("accept_bi timed out".into()))?
+                .map_err(|err| MeshError::Transport(err.to_string()))?;
+            let request = tokio::time::timeout(io_timeout, recv.read_to_end(MAX_MESH_MSG))
+                .await
+                .map_err(|_| MeshError::Transport("read timed out".into()))?
+                .map_err(|err| MeshError::Transport(err.to_string()))?;
+            let response = respond(&request).map_err(MeshError::Transport)?;
+            tokio::time::timeout(io_timeout, send.write_all(&response))
+                .await
+                .map_err(|_| MeshError::Transport("write timed out".into()))?
+                .map_err(|err| MeshError::Transport(err.to_string()))?;
+            finish_send(&mut send).await?;
+            return Ok(());
+        }
     }
 
     /// Accept one bidi stream, hand the bytes to `respond`, and write the answer.
@@ -182,25 +227,29 @@ impl IrohSession {
     where
         F: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
     {
+        const MAX_MESH_MSG: usize = 8 * 1024 * 1024;
+        let io_timeout = std::time::Duration::from_secs(30);
         let incoming = self
             .endpoint
             .accept()
             .await
             .ok_or_else(|| MeshError::Transport("endpoint closed".into()))?;
-        let connection = incoming
+        let connection = tokio::time::timeout(io_timeout, incoming)
             .await
+            .map_err(|_| MeshError::Transport("accept handshake timed out".into()))?
             .map_err(|err| MeshError::Transport(err.to_string()))?;
-        let (mut send, mut recv) = connection
-            .accept_bi()
+        let (mut send, mut recv) = tokio::time::timeout(io_timeout, connection.accept_bi())
             .await
+            .map_err(|_| MeshError::Transport("accept_bi timed out".into()))?
             .map_err(|err| MeshError::Transport(err.to_string()))?;
-        let request = recv
-            .read_to_end(32 * 1024 * 1024)
+        let request = tokio::time::timeout(io_timeout, recv.read_to_end(MAX_MESH_MSG))
             .await
+            .map_err(|_| MeshError::Transport("read timed out".into()))?
             .map_err(|err| MeshError::Transport(err.to_string()))?;
         let response = respond(&request).map_err(MeshError::Transport)?;
-        send.write_all(&response)
+        tokio::time::timeout(io_timeout, send.write_all(&response))
             .await
+            .map_err(|_| MeshError::Transport("write timed out".into()))?
             .map_err(|err| MeshError::Transport(err.to_string()))?;
         finish_send(&mut send).await?;
         Ok(())
@@ -221,12 +270,19 @@ async fn finish_send(send: &mut iroh::endpoint::SendStream) -> Result<(), MeshEr
         .map_err(|err| MeshError::Transport(err.to_string()))?;
     // Match `roundtrip`: once all response bytes are queued and FIN is sent,
     // an immediate peer teardown after reading EOF can surface a connection-close
-    // error from `stopped()` even though delivery succeeded.
-    let _ = send.stopped().await;
+    // error or hang on `stopped()` even though delivery succeeded.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), send.stopped()).await; // SILENT-OK: FIN is already queued; peer teardown can close before stopped() resolves
     Ok(())
 }
 
 const ALPN: &[u8] = b"vestige-mesh/1";
+
+/// Identity of a paired peer, for allowlisting. A peer that dials in needs no stored address.
+pub fn peer_id(endpoint_id: &str) -> Result<iroh::EndpointId, MeshError> {
+    endpoint_id
+        .parse()
+        .map_err(|_| MeshError::Transport("endpoint id is not an iroh key".into()))
+}
 
 /// Direct address for a paired peer. No relay URL is added.
 pub fn peer_addr(endpoint_id: &str, addresses: &[String]) -> Result<iroh::EndpointAddr, MeshError> {

@@ -33,7 +33,7 @@ impl StrataStore {
             f.write_all(&bytes)?;
             f.sync_all()?;
         }
-        std::fs::rename(&tmp, target)?;
+        crate::log::rename_with_windows_retry(&tmp, target)?;
         if tag == "live" {
             let _ = std::fs::remove_file(self.pending_meta_path());
         }
@@ -72,10 +72,6 @@ impl StrataStore {
         Self::read_meta_checked(path).ok().flatten() // SILENT-OK: callers that must see the error use read_meta_checked
     }
 
-    pub(super) fn read_meta(&self) -> Option<StoreMeta> {
-        Self::read_meta_from(&self.meta_path())
-    }
-
     pub(super) fn read_pending_meta(&self) -> Option<StoreMeta> {
         Self::read_meta_from(&self.pending_meta_path())
     }
@@ -94,7 +90,7 @@ impl StrataStore {
             let pending_matches_head = self.read_pending_meta().is_some_and(|pending| {
                 pending.head_log_seq == head.log_seq && pending.head_checkpoint_hash == head_hash
             });
-            match self.read_meta() {
+            match Self::read_meta_checked(&self.meta_path())? {
                 Some(meta)
                     if meta.head_log_seq == head.log_seq
                         && meta.head_checkpoint_hash == head_hash =>
@@ -174,6 +170,7 @@ impl StrataStore {
     /// Verify, seal, and atomically back up the store into `dest`.
     pub fn backup_to(&self, dest: impl AsRef<Path>) -> Result<(), StoreError> {
         let dest = dest.as_ref();
+        let _guard = self.log.acquire_exclusive()?;
         self.log.verify_log()?;
         self.log.seal()?;
         let dest_is_new = match std::fs::metadata(dest) {

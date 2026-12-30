@@ -136,14 +136,44 @@ pub(super) fn completed_tools_path(data_dir: &Path, session_id: &str) -> Option<
     )
 }
 
-pub(super) fn load_session_completed_tools(data_dir: &Path, session_id: &str) -> Vec<String> {
+pub(super) fn load_session_completed_tools(
+    data_dir: &Path,
+    session_id: &str,
+) -> Result<Vec<String>, String> {
     let Some(path) = completed_tools_path(data_dir, session_id) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
+    let raw = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(format!(
+                "OP-ORDER-STATE-CORRUPT: failed reading completed_tools {}: {err}",
+                path.display()
+            ));
+        }
     };
-    serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()
+    match serde_json::from_str::<Vec<String>>(&raw) {
+        Ok(items) => Ok(items),
+        Err(err) => {
+            let corrupt = path.with_extension("json.corrupt");
+            eprintln!(
+                "vestige-hook: corrupt completed_tools {} ({err}); quarantining to {}",
+                path.display(),
+                corrupt.display()
+            );
+            if let Err(move_err) = fs::rename(&path, &corrupt) {
+                eprintln!(
+                    "vestige-hook: failed quarantining {}: {move_err}",
+                    path.display()
+                );
+            }
+            Err(format!(
+                "OP-ORDER-STATE-CORRUPT: corrupt completed_tools {} ({err})",
+                path.display()
+            ))
+        }
+    }
 }
 
 pub(super) fn record_session_completed_tool(data_dir: &Path, session_id: &str, tool_name: &str) {
@@ -154,7 +184,13 @@ pub(super) fn record_session_completed_tool(data_dir: &Path, session_id: &str, t
     if clean.is_empty() {
         return;
     }
-    let mut items = load_session_completed_tools(data_dir, session_id);
+    let mut items = match load_session_completed_tools(data_dir, session_id) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("vestige-hook: {err}");
+            return;
+        }
+    };
     let mut push_unique = |tok: &str| {
         let t = tok.trim();
         if !t.is_empty() && !items.iter().any(|existing| existing == t) {
@@ -179,9 +215,37 @@ pub(super) fn record_session_completed_tool(data_dir: &Path, session_id: &str, t
         && fs::create_dir_all(parent).is_ok()
         && let Ok(bytes) = serde_json::to_vec(&items)
     {
+        let lock_path = path.with_extension("lock");
+        let mut lock_guard = None;
+        for _ in 0..20 {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(f) => {
+                    lock_guard = Some(f);
+                    break;
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        }
         let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-        if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&tmp);
+        if fs::write(&tmp, bytes).is_ok() {
+            let mut renamed = false;
+            for _ in 0..6 {
+                if fs::rename(&tmp, &path).is_ok() {
+                    renamed = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if !renamed {
+                let _ = fs::remove_file(&tmp); // SILENT-OK: best-effort temp cleanup after failed rename
+            }
+        }
+        if lock_guard.is_some() {
+            let _ = fs::remove_file(&lock_path); // SILENT-OK: best-effort lockfile cleanup on release
         }
     }
 }
@@ -194,15 +258,19 @@ pub(super) fn clear_session_completed_tools(data_dir: &Path, session_id: &str) {
     }
 }
 
-pub(super) fn merge_session_completed_tools(req: &mut EvalReq, data_dir: &Path) {
+pub(super) fn merge_session_completed_tools(
+    req: &mut EvalReq,
+    data_dir: &Path,
+) -> Result<(), String> {
     if req.session_id.trim().is_empty() {
-        return;
+        return Ok(());
     }
-    for done in load_session_completed_tools(data_dir, &req.session_id) {
+    for done in load_session_completed_tools(data_dir, &req.session_id)? {
         if !req.completed_tools.contains(&done) {
             req.completed_tools.push(done);
         }
     }
+    Ok(())
 }
 
 pub(super) fn run_gate_cmd(args: &[String]) {
@@ -296,7 +364,12 @@ pub(super) fn run_gate_cmd(args: &[String]) {
         req.data_dir = Some(cli_data_dir.unwrap_or_else(default_store_data_dir));
     }
     let gate_data_dir = req.data_dir.clone().unwrap_or_else(default_store_data_dir);
-    merge_session_completed_tools(&mut req, &gate_data_dir);
+    if let Err(err) = merge_session_completed_tools(&mut req, &gate_data_dir)
+        && mode == HookMode::Enforce
+    {
+        eprintln!("Vestige Gate [OP-ORDER-STATE-CORRUPT]: {err}");
+        std::process::exit(2);
+    }
     let hook_t0 = Instant::now();
     let (verdict, receipt) = eval_with_permit_and_receipt(&req, write_receipt, mode);
     let gate_latency_us = u32::try_from(hook_t0.elapsed().as_micros()).unwrap_or(u32::MAX);

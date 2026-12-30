@@ -5,9 +5,7 @@ mod keys;
 mod provenance;
 mod verify;
 
-pub use keys::{
-    is_passport_revoked, revoke_passport, try_derive_store_passport_secret, try_is_passport_revoked,
-};
+pub use keys::{revoke_passport, try_derive_store_passport_secret, try_is_passport_revoked};
 pub use provenance::{
     AnchorWatchRegistry, ChildTrailEdge, GuardVerdict, GuardVerdictKind, ProvenanceRecord,
     StaleAnchorAlert, VoiceRole, check_claim_against_memories, fold_child_trail,

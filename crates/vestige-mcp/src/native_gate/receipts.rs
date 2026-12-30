@@ -20,65 +20,46 @@ pub fn default_receipts_path() -> PathBuf {
     today_receipts_path(&operator_home_dir())
 }
 
-pub fn canonical_sha256_without_digest(val: &Value) -> String {
-    fn write_canonical(v: &Value, out: &mut String, top: bool) {
-        match v {
-            Value::Null => out.push_str("null"),
-            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Value::Number(n) => out.push_str(&n.to_string()),
-            Value::String(s) => out.push_str(&serde_json::to_string(s).unwrap_or_default()),
-            Value::Array(a) => {
-                out.push('[');
-                for (i, x) in a.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    write_canonical(x, out, false);
-                }
-                out.push(']');
-            }
-            Value::Object(o) => {
-                let mut keys: Vec<&String> =
-                    o.keys().filter(|k| !(top && *k == "digest")).collect();
-                keys.sort();
-                out.push('{');
-                for (i, k) in keys.into_iter().enumerate() {
-                    if let Some(child) = o.get(k) {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        out.push_str(&serde_json::to_string(k).unwrap_or_default());
-                        out.push(':');
-                        write_canonical(child, out, false);
-                    }
-                }
-                out.push('}');
-            }
-        }
-    }
-    let mut text = String::new();
-    write_canonical(val, &mut text, true);
-    sha256_hex_bytes(text.as_bytes())
-}
+pub use write::canonical_sha256_without_digest;
 
 pub fn compute_action_digest(req: &GuardEvalRequest) -> String {
-    let cwd = req.cwd.as_deref().unwrap_or("").replace('\\', "/");
-    let cmd = req.command.as_deref().unwrap_or("");
-    let file = req.file_path.as_deref().unwrap_or("").replace('\\', "/");
+    let tool_input = if req.payload_json.trim().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str::<Value>(&req.payload_json)
+            .unwrap_or_else(|_| json!({ "raw": req.payload_json })) // SILENT-OK: preserve unparseable payload verbatim in digest
+    };
+    let old_text = ["old_string", "old_text", "TargetContent", "Target"]
+        .into_iter()
+        .find_map(|k| tool_input.get(k).and_then(Value::as_str));
+    let new_text = [
+        "new_string",
+        "new_text",
+        "ReplacementContent",
+        "Replacement",
+        "content",
+        "Content",
+    ]
+    .into_iter()
+    .find_map(|k| tool_input.get(k).and_then(Value::as_str));
+    let file_norm = req.file_path.as_deref().unwrap_or("").replace('\\', "/");
     let mut extras: Vec<String> = extract_request_candidate_paths(req)
         .into_iter()
         .map(|p| p.replace('\\', "/"))
-        .filter(|p| p != &file)
+        .filter(|p| p != &file_norm)
         .collect();
     extras.sort();
     extras.dedup();
-    let preimage = if extras.is_empty() {
-        format!("{}|{cwd}|{cmd}|{file}", req.tool_name)
-    } else {
-        format!("{}|{cwd}|{cmd}|{file}|{}", req.tool_name, extras.join(","))
-    };
-    let hex = sha256_hex_bytes(preimage.as_bytes());
-    hex.get(..24).unwrap_or(&hex).to_string()
+    permit::compute_action_digest_v2(
+        &req.tool_name,
+        req.cwd.as_deref(),
+        req.command.as_deref(),
+        req.file_path.as_deref(),
+        &extras,
+        old_text,
+        new_text,
+        &tool_input,
+    )
 }
 
 pub fn read_last_receipt_digest(path: &Path) -> String {
@@ -222,40 +203,114 @@ pub(super) fn parse_permit_expiry_epoch(val: &Value) -> Option<i64> {
         .map(|dt| dt.timestamp())
 }
 
+static PERMIT_TMP_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub fn try_consume_single_use_permit(operator_home: &Path, action_digest: &str) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CLAIM_NONCE: AtomicU64 = AtomicU64::new(1);
+
     if action_digest.is_empty() || !action_digest.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
     let permits = operator_home.join("permits");
     let permit_path = permits.join(format!("{action_digest}.json"));
-    let Ok(raw) = fs::read_to_string(&permit_path) else {
+    let claim_pid = std::process::id();
+    let claim_nonce = CLAIM_NONCE.fetch_add(1, Ordering::Relaxed);
+    let claimed_path = permits.join(format!(
+        "{action_digest}.json.claim.{claim_pid}.{claim_nonce}"
+    ));
+    // Atomically claim the permit file before reading/verifying so concurrent callers cannot both consume it.
+    let mut claimed = false;
+    let backoffs = [5u64, 10, 20, 40, 80, 160];
+    for attempt in 0..=backoffs.len() {
+        match fs::rename(&permit_path, &claimed_path) {
+            Ok(()) => {
+                claimed = true;
+                break;
+            }
+            Err(err)
+                if attempt < backoffs.len()
+                    && (err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32 | 33))) =>
+            {
+                if let Some(&ms) = backoffs.get(attempt) {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if !claimed {
+        return false;
+    }
+    let restore = |claimed: &Path, orig: &Path| {
+        if let Err(err) = fs::rename(claimed, orig) {
+            tracing::warn!(
+                error = %err,
+                from = %claimed.display(),
+                to = %orig.display(),
+                "failed restoring unconsumed permit on refusal"
+            );
+        }
+    };
+    let Ok(raw) = fs::read_to_string(&claimed_path) else {
+        restore(&claimed_path, &permit_path);
         return false;
     };
     let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        restore(&claimed_path, &permit_path);
         return false;
     };
     if val.get("action_digest").and_then(Value::as_str) != Some(action_digest) {
+        restore(&claimed_path, &permit_path);
         return false;
     }
     let Some(exp_ts) = parse_permit_expiry_epoch(&val) else {
+        restore(&claimed_path, &permit_path);
         return false;
     };
     if exp_ts <= Utc::now().timestamp() {
-        let _ = fs::rename(
-            &permit_path,
-            permits.join(format!("{action_digest}.json.expired")),
-        );
+        let expired_path = permits.join(format!("{action_digest}.json.expired"));
+        if expired_path.exists() {
+            let _ = fs::remove_file(&expired_path); // SILENT-OK: replace prior .expired marker on Windows
+        }
+        if fs::rename(&claimed_path, &expired_path).is_err() {
+            let fallback = permits.join(format!(
+                "{action_digest}.json.expired.{claim_pid}.{claim_nonce}"
+            ));
+            if let Err(err) = fs::rename(&claimed_path, &fallback) {
+                tracing::warn!(
+                    error = %err,
+                    from = %claimed_path.display(),
+                    to = %fallback.display(),
+                    "failed archiving expired permit claim"
+                );
+            }
+        }
         return false;
     }
     let key_path = operator_home.join(permit::KEY_FILE);
     if !permit::verify(&key_path, action_digest, exp_ts, &val) {
+        restore(&claimed_path, &permit_path);
         return false;
     }
-    fs::rename(
-        &permit_path,
-        permits.join(format!("{action_digest}.json.used")),
-    )
-    .is_ok()
+    let used_path = permits.join(format!("{action_digest}.json.used"));
+    if used_path.exists() {
+        let _ = fs::remove_file(&used_path); // SILENT-OK: replace prior .used marker on Windows repeat approval
+    }
+    if fs::rename(&claimed_path, &used_path).is_err()
+        && fs::rename(
+            &claimed_path,
+            permits.join(format!(
+                "{action_digest}.json.used.{claim_pid}.{claim_nonce}"
+            )),
+        )
+        .is_err()
+    {
+        let _ = fs::remove_file(&claimed_path); // SILENT-OK: remove claimed file when finalizing .used fails
+        return false;
+    }
+    true
 }
 
 pub fn append_receipt_o1(
@@ -325,28 +380,29 @@ pub fn grant_single_use_permit(
         "by": by,
         "sig": permit::sign(&key, action_digest, expires),
     });
-    fs::write(
-        &permit_path,
-        serde_json::to_string_pretty(&body).unwrap_or_default(),
-    )?;
+    let receipts_path = today_receipts_path(operator_home);
+    let stop_info = find_latest_stop_for_action(&receipts_path, action_digest);
+    let (stop_receipt, stop_session) = match stop_info {
+        Some((digest, session)) => (Some(digest), session),
+        None => (None, String::new()),
+    };
     let req = GuardEvalRequest {
         event: "Approve".into(),
         runtime: "cli".into(),
         tool_name: "approve".into(),
+        session_id: stop_session.clone(),
         ..Default::default()
     };
     let mut verdict = GuardEvalVerdict::allow("owner-tty", 0);
     verdict.reason = format!("Owner granted single-use permit for {action_digest}.");
-    let receipts_path = today_receipts_path(operator_home);
-    let stop_receipt = find_latest_stop_digest_for_action(&receipts_path, action_digest);
     let receipt_sig = permit::sign_receipt(
         &key,
         action_digest,
         expires,
-        &req.session_id,
+        &stop_session,
         stop_receipt.as_deref().unwrap_or(""),
     );
-    let _ = append_receipt_with_decision_and_action(
+    let _receipt = append_receipt_with_decision_and_action(
         &receipts_path,
         &req,
         &verdict,
@@ -355,32 +411,51 @@ pub fn grant_single_use_permit(
         stop_receipt,
         Some((expires, receipt_sig)),
     )?;
+    let seq = PERMIT_TMP_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = permit_path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+    let permit_json = serde_json::to_string_pretty(&body)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    {
+        use std::io::Write as _;
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(permit_json.as_bytes())?;
+        f.sync_all()?;
+    }
+    let backoffs = [5u64, 10, 20, 40, 80, 160];
+    let mut last_err = None;
+    let mut renamed = false;
+    for attempt in 0..=backoffs.len() {
+        match fs::rename(&tmp_path, &permit_path) {
+            Ok(()) => {
+                renamed = true;
+                break;
+            }
+            Err(err)
+                if attempt < backoffs.len()
+                    && (err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32 | 33))) =>
+            {
+                last_err = Some(err);
+                if let Some(&ms) = backoffs.get(attempt) {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+    if !renamed {
+        let _ = fs::remove_file(&tmp_path); // SILENT-OK: temp cleanup before returning rename error
+        return Err(last_err.unwrap_or_else(|| std::io::Error::other("permit rename failed")));
+    }
     Ok(permit_path)
 }
 
-pub(super) fn find_latest_stop_digest_for_action(
-    receipts_path: &Path,
-    action_digest: &str,
-) -> Option<String> {
-    let raw = fs::read_to_string(receipts_path).ok()?;
-    for line in raw.lines().rev() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if val.get("decision").and_then(Value::as_str) == Some("STOP")
-            && val.get("action_digest").and_then(Value::as_str) == Some(action_digest)
-            && let Some(digest) = val.get("digest").and_then(Value::as_str)
-            && !digest.trim().is_empty()
-        {
-            return Some(digest.to_string());
-        }
-    }
-    None
-}
+#[path = "receipts/write.rs"]
+mod write;
+use write::{append_receipt_with_decision_and_action, find_latest_stop_for_action};
 
 pub fn append_receipt_with_decision(
     path: &Path,
@@ -389,82 +464,6 @@ pub fn append_receipt_with_decision(
     decision_override: Option<&str>,
 ) -> std::io::Result<GateReceipt> {
     append_receipt_with_decision_and_action(path, req, verdict, decision_override, None, None, None)
-}
-
-pub(super) fn append_receipt_with_decision_and_action(
-    path: &Path,
-    req: &GuardEvalRequest,
-    verdict: &GuardEvalVerdict,
-    decision_override: Option<&str>,
-    action_override: Option<String>,
-    stop_receipt: Option<String>,
-    grant: Option<(i64, String)>,
-) -> std::io::Result<GateReceipt> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let lock_path = path.parent().map_or_else(
-        || path.with_extension("jsonl.lock"),
-        |p| p.join(".chain.lock"),
-    );
-    let _lock = acquire_receipt_lock(&lock_path).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "timed out acquiring receipt chain lock",
-        )
-    })?;
-    let today_last = read_last_receipt_digest(path);
-    let today_empty = fs::metadata(path).map_or(true, |m| m.len() == 0);
-    let prev = if today_last != GENESIS_PREV || !today_empty {
-        today_last
-    } else if let Some(parent) = path.parent() {
-        read_last_chain_digest_in_dir(parent)
-    } else {
-        GENESIS_PREV.to_string()
-    };
-    let decision = decision_override.map_or_else(
-        || match verdict.decision {
-            GuardDecision::Allow => "PASS".to_string(),
-            GuardDecision::Deny => "STOP".to_string(),
-            GuardDecision::Ask => "SHADOW_STOP".to_string(),
-        },
-        str::to_string,
-    );
-    let target = req.command.clone().or_else(|| req.file_path.clone());
-    let mut receipt = GateReceipt {
-        ts: Utc::now().to_rfc3339(),
-        prev,
-        digest: String::new(),
-        via: (decision == "ALLOW").then(|| "permit".to_string()),
-        decision,
-        commitment: verdict.rule_id.clone(),
-        rule: verdict.rule_id.clone(),
-        owasp_asi: verdict.owasp_asi.clone(),
-        source: req.runtime.clone(),
-        event: req.event.clone(),
-        session: req.session_id.clone(),
-        cwd: req.cwd.clone(),
-        tool: req.tool_name.clone(),
-        action_preview: target.clone(),
-        target,
-        command: req.command.clone(),
-        why: verdict.reason.clone(),
-        detail: Some(verdict.reason.clone()),
-        gate_version: Some(format!("vestige-gate-{}", env!("CARGO_PKG_VERSION"))),
-        stop_receipt,
-        permit_expires: grant.as_ref().map(|(expires, _)| *expires),
-        permit_sig: grant.map(|(_, sig)| sig),
-        action_digest: action_override.unwrap_or_else(|| compute_action_digest(req)),
-        provider_id: verdict.provider_id.clone(),
-        latency_us: verdict.latency_us,
-    };
-    receipt.digest = canonical_sha256_without_digest(
-        &serde_json::to_value(&receipt).unwrap_or_else(|_| json!({})),
-    );
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(f, "{}", serde_json::to_string(&receipt).unwrap_or_default())?;
-    emit_pre_tool_telemetry(req, verdict, Some(&receipt));
-    Ok(receipt)
 }
 
 #[cfg(test)]

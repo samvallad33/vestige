@@ -258,6 +258,27 @@ pub(super) fn build_tool(
     schema: &Value,
 ) -> ToolDescription {
     let mut input_schema = tools::compact::of(schema);
+    if matches!(name, "remember" | "recall" | "causal_walk")
+        && let Some(src_props) = schema.get("properties").and_then(Value::as_object)
+        && let Some(dst_props) = input_schema
+            .pointer_mut("/properties")
+            .and_then(Value::as_object_mut)
+    {
+        for (prop_name, prop_val) in src_props {
+            if let Some(desc) = prop_val.get("description").and_then(Value::as_str)
+                && let Some(dst_obj) = dst_props.get_mut(prop_name).and_then(Value::as_object_mut)
+                && !dst_obj.contains_key("description")
+            {
+                let clipped: String = desc.chars().take(160).collect();
+                dst_obj.insert("description".to_string(), Value::String(clipped));
+            }
+        }
+        if name == "causal_walk" {
+            for hidden in ["expected_id", "oracle_cmd", "max_hunks"] {
+                dst_props.remove(hidden);
+            }
+        }
+    }
     if name == "remember"
         && let Some(content_desc) = schema.pointer("/properties/content/description").cloned()
         && let Some(target_content) = input_schema

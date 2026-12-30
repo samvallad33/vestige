@@ -2,10 +2,10 @@ use super::{
     BTreeSet, HOOK_CHAR_BUDGET, HashMap, HashSet, KnowledgeNode, LARGE_STORE_TURN_CHAR_CAP,
     MIN_PACKET_RAW_SCORE, MIN_ZERO_OVERLAP_RAW_SCORE, Query, RerankCandidate, RerankProvider,
     RerankRequest, Storage, Utc, Value, WorkspaceRelation, build_retrieval_engine_subset, compare,
-    fast_bridges, index_tags, is_auto_hook_prose, is_commit_receipt_node, is_owner_or_pinned,
-    joins_index, json, lexical, load_cached_snapshot, prompt_names_commit_sha,
-    resolve_active_workspace, select_prefilter_candidates, tokenize_for_prefilter,
-    tokenize_query_with_derivations, workspace_relation,
+    index_tags, is_auto_hook_prose, is_commit_receipt_node, is_owner_or_pinned, joins_index, json,
+    lexical, load_cached_snapshot, prompt_names_commit_sha, resolve_active_workspace,
+    select_prefilter_candidates, tokenize_for_prefilter, tokenize_query_with_derivations,
+    workspace_relation,
 };
 
 pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Value, String> {
@@ -129,90 +129,190 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         .iter()
         .any(|t| t.starts_with("day:") || t.starts_with("date:"));
 
+    let q_content_terms: HashSet<String> = tokenize_query_with_derivations(prompt);
+    let wordnet_warm = vestige_core::wordnet::is_noun_table_ready()
+        && vestige_core::wordnet::is_full_lexicon_ready();
+    if !wordnet_warm && std::env::var("VESTIGE_PREWARM").as_deref() != Ok("0") {
+        static WARM_STARTED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if WARM_STARTED
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            let _ = std::thread::Builder::new()
+                .name("vestige-wn-warm".into())
+                .spawn(|| {
+                    let _ = vestige_core::wordnet::senses("init");
+                    let _ = vestige_core::wordnet::full_lexicon_neighbors("init");
+                    let _ = vestige_core::wordnet::derivational_relatives("init", 1);
+                });
+        }
+    }
     let tr_pool = requested.saturating_mul(6).max(32);
     let today = now.format("%Y/%m/%d").to_string();
     let query = Query {
         text: prompt.to_string(),
         date: today.clone(),
     };
-    let (rank_res, turns_indexed) = if let Some(full) = snapshot.full_retrieval.as_ref() {
-        (full.query(&query, tr_pool), full.turns_indexed())
-    } else {
-        let candidate_indices = select_prefilter_candidates(
-            &snapshot,
-            scope,
-            prompt,
-            &prompt_lower,
-            &active_ws,
-            &entities,
-            &index_hits,
-            include_commit_receipts,
-        );
-        let subset_engine = build_retrieval_engine_subset(
-            nodes,
-            &candidate_indices,
-            snapshot.links_by_source.as_ref(),
-            Some(LARGE_STORE_TURN_CHAR_CAP),
-        );
-        let turns = subset_engine.turns_indexed();
-        (subset_engine.query(&query, tr_pool), turns)
-    };
     let pos_by_id = snapshot.pos_by_id.as_ref();
     let reranker = vestige_core::active_rerank_provider();
     let mut rerank_latency_us = 0u64;
     let mut rerank_used_reasoning = false;
-    let ranked_turns: Vec<(String, f64)> = if reranker.provider_id()
-        == vestige_core::IdentityRerankProvider.provider_id()
-        || rank_res.turns.len() <= 1
-    {
-        rank_res
-            .turns
+    let (ranked_turns, turns_indexed, standing_raw_scores, circuit_diag) = if wordnet_warm {
+        let (rank_res, turns_indexed) = if let Some(full) = snapshot.full_retrieval.as_ref() {
+            (full.query(&query, tr_pool), full.turns_indexed())
+        } else {
+            let candidate_indices = select_prefilter_candidates(
+                &snapshot,
+                scope,
+                prompt,
+                &prompt_lower,
+                &active_ws,
+                &entities,
+                &index_hits,
+                include_commit_receipts,
+            );
+            let subset_engine = build_retrieval_engine_subset(
+                nodes,
+                &candidate_indices,
+                snapshot.links_by_source.as_ref(),
+                Some(LARGE_STORE_TURN_CHAR_CAP),
+            );
+            let turns = subset_engine.turns_indexed();
+            (subset_engine.query(&query, tr_pool), turns)
+        };
+        let ranked_turns: Vec<(String, f64)> = if reranker.provider_id()
+            == vestige_core::IdentityRerankProvider.provider_id()
+            || rank_res.turns.len() <= 1
+        {
+            rank_res
+                .turns
+                .iter()
+                .map(|t| (t.id.clone(), f64::from(t.score)))
+                .collect()
+        } else {
+            let candidates: Vec<RerankCandidate> = rank_res
+                .turns
+                .iter()
+                .enumerate()
+                .filter_map(|(rank, item)| {
+                    let node = nodes.get(*pos_by_id.get(item.id.as_str())?)?;
+                    node_visible(node).then(|| RerankCandidate {
+                        id: item.id.clone(),
+                        text: node.content.clone(),
+                        session_id: None,
+                        timestamp: Some(node.created_at.to_rfc3339()),
+                        base_score: f64::from(item.score),
+                        base_rank: rank,
+                    })
+                })
+                .collect();
+            let req = RerankRequest {
+                query: prompt.to_string(),
+                query_date: Some(today),
+                candidates,
+                top_k: tr_pool,
+                lock_slot0: true,
+            };
+            let mut resp = reranker.rerank(&req);
+            vestige_core::enforce_slot0_lock(&req, &mut resp);
+            rerank_latency_us = resp.latency_us;
+            rerank_used_reasoning = resp.used_reasoning;
+            resp.ranked
+                .into_iter()
+                .map(|r| (r.id, r.calibrated_score))
+                .collect()
+        };
+        let diag = json!({
+            "engine": vestige_core::retrieval::ENGINE,
+            "turns_indexed": turns_indexed,
+            "premise_coverage": rank_res.premise_coverage,
+            "standing_rules_count": rank_res.standing_rules.len(),
+            "rerank_provider": reranker.provider_id(),
+            "rerank_latency_us": rerank_latency_us,
+            "rerank_used_reasoning": rerank_used_reasoning,
+        });
+        let sr_raw: Vec<(String, f64)> = rank_res
+            .standing_rules
             .iter()
-            .map(|t| (t.id.clone(), f64::from(t.score)))
-            .collect()
+            .map(|item| (item.id.clone(), f64::from(item.score)))
+            .collect();
+        (ranked_turns, turns_indexed, sr_raw, diag)
     } else {
-        let candidates: Vec<RerankCandidate> = rank_res
-            .turns
-            .iter()
-            .enumerate()
-            .filter_map(|(rank, item)| {
-                let node = nodes.get(*pos_by_id.get(item.id.as_str())?)?;
-                is_valid_now(node).then(|| RerankCandidate {
-                    id: item.id.clone(),
-                    text: node.content.clone(),
-                    session_id: None,
-                    timestamp: Some(node.created_at.to_rfc3339()),
-                    base_score: f64::from(item.score),
-                    base_rank: rank,
+        let mut lex_scores: HashMap<usize, u64> = HashMap::new();
+        let n_docs_u64 = u64::try_from(nodes.len().max(1)).unwrap_or(1);
+        for term in &q_content_terms {
+            if let Some(post) = snapshot.postings.get(term.as_str()) {
+                let weight =
+                    super::super::wire_codec::corpus_shannon_ic_q16(post.len(), nodes.len().max(1))
+                        .max(1);
+                for &(doc_u32, tf) in post {
+                    let doc_idx = usize::try_from(doc_u32).unwrap_or(usize::MAX);
+                    if doc_idx < nodes.len() {
+                        let tf_boost = u64::from(tf.min(8));
+                        *lex_scores.entry(doc_idx).or_insert(0) += weight.saturating_mul(tf_boost);
+                    }
+                }
+            }
+        }
+        let mut scored: Vec<(usize, u64)> = lex_scores.into_iter().collect();
+        scored.sort_by(|a, b| {
+            let matches_ent = |idx: usize| {
+                !entities.is_empty()
+                    && nodes
+                        .get(idx)
+                        .is_some_and(|n| n.tags.iter().any(|t| entities.contains(t)))
+            };
+            let ea = matches_ent(a.0);
+            let eb = matches_ent(b.0);
+            let ta = nodes.get(a.0).map(|n| n.created_at);
+            let tb = nodes.get(b.0).map(|n| n.created_at);
+            eb.cmp(&ea)
+                .then_with(|| {
+                    if ea && eb {
+                        tb.cmp(&ta)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| tb.cmp(&ta))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        scored.truncate(tr_pool);
+        let denom = 65_536.0_f64;
+        let ranked_turns: Vec<(String, f64)> = scored
+            .into_iter()
+            .filter_map(|(idx, sc)| {
+                let node = nodes.get(idx)?;
+                node_visible(node).then(|| {
+                    let scaled = u32::try_from(sc.min(u64::from(u32::MAX))).unwrap_or(u32::MAX);
+                    (node.id.clone(), f64::from(scaled) / denom)
                 })
             })
             .collect();
-        let req = RerankRequest {
-            query: prompt.to_string(),
-            query_date: Some(today),
-            candidates,
-            top_k: tr_pool,
-            lock_slot0: true,
-        };
-        let mut resp = reranker.rerank(&req);
-        vestige_core::enforce_slot0_lock(&req, &mut resp);
-        rerank_latency_us = resp.latency_us;
-        rerank_used_reasoning = resp.used_reasoning;
-        resp.ranked
-            .into_iter()
-            .map(|r| (r.id, r.calibrated_score))
-            .collect()
+        let sr_raw: Vec<(String, f64)> = snapshot
+            .standing_idx
+            .iter()
+            .filter_map(|&idx| nodes.get(idx).map(|n| (n.id.clone(), 1.0)))
+            .collect();
+        let diag = json!({
+            "engine": "stara_lexical_cold_fast_path",
+            "turns_indexed": usize::try_from(n_docs_u64).unwrap_or(nodes.len()),
+            "premise_coverage": Value::Null,
+            "standing_rules_count": sr_raw.len(),
+            "rerank_provider": reranker.provider_id(),
+            "rerank_latency_us": 0u64,
+            "rerank_used_reasoning": false,
+        });
+        (ranked_turns, nodes.len(), sr_raw, diag)
     };
-    let circuit_diag = json!({
-        "engine": vestige_core::retrieval::ENGINE,
-        "turns_indexed": turns_indexed,
-        "premise_coverage": rank_res.premise_coverage,
-        "standing_rules_count": rank_res.standing_rules.len(),
-        "rerank_provider": reranker.provider_id(),
-        "rerank_latency_us": rerank_latency_us,
-        "rerank_used_reasoning": rerank_used_reasoning,
-    });
-    let q_content_terms: HashSet<String> = tokenize_query_with_derivations(prompt);
+    let _ = turns_indexed;
     let has_topic_terms = !q_content_terms.is_empty();
     let n_docs = nodes.len();
     let informative_q_terms: HashSet<String> = q_content_terms
@@ -245,10 +345,9 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
     let node_has_matched_entity = |node: &KnowledgeNode| -> bool {
         !entities.is_empty() && node.tags.iter().any(|tag| entities.contains(tag))
     };
-    let standing_rule_indexes: HashSet<usize> = rank_res
-        .standing_rules
+    let standing_rule_indexes: HashSet<usize> = standing_raw_scores
         .iter()
-        .filter_map(|item| pos_by_id.get(item.id.as_str()).copied())
+        .filter_map(|(id, _)| pos_by_id.get(id.as_str()).copied())
         .filter(|&idx| {
             nodes.get(idx).is_some_and(|node| {
                 node_visible(node)
@@ -313,8 +412,8 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             });
         }
     }
-    for item in &rank_res.standing_rules {
-        let Some(&index) = pos_by_id.get(item.id.as_str()) else {
+    for (id, score) in &standing_raw_scores {
+        let Some(&index) = pos_by_id.get(id.as_str()) else {
             continue;
         };
         let Some(node) = nodes.get(index) else {
@@ -325,7 +424,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
                 clippy::cast_possible_truncation,
                 reason = "score_micro is a bounded non-negative micro-score scaled by 1e6"
             )]
-            let score_micro = (f64::from(item.score) * 1_000_000.0).round() as i64;
+            let score_micro = (*score * 1_000_000.0).round() as i64;
             hits.push(lexical::LexicalHit {
                 index,
                 score_micro: score_micro.max(1),
@@ -463,25 +562,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
                 (None, None) => std::cmp::Ordering::Equal,
             })
     });
-    // A prompt that names a file gets that file's newest lessons first, after any health guard.
-    if entities.iter().any(|tag| tag.starts_with("file:")) {
-        let newest = super::super::lessons::newest(
-            keyed
-                .iter()
-                .filter_map(|(_, index)| nodes.get(*index))
-                .filter(|node| {
-                    node.tags
-                        .iter()
-                        .any(|tag| tag.starts_with("file:") && entities.contains(tag))
-                }),
-        );
-        keyed.sort_by_key(|(key, index)| {
-            let place = nodes
-                .get(*index)
-                .and_then(|node| newest.iter().position(|id| *id == node.id));
-            (!key.0, place.unwrap_or(usize::MAX))
-        });
-    }
+    tail::prioritize_file_lessons(&mut keyed, nodes, &entities);
     let packed_hits: Vec<lexical::LexicalHit> = keyed
         .into_iter()
         .map(|(_, index)| lexical::LexicalHit {
@@ -490,88 +571,23 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         })
         .collect();
     let selected = lexical::pack(nodes, &packed_hits, HOOK_CHAR_BUDGET, requested);
-    let selection = if !entities.is_empty() {
-        "exact_recorded_entities"
-    } else if hits.is_empty() {
-        "abstained_below_floor"
-    } else {
-        "stara_total_recall_v2"
-    };
-    let seed_indexes: Vec<usize> = selected
-        .iter()
-        .filter_map(|node| pos_by_id.get(&node.id).copied())
-        .collect();
-    let bridges: Vec<Value> =
-        fast_bridges(nodes, snapshot.nodes_by_entity.as_ref(), &seed_indexes, 4)
-            .iter()
-            .filter_map(|b| {
-                nodes.get(b.index).filter(|n| node_visible(n)).map(
-                    |n| json!({ "id": n.id, "content": n.content, "tags": n.tags, "path": b.path }),
-                )
-            })
-            .collect();
-    let mut top_receipt_idx: Vec<usize> = Vec::with_capacity(selected.len().saturating_mul(2));
-    for node in &selected {
-        if let Some(list) = snapshot.receipts_by_memory.get(&node.id) {
-            top_receipt_idx.extend(list.iter().copied().take(8));
-        }
-    }
-    top_receipt_idx.sort_unstable_by(|a, b| b.cmp(a));
-    top_receipt_idx.dedup();
-    top_receipt_idx.truncate(8);
-    let receipts: Vec<Value> = top_receipt_idx
-        .into_iter()
-        .filter_map(|ri| {
-            snapshot.receipts.get(ri).map(|r| {
-                let g = |k: &str| r.get(k).cloned().unwrap_or(Value::Null);
-                json!({
-                    "receipt_id": g("receipt_id"),
-                    "memory_id": g("memory_id"),
-                    "trigger_id": g("trigger_id"),
-                    "reason": g("reason"),
-                    "direction": raise_direction(r),
-                    "old_score": g("old_score"),
-                    "new_score": g("new_score"),
-                    "old_stability_q": g("old_stability_q"),
-                    "new_stability_q": g("new_stability_q"),
-                    "timestamp_ms": g("timestamp_ms"),
-                })
-            })
-        })
-        .collect();
-    let rules_rows = crate::rules_hook::collect_authoritative_rules(storage, cwd_opt);
-    Ok(json!({
-        "memory_count": count,
-        "rules": rules_rows,
-        "entities": entities,
-        "memories": selected.iter().map(|n| json!({
-            "id": n.id,
-            "node_type": n.node_type,
-            "content": n.content,
-            "tags": n.tags,
-            "stability": n.stability,
-            "salience_delta_q": scores.get(&n.id).copied().unwrap_or_default().to_string(),
-        })).collect::<Vec<_>>(),
-        "bridges": bridges,
-        "backfill_receipts": receipts,
-        "backfill_autofire": super::super::backfill::autofire_enabled(),
-        "selection": selection,
-        "token_budget": lexical::HOOK_TOKEN_BUDGET,
-        "ranking_signal": vestige_core::retrieval::ENGINE,
-        "circuit": circuit_diag,
-    }))
+    Ok(pack_packet_response(
+        storage,
+        cwd_opt,
+        count,
+        nodes,
+        &snapshot,
+        pos_by_id,
+        &entities,
+        &hits,
+        &selected,
+        scores,
+        &circuit_diag,
+        node_visible,
+    ))
 }
 
-pub(super) fn raise_direction(receipt: &Value) -> &'static str {
-    let raised = match (
-        receipt.get("new_stability_q").and_then(Value::as_i64),
-        receipt.get("old_stability_q").and_then(Value::as_i64),
-    ) {
-        (Some(new), Some(old)) => new > old,
-        _ => {
-            receipt.get("new_score").and_then(Value::as_f64)
-                > receipt.get("old_score").and_then(Value::as_f64)
-        }
-    };
-    if raised { "raise" } else { "lower" }
-}
+#[path = "assemble/tail.rs"]
+mod tail;
+use tail::pack_packet_response;
+pub(crate) use tail::packet_all_stores;

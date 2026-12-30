@@ -8,9 +8,9 @@ use vestige_hook::rules::{UnreadableRegistry, try_discover_registered_store_dirs
 
 /// The stores the registry under the user's home names.
 pub(crate) fn registered_rule_dirs() -> Result<Vec<PathBuf>, UnreadableRegistry> {
-    directories::BaseDirs::new().map_or_else(
+    crate::store_registry::vestige_home_dir().map_or_else(
         || Ok(Vec::new()),
-        |base| try_discover_registered_store_dirs(base.home_dir()),
+        |home| try_discover_registered_store_dirs(&home),
     )
 }
 
@@ -66,17 +66,35 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
         );
     }
 
-    let env_passport = (req.runtime != "self-test")
-        .then(|| std::env::var(vestige_hook::passport::PASSPORT_ENV_VAR).ok())
-        .flatten()
-        .filter(|s| !s.trim().is_empty());
+    let env_passport = match std::env::var(vestige_hook::passport::PASSPORT_ENV_VAR) {
+        Ok(s) if !s.trim().is_empty() => Some(s),
+        Ok(_) | Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return GuardEvalVerdict::deny(
+                "vestige-passport-gate",
+                "OP-PASSPORT",
+                Some("ASI03".to_string()),
+                "Non-UTF8 VESTIGE_PASSPORT env value rejected fail-closed.".to_string(),
+                elapsed_us(),
+            );
+        }
+    };
     if let Some(raw_tok) = req.passport_token.as_deref().or(env_passport.as_deref()) {
-        let data_dir = std::env::var("VESTIGE_DATA_DIR")
+        let Some(data_dir) = std::env::var("VESTIGE_DATA_DIR")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .or_else(vestige_core::data_dir::default_data_dir)
-            .unwrap_or_else(|| PathBuf::from("."));
+        else {
+            return GuardEvalVerdict::deny(
+                "vestige-passport-gate",
+                "OP-DATA-DIR-MISSING",
+                Some("ASI03".to_string()),
+                "VESTIGE_DATA_DIR and default data dir unavailable; blocked fail-closed."
+                    .to_string(),
+                elapsed_us(),
+            );
+        };
         match vestige_hook::passport::SubagentPassport::decode_token(raw_tok) {
             Ok(passport) => {
                 let secret =

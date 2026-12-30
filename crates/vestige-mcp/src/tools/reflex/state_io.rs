@@ -58,8 +58,30 @@ pub(super) fn write_enveloped_atomic<T: Serialize>(
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(&encoded)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(dir.join(filename)).map_err(|e| e.error)?;
-    Ok(())
+    let tmp_path = tmp.into_temp_path();
+    let dst = dir.join(filename);
+    let backoffs = [5u64, 10, 20, 40, 80, 160];
+    let mut last_err = None;
+    for attempt in 0..=backoffs.len() {
+        match std::fs::rename(&tmp_path, &dst) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if attempt < backoffs.len()
+                    && (err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32 | 33))) =>
+            {
+                last_err = Some(err);
+                if let Some(&ms) = backoffs.get(attempt) {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
 }
 
 pub(crate) fn load_enveloped_state<T: serde::de::DeserializeOwned>(
@@ -100,9 +122,15 @@ pub(crate) fn load_enveloped_state<T: serde::de::DeserializeOwned>(
             .map_err(|e| format!("decode payload {}: {e}", path.display()))?;
         return Ok(Some(parsed));
     }
-    serde_json::from_value(val)
-        .map(Some)
-        .map_err(|e| format!("decode legacy {}: {e}", path.display()))
+    if std::env::var_os("VESTIGE_ALLOW_LEGACY_STATE").is_some_and(|v| v == "1") {
+        return serde_json::from_value(val)
+            .map(Some)
+            .map_err(|e| format!("decode legacy {}: {e}", path.display()));
+    }
+    Err(format!(
+        "STATE_ENVELOPE_TAMPERED: unsigned legacy state file rejected at {} (set VESTIGE_ALLOW_LEGACY_STATE=1 to migrate)",
+        path.display()
+    ))
 }
 
 /// Verify integrity of persisted reflex state files under `<data_dir>/reflex/`.
@@ -146,7 +174,8 @@ pub(super) fn write_heartbeat_disk(dir: &Path, now: i64) {
 
 impl Global {
     pub(super) fn load(dir: PathBuf) -> Result<Global, String> {
-        let _lock = acquire_state_lock(&dir).ok();
+        let _lock = acquire_state_lock(&dir)
+            .map_err(|e| format!("state lock unavailable fail-closed: {e}"))?;
         let p: Persisted = load_or_default_reject_tamper(&dir.join("state.json"))?;
         let saved: HashMap<String, SavedSession> =
             load_or_default_reject_tamper(&dir.join("sessions.json"))?;
@@ -280,10 +309,6 @@ pub(super) fn try_global_for(
     Ok(Arc::clone(reg.entry(dir).or_insert_with(|| {
         Arc::new(std::sync::Mutex::new(loaded))
     })))
-}
-
-pub(super) fn global_for(storage: &Arc<Storage>) -> Option<Arc<std::sync::Mutex<Global>>> {
-    try_global_for(storage).ok()
 }
 
 // ---------------------------------------------------------------------------

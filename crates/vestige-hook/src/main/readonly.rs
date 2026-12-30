@@ -138,6 +138,12 @@ pub(super) fn extract_search_tool_file_operands<'a>(exe: &str, args: &'a [String
             idx += 2;
             continue;
         }
+        if let Some(p) = tok.strip_prefix("-f").filter(|s| !s.is_empty()) {
+            has_explicit_pattern_flag = true;
+            paths.push(p);
+            idx += 1;
+            continue;
+        }
         if let Some(p) = tok.strip_prefix("--file=") {
             has_explicit_pattern_flag = true;
             paths.push(p);
@@ -247,7 +253,14 @@ pub(super) fn is_strictly_readonly_shell_in_cwd(
     {
         return true;
     }
-    if (first == "tail" && args.iter().any(|t| matches!(t.as_str(), "-f" | "--follow")))
+    if (first == "tail"
+        && args.iter().any(|t| {
+            t == "--follow"
+                || t.starts_with("--follow=")
+                || t.strip_prefix('-')
+                    .filter(|s| !s.starts_with('-'))
+                    .is_some_and(|s| s.contains('f') || s.contains('F'))
+        }))
         || (matches!(first.as_str(), "rg" | "ripgrep")
             && args.iter().any(|t| is_rg_pre_flag(&t.to_ascii_lowercase())))
         || (first == "git"

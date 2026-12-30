@@ -234,6 +234,25 @@ pub(super) fn extract_embedded_shell_fragments(seg: &str, command_subs_only: boo
 pub(super) fn strip_shell_wrappers(toks: &[String]) -> &[String] {
     let mut idx = 0;
     while let Some(tok) = toks.get(idx) {
+        // Strip leading redirection tokens such as `>/dev/null <cmd>` or `2>&1 <cmd>`.
+        let bytes = tok.as_bytes();
+        let fd_end = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        if let Some(after_fd) = bytes.get(fd_end..)
+            && (after_fd.starts_with(b">")
+                || after_fd.starts_with(b"<")
+                || after_fd.starts_with(b"&>"))
+        {
+            let op_end = after_fd
+                .iter()
+                .take_while(|b| matches!(**b, b'>' | b'<' | b'|' | b'&'))
+                .count();
+            idx += if after_fd.len() == op_end && toks.get(idx + 1).is_some() {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
         let exe = base_exe_name(tok);
         if exe == "command" {
             // POSIX `command -v <name>` / `command -V <name>` checks existence without executing `<name>`!

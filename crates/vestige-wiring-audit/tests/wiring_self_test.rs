@@ -99,8 +99,8 @@ fn wire001_rejects_curl_and_surf_in_mcp_and_observatory_subtables() -> Result<()
         "[package]\nname = \"vestige-mcp\"\nversion = \"0.1.0\"\n\n[dependencies.curl]\nversion = \"0.4\"\n",
     )?;
     repo.write(
-        "crates/vestige-observatory/Cargo.toml",
-        "[package]\nname = \"vestige-observatory\"\nversion = \"0.1.0\"\n\n[target.'cfg(unix)'.dependencies]\nhttp_alias = { package = \"surf\", version = \"2.3\" }\n",
+        "crates/vestige-telemetry/Cargo.toml",
+        "[package]\nname = \"vestige-telemetry\"\nversion = \"0.1.0\"\n\n[target.'cfg(unix)'.dependencies]\nhttp_alias = { package = \"surf\", version = \"2.3\" }\n",
     )?;
 
     let report = audit_workspace(repo.path())?;

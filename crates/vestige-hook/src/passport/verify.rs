@@ -172,7 +172,10 @@ pub enum Caveat {
 
 impl Caveat {
     fn canonical_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).unwrap_or_default()
+        match serde_json::to_vec(self) {
+            Ok(bytes) => bytes,
+            Err(err) => format!("canonical-err:{err}").into_bytes(),
+        }
     }
 }
 
@@ -279,7 +282,9 @@ impl SubagentPassport {
     }
 
     pub fn encode_token(&self) -> String {
-        let bytes = serde_json::to_vec(self).unwrap_or_default();
+        let Ok(bytes) = serde_json::to_vec(self) else {
+            return String::new();
+        };
         let mut out = String::with_capacity(4 + bytes.len() * 2);
         out.push_str("vp1:");
         for b in bytes {

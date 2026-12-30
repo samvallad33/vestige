@@ -19,7 +19,7 @@ use vestige_hook::passport::{CapabilityContext, Caveat, SubagentPassport, revoke
 use vestige_hook::rules::compiler::compile_memory_to_rules;
 #[cfg(unix)]
 use vestige_hook::rules::store::save_snapshot_atomic;
-use vestige_hook::rules::store::{load_snapshot, rules_snapshot_path, upsert_memory_rules};
+use vestige_hook::rules::store::{rules_snapshot_path, try_load_snapshot, upsert_memory_rules};
 #[cfg(unix)]
 use vestige_hook::rules::{CompiledPredicate, CompiledRule, RuleSurface};
 use vestige_hook::rules::{CompiledRuleSet, RuleEngine};

@@ -13,7 +13,14 @@ pub(in crate::tools::reflex) fn observe(
     let mut lines = Vec::new();
     if matches!(
         inp.event.as_str(),
-        "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolBatch"
+        "SessionStart"
+            | "SubagentStart"
+            | "PreModelSwitch"
+            | "UserPromptSubmit"
+            | "PreInvocation"
+            | "PreToolUse"
+            | "PostToolUse"
+            | "PostToolBatch"
     ) {
         let (steer_lines, steer_halt) =
             super::super::lease::consume_steers_for_session(storage.data_dir(), &inp.session);
@@ -23,7 +30,7 @@ pub(in crate::tools::reflex) fn observe(
         }
     }
     match inp.event.as_str() {
-        "UserPromptSubmit" => {
+        "UserPromptSubmit" | "PreInvocation" => {
             if !inp.prompt.is_empty() {
                 let need_walk = prompt_requires_causal_walk(&inp.prompt);
                 let s = g.session(&inp.session);
@@ -47,8 +54,19 @@ pub(in crate::tools::reflex) fn observe(
             }
             lines.extend(handle_lines(g, inp, storage));
             lines.extend(resume_lines(g, inp));
+            lines.extend(crate::cognitive_kernel::anchor_watch_lines(
+                storage.as_ref(),
+                None,
+            ));
             lines.extend(crate::cognitive_kernel::drain_due_intention_lines(
                 storage.as_ref(),
+            ));
+            lines.extend(crate::cognitive_kernel::context_intention_lines(
+                storage.as_ref(),
+                &inp.cwd,
+                &inp.prompt,
+                &inp.file,
+                &inp.tool,
             ));
         }
         "SessionStart" => {
@@ -62,14 +80,18 @@ pub(in crate::tools::reflex) fn observe(
             ) {
                 lines.push(rendered.text);
                 if !rendered.omitted_ids.is_empty() {
-                    g.session(&inp.session).ledger.pending_context_omit_warning = Some(format!(
-                        "Vestige rule budget capped (9,000 chars): omitted rules [{}].",
-                        rendered.omitted_ids.join(", ")
-                    ));
+                    let omitted_ledger = &mut g.session(&inp.session).ledger.omitted_rule_ids;
+                    for oid in rendered.omitted_ids {
+                        push_unique(omitted_ledger, &oid);
+                    }
                 }
             }
             lines.extend(resume_lines(g, inp));
             lines.extend(instruction_file_lines(g, inp, storage));
+            lines.extend(crate::cognitive_kernel::anchor_watch_lines(
+                storage.as_ref(),
+                None,
+            ));
             lines.extend(crate::cognitive_kernel::drain_due_intention_lines(
                 storage.as_ref(),
             ));
@@ -97,6 +119,13 @@ pub(in crate::tools::reflex) fn observe(
             lines.extend(crate::cognitive_kernel::drain_due_intention_lines(
                 storage.as_ref(),
             ));
+            lines.extend(crate::cognitive_kernel::context_intention_lines(
+                storage.as_ref(),
+                &inp.cwd,
+                &inp.prompt,
+                &inp.file,
+                &inp.tool,
+            ));
         }
         "PostToolUse" => observe_post_tool_use(g, inp, storage, probes, &mut lines),
         "PostToolUseFailure" => observe_post_tool_failure(g, inp, storage, &mut lines),
@@ -107,6 +136,7 @@ pub(in crate::tools::reflex) fn observe(
             ));
             let edited = g.session(&inp.session).ledger.edited.clone();
             if !edited.is_empty() {
+                g.session(&inp.session).ledger.amnesia_guard = true;
                 lines.push(format!(
                     "Vestige PostModelSwitch bridge: active turn modified [{}]; verify causal lineage before continuing on `{}`.",
                     edited.join(", "),
@@ -124,11 +154,21 @@ pub(in crate::tools::reflex) fn observe(
                 ));
             }
         }
+        "PreCompact" | "PostCompact" => {
+            g.session(&inp.session).ledger.amnesia_guard = true;
+            lines.push(
+                "Vestige [OP-AMNESIA-LOCK]: context compacted; call `recall` or `causal_walk` once to re-ground active invariants before mutating files."
+                    .to_string(),
+            );
+        }
         "StopFailure" => note_stop_failure(g, inp),
         "SubagentStart" => {
-            let (sub_lines, omit_warn) = subagent_lines(g, inp, storage.as_ref());
-            if let Some(warn) = omit_warn {
-                g.session(&inp.session).ledger.pending_context_omit_warning = Some(warn);
+            let (sub_lines, omitted_ids) = subagent_lines(g, inp, storage.as_ref());
+            if !omitted_ids.is_empty() {
+                let omitted_ledger = &mut g.session(&inp.session).ledger.omitted_rule_ids;
+                for oid in omitted_ids {
+                    push_unique(omitted_ledger, &oid);
+                }
             }
             lines.extend(sub_lines);
             if !inp.agent.is_empty() {
@@ -167,8 +207,9 @@ pub(super) fn observe_post_tool_use(
     probes: &ExternalProbes,
     lines: &mut Vec<String>,
 ) {
-    note_gate(g, inp, storage);
-    note_success(g, inp, probes);
+    if note_success(g, inp, probes) {
+        note_gate(g, inp, storage);
+    }
     note_store_receipts(g, inp, storage);
     if !inp.no_enforce && !inp.cwd.is_empty() && !is_vestige_tool_name(&inp.tool) {
         let s = g.session(&inp.session);
@@ -218,6 +259,12 @@ pub(super) fn observe_post_tool_use(
             if !empty {
                 s.ledger.research_required_before_edit = false;
             }
+            super::escalation::clear_walk_rung(&mut s.ledger, inp, true);
+        }
+        super::escalation::observe_read_post_tool(&mut s.ledger, inp, !mcp_has_error);
+        super::escalation::clear_research_rung(&mut s.ledger, inp, !mcp_has_error);
+        if mcp_has_error {
+            super::escalation::observe_external_failure(&mut s.ledger, inp);
         }
         if !mcp_has_error && is_subagent_spawn_tool(&inp.tool) {
             if inp.call.is_empty() {
@@ -254,9 +301,44 @@ pub(super) fn observe_post_tool_use(
             s.ledger.research_required_before_edit = false;
         }
         if is_recall_or_walk(inp) && !mcp_has_error {
+            s.ledger.amnesia_guard = false;
             s.ledger.repeated_failure.investigated();
             s.ledger.spiral_stage = 0;
             s.ledger.spiral_sig.clear();
+            let turn = s.turn;
+            let req_ids = super::super::inject::named_ids(Some(&inp.tool_input));
+            let nested_args = inp
+                .tool_input
+                .get("Arguments")
+                .or_else(|| inp.tool_input.get("arguments"));
+            let nested_ids = super::super::inject::named_ids(nested_args);
+            let mut cleared_ids = Vec::new();
+            let ctx = s.context(&inp.agent);
+            for mid in req_ids.into_iter().chain(nested_ids) {
+                cleared_ids.push(mid.clone());
+                ctx.hold(&mid, turn, "recall", None);
+            }
+            for raw_handle in [
+                v_str(&inp.tool_input, &["handle", "id", "from_handle"]),
+                nested_args.and_then(|a| v_str(a, &["handle", "id", "from_handle"])),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let trimmed = raw_handle.trim();
+                if is_memory_id(trimmed) {
+                    cleared_ids.push(trimmed.to_string());
+                    ctx.hold(trimmed, turn, "recall", None);
+                }
+            }
+            if !cleared_ids.is_empty() {
+                s.ledger
+                    .omitted_rule_ids
+                    .retain(|id| !cleared_ids.iter().any(|c| c == id));
+                s.ledger
+                    .labile_anchors
+                    .retain(|id| !cleared_ids.iter().any(|c| c == id));
+            }
         }
     }
     if hides_failed_tests(inp) {
@@ -274,10 +356,38 @@ pub(super) fn observe_post_tool_use(
         let touched = (!inp.file.is_empty()).then_some(inp.file.as_str());
         let drifted = crate::cognitive_kernel::sweep_anchor_watch(storage.as_ref(), touched);
         for a in drifted.into_iter().take(4) {
+            push_unique(
+                &mut g.session(&inp.session).ledger.labile_anchors,
+                &a.decision_id,
+            );
             lines.push(format!(
                 "Anchor Watch: `{}` changed on disk without a fresh receipt; anchored memory {} is now Labile. Re-verify or supersede with remember(supersedes=[\"<id>\"]).",
                 a.file_path, a.decision_id
             ));
+        }
+    }
+    if !response_has_mcp_error(&inp.tool_response) && is_memory_write(inp) {
+        let nested_args = inp
+            .tool_input
+            .get("Arguments")
+            .or_else(|| inp.tool_input.get("arguments"));
+        let sup_ids: Vec<String> = [
+            inp.tool_input.get("supersedes"),
+            nested_args.and_then(|a| a.get("supersedes")),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+        if !sup_ids.is_empty() {
+            g.session(&inp.session)
+                .ledger
+                .labile_anchors
+                .retain(|id| !sup_ids.iter().any(|sup| sup == id));
         }
     }
     clear_resolved_quarantine_on_post_tool(g, inp);
@@ -288,6 +398,9 @@ pub(super) fn observe_post_tool_use(
 }
 
 pub(super) fn clear_resolved_quarantine_on_post_tool(g: &mut Global, inp: &Input) {
+    if response_has_mcp_error(&inp.tool_response) {
+        return;
+    }
     let leaf = tool_leaf(&inp.tool);
     if leaf == "curate" {
         let act = v_str(&inp.tool_input, &["action"]).unwrap_or("");
@@ -389,6 +502,10 @@ pub(super) fn observe_post_tool_failure(
         note_failure(g, inp, storage);
         let labile = crate::cognitive_kernel::note_post_edit_failure_for_anchors(storage.as_ref());
         for a in labile.into_iter().take(4) {
+            push_unique(
+                &mut g.session(&inp.session).ledger.labile_anchors,
+                &a.decision_id,
+            );
             lines.push(format!(
                 "Anchor Watch: `{}` failed after edit; anchored memory {} is now Labile (shunted in GhostCurrent). Re-verify or supersede with remember(supersedes=[\"<id>\"]).",
                 a.file_path, a.decision_id
@@ -399,6 +516,7 @@ pub(super) fn observe_post_tool_failure(
     let spiral_msg = {
         let s = g.session(&inp.session);
         s.ledger.tool_calls_this_turn = s.ledger.tool_calls_this_turn.saturating_add(1);
+        super::escalation::observe_external_failure(&mut s.ledger, inp);
         s.ledger.last_shell_exit_code = i32::try_from(
             inp.exit_code
                 .or_else(|| parse_exit(&inp.error))

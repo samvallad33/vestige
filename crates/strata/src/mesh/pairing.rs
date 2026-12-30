@@ -210,10 +210,10 @@ pub fn test_confirm() -> bool {
 
 /// Peers recorded for `dir`.
 pub fn load_peers(dir: &std::path::Path) -> Vec<PeerRecord> {
-    std::fs::read(dir.join("mesh/peers.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    let Ok(bytes) = std::fs::read(dir.join("mesh/peers.json")) else {
+        return Vec::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default() // SILENT-OK: corrupt peer list falls back to empty peers
 }
 
 /// Replace the recorded peer list for `dir`.

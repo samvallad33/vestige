@@ -107,8 +107,19 @@ pub(super) fn resolve_openat_target(
     if norm_raw.is_empty() {
         return Err("openat_empty_path");
     }
-    if has_windows_drive_root(&norm_raw) && !has_windows_drive_root(root_trimmed) {
+    // Reject UNC network shares (`//server/share`) and Windows device paths (`//./`, `//?/`).
+    if norm_raw.starts_with("//") {
         return Err("openat_outside_workspace_root");
+    }
+    if has_windows_drive_root(&norm_raw) {
+        if !has_windows_drive_root(root_trimmed) {
+            return Err("openat_outside_workspace_root");
+        }
+        let raw_drive = norm_raw.as_bytes().first().map(u8::to_ascii_lowercase);
+        let root_drive = root_trimmed.as_bytes().first().map(u8::to_ascii_lowercase);
+        if raw_drive != root_drive {
+            return Err("openat_outside_workspace_root");
+        }
     }
 
     if (norm_raw.starts_with('/') || norm_raw.starts_with("~/") || norm_raw == "~")

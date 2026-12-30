@@ -406,19 +406,21 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
     let required_wh_slot = wh_slot_type_label(&inp.q.text);
     let oov_query_words: Vec<String> = {
         let mut oov = Vec::new();
-        for w in crate::retrieval::raw_tokens(&inp.q.text) {
-            if w.len() < 3 || !crate::retrieval::is_content(&w) {
-                continue;
-            }
-            let st_w = crate::retrieval::stem(&w);
-            let in_vocab = inp.ix.vocab.get(&w).is_some()
-                || inp
-                    .ix
-                    .vocab
-                    .get(&crate::retrieval::stem_term(&st_w))
-                    .is_some();
-            if !in_vocab && !oov.contains(&w) {
-                oov.push(w);
+        if virt_seeded == 0 {
+            for w in crate::retrieval::raw_tokens(&inp.q.text) {
+                if w.len() < 3 || !crate::retrieval::is_content(&w) {
+                    continue;
+                }
+                let st_w = crate::retrieval::stem(&w);
+                let in_vocab = inp.ix.vocab.get(&w).is_some()
+                    || inp
+                        .ix
+                        .vocab
+                        .get(&crate::retrieval::stem_term(&st_w))
+                        .is_some();
+                if !in_vocab && !oov.contains(&w) {
+                    oov.push(w);
+                }
             }
         }
         oov
@@ -553,7 +555,9 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
                 & !seed_mask)
                 .count_ones() as u64;
             if new_cov > 0 {
-                sink_g = sink_g.saturating_add((sink_g * new_cov) >> 2);
+                let bump = (((sink_g as u128).saturating_mul(new_cov as u128)) >> 2)
+                    .min(u64::MAX as u128) as u64;
+                sink_g = sink_g.saturating_add(bump);
             }
             if st.origin_sess != usize::MAX && tr.session != st.origin_sess {
                 sink_g = sink_g.saturating_add(sink_g >> 3);
@@ -882,6 +886,9 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
     let h0_opt = inp.final_turn_indices.first().copied();
     let has_wh_req = spec.has_wh_answer_class() || required_wh_slot.is_some();
     let h0_fails_sufficiency = h0_opt.map_or(true, |h0| {
+        let Some(h0_turn) = inp.ix.turns.get(h0) else {
+            return true;
+        };
         let h0_sup = turn_is_superseded(inp.ix, h0);
         let h0_cov = (inp.t_exact_mask.get(h0).copied().unwrap_or(0) & inp.q_group_mask)
             .count_ones() as usize;
@@ -892,8 +899,8 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
         let h0_wh_miss = has_wh_req && !turn_satisfies_wh_slot(h0);
         h0_sup
             || h0_neg
-            || inp.ix.turns[h0].is_pure_info_question
-            || inp.ix.turns[h0].is_backchannel
+            || h0_turn.is_pure_info_question
+            || h0_turn.is_backchannel
             || h0_cov == 0
             || !oov_query_words.is_empty()
             || (inp.q_group_cnt >= 2 && h0_cov < inp.q_group_cnt)

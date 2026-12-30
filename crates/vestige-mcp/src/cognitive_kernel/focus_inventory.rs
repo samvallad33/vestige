@@ -46,7 +46,9 @@ pub fn build_focusing_inventory(
             )
         });
 
-    let edge_index = storage.get_all_connections().ok().map(build_edge_index);
+    let edge_index = crate::strata_memory::all_raw_connections(storage)
+        .or_else(|| storage.get_all_connections().ok()) // SILENT-OK: falls back to per-node connection lookup when bulk read is unavailable
+        .map(build_edge_index);
 
     let mut fail_sig_counts: BTreeMap<String, u32> = BTreeMap::new();
     let mut latest_closed_fail_sig: BTreeMap<String, DateTime<Utc>> = BTreeMap::new();
@@ -132,15 +134,51 @@ pub fn build_focusing_inventory(
     });
 
     let scoped_query = scope.map(str::trim).filter(|s| !s.is_empty());
+    let mut external_live_partners = std::collections::BTreeSet::new();
+    if scoped_query.is_none() {
+        for (n, edges, _, _, _) in &live_nodes {
+            for e in edges {
+                if let Some(other) = edge_tension_partner(&n.id, e, &non_tangle_ids)
+                    && !retired.contains(other)
+                    && !closed_ids.contains(other)
+                    && !live_ids.contains(other)
+                    && !external_live_partners.contains(other)
+                    && matches!(storage.get_node(other), Ok(Some(_)))
+                {
+                    external_live_partners.insert(other.to_string());
+                }
+            }
+            if let Some(partners) = conflict_hold_partners.get(&n.id) {
+                for other in partners {
+                    if !retired.contains(other)
+                        && !closed_ids.contains(other)
+                        && !live_ids.contains(other)
+                        && !external_live_partners.contains(other.as_str())
+                        && matches!(storage.get_node(other), Ok(Some(_)))
+                    {
+                        external_live_partners.insert(other.clone());
+                    }
+                }
+            }
+            for t in &n.tags {
+                if let Some(other) = t.strip_prefix("conflict:")
+                    && !other.is_empty()
+                    && !retired.contains(other)
+                    && !closed_ids.contains(other)
+                    && !live_ids.contains(other)
+                    && !external_live_partners.contains(other)
+                    && matches!(storage.get_node(other), Ok(Some(_)))
+                {
+                    external_live_partners.insert(other.to_string());
+                }
+            }
+        }
+    }
     let is_partner_live = |self_id: &str, other: &str| -> bool {
         !retired.contains(other)
             && !closed_ids.contains(other)
             && !untangled_pairs.contains(&canonical_pair(self_id, other))
-            && if scoped_query.is_some() {
-                live_ids.contains(other)
-            } else {
-                live_ids.contains(other) || storage.get_node(other).ok().flatten().is_some()
-            }
+            && (live_ids.contains(other) || external_live_partners.contains(other))
     };
 
     live_nodes.sort_by(|a, b| {

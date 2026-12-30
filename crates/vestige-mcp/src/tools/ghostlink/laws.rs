@@ -348,7 +348,43 @@ pub(super) fn run_suite(repo_path: &Path, command: Option<&str>) -> ((u8, Vec<u8
                     .as_bytes(),
                 );
             }
-            (program, words.collect())
+            let rest: Vec<String> = words.collect();
+            let sub_ok = match prog_base {
+                "pytest" => true,
+                "cargo" | "npm" | "pnpm" | "yarn" | "forge" | "go" => {
+                    rest.first().map(String::as_str) == Some("test")
+                }
+                "npx" => matches!(
+                    (
+                        rest.first().map(String::as_str),
+                        rest.get(1).map(String::as_str)
+                    ),
+                    (Some("hardhat"), Some("test"))
+                        | (Some("vitest"), Some("run"))
+                        | (Some("jest"), _)
+                ),
+                _ => false,
+            };
+            if !sub_ok {
+                return fail(
+                    b"testCommand must invoke an allowlisted test subcommand (cargo/npm/pnpm/yarn/forge/go test, pytest, npx hardhat test, npx vitest run, npx jest)",
+                );
+            }
+            if rest.iter().any(|a| {
+                a.bytes()
+                    .any(|b| matches!(b, b'%' | b'^' | b'!' | b'(' | b')' | b'\0'))
+            }) || program
+                .bytes()
+                .any(|b| matches!(b, b'%' | b'^' | b'!' | b'(' | b')' | b'\0'))
+            {
+                return fail(b"testCommand contains disallowed shell metacharacters");
+            }
+            if !test_flags_allowed(prog_base, &rest) {
+                return fail(
+                    b"testCommand contains a disallowed flag outside the strict per-runner allowlist",
+                );
+            }
+            (program, rest)
         }
         None if repo_path.join("foundry.toml").is_file() => ("forge".into(), vec!["test".into()]),
         None if repo_path.join("hardhat.config.js").is_file()
@@ -386,9 +422,29 @@ pub(super) fn run_suite(repo_path: &Path, command: Option<&str>) -> ((u8, Vec<u8
     cmd_builder
         .args(&run_args)
         .current_dir(repo_path)
+        .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for key in [
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "TERM",
+        "SYSTEMROOT",
+        "WINDIR",
+        "PATHEXT",
+        "COMSPEC",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd_builder.env(key, val);
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -445,6 +501,10 @@ pub(super) fn run_suite(repo_path: &Path, command: Option<&str>) -> ((u8, Vec<u8
         }
     }
 }
+
+#[path = "allowlist.rs"]
+mod allowlist;
+use allowlist::test_flags_allowed;
 
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)

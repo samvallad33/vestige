@@ -18,6 +18,8 @@ mod coach;
 mod debts;
 #[path = "enforce/decide.rs"]
 mod decide;
+#[path = "enforce/escalation.rs"]
+mod escalation;
 #[path = "enforce/events.rs"]
 mod events;
 #[path = "enforce/failure.rs"]
@@ -150,6 +152,8 @@ mod tests {
             no_enforce: false,
             completed_tools: Vec::new(),
             command_unreadable: false,
+            strict_workflow_override: Some(true),
+            synthetic_probe: false,
         }
     }
 

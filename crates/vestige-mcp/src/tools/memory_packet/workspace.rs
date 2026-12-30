@@ -241,7 +241,9 @@ pub(super) fn tokenize_query_with_derivations(prompt: &str) -> HashSet<String> {
         if raw.len() >= 4 {
             let low = raw.to_ascii_lowercase();
             if !is_prefilter_stopword(&low) {
-                for rel in vestige_core::wordnet::derivational_relatives(&low, 4) {
+                for rel in vestige_core::wordnet::derivational_relatives_if_ready(&low, 4)
+                    .unwrap_or_default()
+                {
                     let s = stem(&rel);
                     if s.len() >= 3 && !is_prefilter_stopword(&s) {
                         extras.push(s);
@@ -380,6 +382,7 @@ pub(super) fn fast_bridges(
     by_tag: &HashMap<String, Vec<usize>>,
     seed_indexes: &[usize],
     limit: usize,
+    node_allowed: impl Fn(&KnowledgeNode) -> bool,
 ) -> Vec<lexical::TagBridge> {
     if limit == 0 || seed_indexes.is_empty() {
         return Vec::new();
@@ -405,7 +408,10 @@ pub(super) fn fast_bridges(
     for &tag in &start {
         if let Some(list) = by_tag.get(tag) {
             for &idx in list {
-                if !seed_set.contains(&idx) && direct_seen.insert(idx) {
+                if !seed_set.contains(&idx)
+                    && nodes.get(idx).is_some_and(&node_allowed)
+                    && direct_seen.insert(idx)
+                {
                     direct.push((idx, tag));
                     if direct.len() >= 64 {
                         break;
@@ -417,7 +423,7 @@ pub(super) fn fast_bridges(
     let mut found: Vec<lexical::TagBridge> = Vec::new();
     let mut found_seen: HashSet<usize> = HashSet::new();
     for (middle, shared) in direct {
-        let Some(mid_node) = nodes.get(middle) else {
+        let Some(mid_node) = nodes.get(middle).filter(|n| node_allowed(n)) else {
             continue;
         };
         for onward in &mid_node.tags {
@@ -426,12 +432,14 @@ pub(super) fn fast_bridges(
             }
             if let Some(fars) = by_tag.get(onward.as_str()) {
                 for &far in fars {
-                    if far == middle
-                        || seed_set.contains(&far)
+                    if far == middle || seed_set.contains(&far) {
+                        continue;
+                    }
+                    let Some(far_node) = nodes.get(far).filter(|n| node_allowed(n)) else {
+                        continue;
+                    };
+                    if far_node.tags.iter().any(|t| start.contains(t.as_str()))
                         || !found_seen.insert(far)
-                        || nodes
-                            .get(far)
-                            .is_some_and(|n| n.tags.iter().any(|t| start.contains(t.as_str())))
                     {
                         continue;
                     }

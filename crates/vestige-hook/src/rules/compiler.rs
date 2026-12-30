@@ -26,7 +26,10 @@ impl RuleCtx<'_> {
         summary: impl Into<String>,
         predicate: CompiledPredicate,
     ) -> CompiledRule {
-        let pred_json = serde_json::to_string(&predicate).unwrap_or_default();
+        let pred_json = match serde_json::to_string(&predicate) {
+            Ok(s) => s,
+            Err(_) => format!("{predicate:?}"),
+        };
         let mut h = Sha256::new();
         h.update(self.memory_id.as_bytes());
         h.update(b":");

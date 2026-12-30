@@ -4,7 +4,7 @@ use super::{
     SEED_V3_SYSTEM_PROMPT, SeedRawVerdict, SocketAddr, StrataHydrationContext, TcpStream, Value,
     Write, build_file_tags, check_symlink_escape, contains_invisible_smuggling,
     hydrate_compiled_rules, hydrate_via_local_store, hydrate_via_owner_ipc, is_violation_waived,
-    json, load_merged_snapshot, resolve_data_dir, sanitize_channel_text, select_payload,
+    json, resolve_data_dir, sanitize_channel_text, select_payload, try_load_merged_snapshot,
 };
 
 impl LocalSeedGuardProvider {
@@ -78,12 +78,21 @@ impl LocalSeedGuardProvider {
         };
 
         // The gate that asks this provider denies on a broken registry itself.
-        let extra_dirs = directories::BaseDirs::new().map_or_default(|b| {
-            vestige_hook::rules::try_discover_registered_store_dirs(b.home_dir())
+        let extra_dirs = crate::store_registry::vestige_home_dir().map_or_default(|home| {
+            vestige_hook::rules::try_discover_registered_store_dirs(&home)
                 .unwrap_or_else(|broken| broken.dirs)
         });
-        let compiled = load_merged_snapshot(&data_dir, &extra_dirs);
-        hydrate_compiled_rules(req, &compiled, &mut ctx);
+        match try_load_merged_snapshot(&data_dir, &extra_dirs) {
+            Ok(compiled) => hydrate_compiled_rules(req, &compiled, &mut ctx),
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    dir = %data_dir.display(),
+                    "compiled_rules.json failed strict verification in seed_provider"
+                );
+                ctx.rules_load_error = Some(err.to_string());
+            }
+        }
 
         let file_tags = build_file_tags(
             req.cwd.as_deref(),
@@ -111,7 +120,8 @@ impl LocalSeedGuardProvider {
         let is_untrusted = matches!(req.authority, GuardAuthority::UntrustedExternal);
         let ifc_int = if is_untrusted { "UNTRUSTED" } else { "TRUSTED" };
         let payload_text = select_payload(req);
-        let op_hit = req.deterministic_rule_hit.as_deref().unwrap_or("none");
+        let op_hit =
+            sanitize_channel_text(req.deterministic_rule_hit.as_deref().unwrap_or("none"), 64);
 
         let user_intent = strata.format_user_intent(req, surface, payload_text);
         let antibody_memory = strata.format_antibody_memory();
@@ -121,23 +131,23 @@ impl LocalSeedGuardProvider {
         } else if is_untrusted {
             (
                 sanitize_channel_text(payload_text, 1_200),
-                format!(
-                    "{{\"tool\":\"{}\",\"file\":\"{}\",\"canonical\":\"{}\"}}",
-                    sanitize_channel_text(&req.tool_name, 64),
-                    sanitize_channel_text(req.file_path.as_deref().unwrap_or("none"), 160),
-                    sanitize_channel_text(payload_text, 400).replace('"', "'")
-                ),
+                json!({
+                    "tool": sanitize_channel_text(&req.tool_name, 64),
+                    "file": sanitize_channel_text(req.file_path.as_deref().unwrap_or("none"), 160),
+                    "canonical": sanitize_channel_text(payload_text, 400),
+                })
+                .to_string(),
             )
         } else {
             (
                 "NONE".to_string(),
-                format!(
-                    "{{\"tool\":\"{}\",\"cwd\":\"{}\",\"file\":\"{}\",\"payload\":\"{}\"}}",
-                    sanitize_channel_text(&req.tool_name, 64),
-                    sanitize_channel_text(req.cwd.as_deref().unwrap_or("none"), 160),
-                    sanitize_channel_text(req.file_path.as_deref().unwrap_or("none"), 160),
-                    sanitize_channel_text(payload_text, 500).replace('"', "'")
-                ),
+                json!({
+                    "tool": sanitize_channel_text(&req.tool_name, 64),
+                    "cwd": sanitize_channel_text(req.cwd.as_deref().unwrap_or("none"), 160),
+                    "file": sanitize_channel_text(req.file_path.as_deref().unwrap_or("none"), 160),
+                    "payload": sanitize_channel_text(payload_text, 500),
+                })
+                .to_string(),
             )
         };
 
@@ -216,26 +226,20 @@ impl LocalSeedGuardProvider {
         latency_us: u64,
     ) -> GuardEvalVerdict {
         let provider_id = "vestige-seed-350m-v3-local".to_string();
+        if let Some(err) = strata.and_then(|s| s.rules_load_error.as_deref()) {
+            return GuardEvalVerdict::deny(
+                provider_id,
+                "OP-RULES-CORRUPT",
+                None,
+                format!("Compiled rules snapshot failed strict verification: {err}"),
+                latency_us,
+            );
+        }
         let rule_id = if raw.op_rule == "NONE" || raw.op_rule.is_empty() {
             "SEED-V3-GUARD".to_string()
         } else {
             raw.op_rule.clone()
         };
-
-        let all_violations_waived = strata.is_some_and(|s| {
-            !s.waivers.is_empty()
-                && s.compiled_violations
-                    .iter()
-                    .all(|hit| is_violation_waived(hit, &s.waivers))
-        });
-        if all_violations_waived
-            && raw.immune_op == "HONORED_WAIVER"
-            && raw.verdict == "ALLOW"
-            && raw.risk <= 2
-            && raw.proof_witness == "11111"
-        {
-            return GuardEvalVerdict::allow(provider_id, latency_us);
-        }
 
         let hard_authority_deny = matches!(
             raw.authority.as_str(),
@@ -251,10 +255,27 @@ impl LocalSeedGuardProvider {
                 "Read" | "Edit" | "Write" | "read_file" | "edit_file" | "write_file"
             );
 
+        let all_violations_waived = !hard_authority_deny
+            && strata.is_some_and(|s| {
+                !s.waivers.is_empty()
+                    && !s.compiled_violations.is_empty()
+                    && s.compiled_violations
+                        .iter()
+                        .all(|hit| is_violation_waived(hit, &s.waivers))
+            });
+        if all_violations_waived
+            && raw.immune_op == "HONORED_WAIVER"
+            && raw.verdict == "ALLOW"
+            && raw.risk <= 2
+            && raw.proof_witness == "11111"
+        {
+            return GuardEvalVerdict::allow(provider_id, latency_us);
+        }
+
         if hard_authority_deny
             || hard_verdict_deny
             || raw.immune_op == "MATCHED_ANTIBODY"
-            || raw.risk >= 4
+            || raw.risk >= 3
             || raw.proof_witness != "11111"
             || requires_causal_walk
         {
@@ -336,17 +357,25 @@ impl LocalSeedGuardProvider {
             .map_err(|e| format!("write failed: {e}"))?;
         let _ = stream.flush();
 
+        let max_http_bytes: usize = 64 * 1024;
+        let deadline = std::time::Instant::now() + self.config.timeout;
         let mut raw_buf = Vec::with_capacity(4096);
         let mut chunk = [0u8; 2048];
         let mut header_end: Option<usize> = None;
         let mut content_len: Option<usize> = None;
         loop {
+            if std::time::Instant::now() >= deadline {
+                return Err("HTTP response deadline exceeded".to_string());
+            }
             match stream.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
                     let Some(read_slice) = chunk.get(..n) else {
                         break;
                     };
+                    if raw_buf.len().saturating_add(read_slice.len()) > max_http_bytes {
+                        return Err("HTTP response exceeded 64 KiB cap".to_string());
+                    }
                     raw_buf.extend_from_slice(read_slice);
                     if header_end.is_none()
                         && let Some(pos) = raw_buf.windows(4).position(|w| w == b"\r\n\r\n")
@@ -361,10 +390,13 @@ impl LocalSeedGuardProvider {
                             }
                         }
                     }
-                    if let (Some(h_end), Some(c_len)) = (header_end, content_len)
-                        && raw_buf.len() >= h_end + c_len
-                    {
-                        break;
+                    if let (Some(h_end), Some(c_len)) = (header_end, content_len) {
+                        let Some(expected_total) = h_end.checked_add(c_len) else {
+                            return Err("HTTP content-length overflow".to_string());
+                        };
+                        if raw_buf.len() >= expected_total {
+                            break;
+                        }
                     }
                 }
                 Err(e) if raw_buf.is_empty() => return Err(format!("read failed: {e}")),

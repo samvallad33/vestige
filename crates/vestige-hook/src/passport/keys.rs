@@ -235,7 +235,10 @@ pub fn revoke_passport(data_dir: &Path, passport_id: &str) -> Result<bool, Strin
         let mut f = File::create(&tmp).map_err(|e| format!("create temp ledger failed: {e}"))?;
         f.write_all(&json)
             .map_err(|e| format!("write temp ledger failed: {e}"))?;
-        let _ = f.sync_all();
+        if let Err(e) = f.sync_all() {
+            let _ = fs::remove_file(&tmp); // SILENT-OK: best-effort tmp cleanup before returning sync error
+            return Err(format!("sync temp ledger failed: {e}"));
+        }
     }
     fs::rename(&tmp, &ledger_path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -270,9 +273,4 @@ pub fn try_is_passport_revoked(
         return res;
     }
     read_revoked_set_unlocked(data_dir).map(|s| s.contains(trimmed))
-}
-
-/// Checks the live revocation ledger under shared file lock; fails closed (`true`) on error.
-pub fn is_passport_revoked(data_dir: &Path, passport_id: &str) -> bool {
-    try_is_passport_revoked(data_dir, passport_id).unwrap_or(true)
 }

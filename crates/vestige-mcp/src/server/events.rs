@@ -314,9 +314,9 @@ pub(crate) fn static_instructions() -> String {
     static_instructions_for_surface(ToolSurface::Agent3Tool)
 }
 
-pub(crate) fn static_instructions_for_surface(_surface: ToolSurface) -> String {
+pub(crate) fn static_instructions_for_surface(surface: ToolSurface) -> String {
     let mode = std::env::var("VESTIGE_SYSTEM_PROMPT_MODE").unwrap_or_default();
-    let is_control_plane = false;
+    let is_control_plane = surface == ToolSurface::ControlPlane;
     let mut instructions = if mode.eq_ignore_ascii_case("full") {
         if is_control_plane {
             "Vestige is the Causal Proof Engine and the operating system for AI agents: zero vectors, \

@@ -159,6 +159,7 @@ fn run_hook_gate_raw(raw_stdin: &str) -> HookGateOutcome {
     let mut child = Command::new(&bin)
         .args(["gate", "--source", "self-test", "--no-receipt"])
         .env("NO_COLOR", "1")
+        .env("VESTIGE_STRICT", "1")
         .env_remove("VESTIGE_PASSPORT")
         .env_remove("VESTIGE_REQUIRE_PASSPORT")
         .stdin(Stdio::piped())

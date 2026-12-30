@@ -278,7 +278,11 @@ pub(super) fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Re
                 let is_abs = has_unsafe_rel_components(f)
                     || Path::new(f).is_absolute()
                     || f.as_bytes().get(1).copied() == Some(b':');
-                is_abs || !(f.contains('/') || token_is_source_file(f))
+                // A bare word that names a file in the repo is a path at its root.
+                is_abs
+                    || !(f.contains('/')
+                        || token_is_source_file(f)
+                        || valid_repo.is_some_and(|repo| file_exists_in_repo(repo, f)))
             })
             .map(String::as_str)
             .collect();
@@ -331,7 +335,7 @@ pub(super) fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Re
                     .to_string(),
             );
         } else {
-            let top_spans = extract_inline_file_spans(top_content);
+            let top_spans = extract_inline_file_spans(top_content, &normalized_files);
             check_spans_on_disk(&top_spans, "", &mut violations);
             let has_non_doc_file = normalized_files
                 .iter()
@@ -420,13 +424,49 @@ pub(super) fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Re
                 .and_then(Value::as_str)
                 .unwrap_or(top_node_type);
             let item_content = item.get("content").and_then(Value::as_str).unwrap_or("");
-            let item_spans = extract_inline_file_spans(item_content);
+            let item_files: Vec<String> = item
+                .get("files")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().replace('\\', "/"))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .filter(|v: &Vec<String>| !v.is_empty())
+                .unwrap_or_else(|| normalized_files.clone());
+            let item_spans = extract_inline_file_spans(item_content, &item_files);
             if item_spans.is_empty() {
                 violations.push(format!(
                     "{label}MISSING_LINE_ANCHORS: include exact `path/to/file.ext:line` code frames inside item `content`."
                 ));
             } else {
                 check_spans_on_disk(&item_spans, &label, &mut violations);
+                let has_non_doc_file = item_files
+                    .iter()
+                    .any(|f| !f.to_ascii_lowercase().ends_with(".md"));
+                if has_non_doc_file
+                    && item_spans
+                        .iter()
+                        .all(|(p, _, _)| p.to_ascii_lowercase().ends_with(".md"))
+                {
+                    violations.push(format!(
+                        "{label}DOC_ONLY_ANCHOR_REJECTED: `files` includes source/config files, so `content` must anchor at least one non-Markdown source/config `path:line`."
+                    ));
+                }
+                if !item_files.is_empty() {
+                    let missing_from_files: Vec<&str> = item_spans
+                        .iter()
+                        .map(|(p, _, _)| p.as_str())
+                        .filter(|anchor| !item_files.iter().any(|f| f == anchor))
+                        .collect();
+                    if !missing_from_files.is_empty() {
+                        violations.push(format!(
+                            "{label}MISSING_INLINE_FILES_IN_FILES_PARAM: content cites line frames in {missing_from_files:?} that are absent from `files=[...]` — list every cited file in `files`."
+                        ));
+                    }
+                }
             }
             let item_tags_ok = item
                 .get("tags")

@@ -152,8 +152,12 @@ pub fn record(
     if found.is_empty() {
         return;
     }
-    let Some(global) = global_for(storage) else {
-        return;
+    let global = match try_global_for(storage) {
+        Ok(g) => g,
+        Err(err) => {
+            tracing::warn!(error = %err, "reflex state unavailable");
+            return;
+        }
     };
     let Ok(mut g) = global.lock() else {
         return;

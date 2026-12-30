@@ -1,7 +1,12 @@
 # Vestige Referee-Lock Separation of Powers — Owner-Locked Referee Zone
-.github/workflows/** @samvallad33
-.github/CODEOWNERS @samvallad33
-Cargo.toml @samvallad33
+/.github/workflows/ @samvallad33
+/.github/CODEOWNERS @samvallad33
+/.github/fail-open-allowlist.toml @samvallad33
+/crates/vestige-contract-tests/ @samvallad33
+/crates/xtask/ @samvallad33
+/Cargo.toml @samvallad33
+/Cargo.lock @samvallad33
+/.cargo/config.toml @samvallad33
 deny.toml @samvallad33
 SKEPTIC_AUDIT.md @samvallad33
 crates/vestige-ast-audit/** @samvallad33

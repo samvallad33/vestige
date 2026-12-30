@@ -307,7 +307,8 @@ impl<'a> Writer<'a> {
 }
 
 fn verify_migrated(log: &StrataLog, anchor: [u8; 32]) -> Result<bool, MigrationError> {
-    let tail_ok = log.verify_tail().is_ok();
+    log.verify_log()
+        .map_err(|e| MigrationError::Strata(format!("log verification failed: {e}")))?;
     let snapshot = read_snapshot(log)?;
     let events = snapshot
         .reviews
@@ -318,7 +319,7 @@ fn verify_migrated(log: &StrataLog, anchor: [u8; 32]) -> Result<bool, MigrationE
             Ok((event.event_seq, blake3::hash(&bytes).into(), *event))
         })
         .collect::<Result<Vec<_>, MigrationError>>()?;
-    let replay_ok =
-        verify_with_head(&snapshot.checkpoints, Some(anchor), events.into_iter()).is_ok();
-    Ok(tail_ok && replay_ok)
+    verify_with_head(&snapshot.checkpoints, Some(anchor), events.into_iter())
+        .map_err(|e| MigrationError::Strata(format!("replay verification failed: {e}")))?;
+    Ok(true)
 }

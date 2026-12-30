@@ -4,7 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 
 use crate::error::StrataError;
 use crate::format::{
@@ -70,20 +70,27 @@ pub(super) fn check_trailer(
     );
     let signature =
         Signature::from_slice(&trailer.signature).map_err(|_| "malformed signature".to_string())?;
-    key.verify(&msg, &signature)
+    key.verify_strict(&msg, &signature)
         .map_err(|_| "signature invalid".to_string())
 }
 
 pub(super) fn frames_on_disk(dir: &Path, key: &VerifyingKey) -> Result<u64, StrataError> {
     let mut total = 0u64;
-    for (_, path) in list_segments_or_empty_if_missing(dir)? {
+    let mut expected_prev_hash = [0u8; 32];
+    for (seg_no, path) in list_segments_or_empty_if_missing(dir)? {
         let bytes = fs::read(path)?;
         let header = parse_header(&bytes)
             .ok_or_else(|| StrataError::Corrupt("replica segment header does not decode".into()))?;
+        if header.prev_segment_hash != expected_prev_hash {
+            return Err(StrataError::Corrupt(format!(
+                "replica segment {seg_no} prev_segment_hash chain mismatch"
+            )));
+        }
         let (stop, state) = scan_frames(&bytes, format::header_hash(&header));
         if let TailStop::Trailer { trailer, .. } = &stop {
             check_trailer(trailer, &state, &header, key)
                 .map_err(|reason| StrataError::Corrupt(format!("replica trailer: {reason}")))?;
+            expected_prev_hash = format::hash_slice(&bytes);
         }
         if matches!(stop, TailStop::Torn { .. }) {
             return Err(StrataError::Corrupt("replica segment is damaged".into()));
@@ -210,12 +217,33 @@ pub(super) fn pin_writer_key(dir: &Path, key: &VerifyingKey) -> Result<(), Strat
 }
 
 pub(super) fn durable_create(path: &Path, dir: &Path, bytes: &[u8]) -> Result<(), StrataError> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(bytes)?;
-    sync::sync_file(&file, SyncPurpose::Segment)?;
+    let base_name = path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or("replica");
+    let tmp_path = dir.join(format!("{base_name}.tmp.{}", std::process::id()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = opts.open(&tmp_path).and_then(|mut file| {
+        file.write_all(bytes)?;
+        sync::sync_file(&file, SyncPurpose::Segment)
+    });
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path); // SILENT-OK: best-effort temp cleanup before returning original error
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path); // SILENT-OK: best-effort temp cleanup before returning rename error
+        return Err(err.into());
+    }
     sync::sync_dir(dir)?;
     if fs::read(path)?.as_slice() != bytes {
-        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(path); // SILENT-OK: best-effort rollback unlink before returning Corrupt error
         return Err(StrataError::Corrupt(
             "replica write did not read back".into(),
         ));
@@ -230,20 +258,33 @@ pub(super) fn extend_file(path: &Path, offset: u64, bytes: &[u8]) -> Result<(), 
             "replica append offset is not the end of the segment".into(),
         ));
     }
-    file.write_all(bytes)?;
-    sync::sync_file(&file, SyncPurpose::Segment)?;
-    if let Some(parent) = path.parent() {
-        sync::sync_dir(parent)?;
+    let res: Result<(), StrataError> = (|| {
+        file.write_all(bytes)?;
+        sync::sync_file(&file, SyncPurpose::Segment)?;
+        if let Some(parent) = path.parent() {
+            sync::sync_dir(parent)?;
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        let mut got = vec![0u8; bytes.len()];
+        file.read_exact(&mut got)?;
+        if got != bytes {
+            return Err(StrataError::Corrupt(
+                "replica frame did not read back".into(),
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(orig_err) = res {
+        let rb_len = file.set_len(offset);
+        let rb_sync = sync::sync_file(&file, SyncPurpose::Segment);
+        if let Err(rb_err) = rb_len.and(rb_sync) {
+            return Err(StrataError::Corrupt(format!(
+                "{orig_err}; rollback truncate/sync failed: {rb_err}"
+            )));
+        }
+        return Err(orig_err);
     }
-    file.seek(SeekFrom::Start(offset))?;
-    let mut got = vec![0u8; bytes.len()];
-    file.read_exact(&mut got)?;
-    if got != bytes {
-        return Err(StrataError::Corrupt(
-            "replica frame did not read back".into(),
-        ));
-    }
-    Ok(())
+    res
 }
 
 pub(super) fn truncate_to(path: &Path, len: u64) -> Result<(), StrataError> {

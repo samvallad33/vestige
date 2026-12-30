@@ -185,8 +185,17 @@ pub(super) fn hydrate_kernel_state_locked(storage: &Storage, k: &mut KernelState
         } else {
             VoiceRole::Agent
         };
+        let repo_key = node
+            .tags
+            .iter()
+            .find_map(|t| t.strip_prefix("git-root:"))
+            .unwrap_or("");
         for decl in extract_typed_slots(&node.content, &node.tags, &n_scope) {
-            let reg_subj = format!("{}::{}", decl.scope, decl.subj);
+            let reg_subj = if repo_key.is_empty() {
+                format!("{}::{}", decl.scope, decl.subj)
+            } else {
+                format!("{}::{repo_key}::{}", decl.scope, decl.subj)
+            };
             let val_key = format!("{reg_subj}::{}", decl.attr);
             if let Some(prev_id) = k.slots.current(&reg_subj, &decl.attr).map(str::to_string)
                 && prev_id != node.id

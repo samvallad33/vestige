@@ -125,6 +125,8 @@ pub fn timestamp_ms(raw: &str) -> Result<i64, MigrationError> {
 
 /// Tolerantly parse a legacy JSON tag array; NULL or malformed input yields empty tags.
 pub fn parse_tags(raw: Option<&str>) -> Vec<String> {
-    raw.and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-        .unwrap_or_default()
+    let Some(s) = raw else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(s).unwrap_or_default() // SILENT-OK: legacy malformed JSON tags fall back to empty list
 }

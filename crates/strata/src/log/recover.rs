@@ -70,7 +70,11 @@ impl StrataLog {
                     if !holding_lock {
                         return Ok(OpenScanOutcome::NeedsLockedRecovery);
                     }
-                    let _ = fs::remove_file(path);
+                    if let Err(err) = fs::remove_file(path)
+                        && err.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(err.into());
+                    }
                     active = Some(ActiveSetup::New {
                         no: *no,
                         prev: prev_hash_expected,
@@ -200,8 +204,11 @@ impl StrataLog {
                     ));
                     prev_hash_expected = format::hash_slice(&bytes);
                     frames_total += st.frame_count;
+                    let next_no = no.checked_add(1).ok_or_else(|| {
+                        StrataError::Corrupt("segment number u32 overflow during recovery".into())
+                    })?;
                     active = Some(ActiveSetup::New {
-                        no: no + 1,
+                        no: next_no,
                         prev: prev_hash_expected,
                     });
                 }

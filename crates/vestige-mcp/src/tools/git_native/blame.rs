@@ -126,17 +126,28 @@ pub fn blame_lines_native(
     start_line: Option<u32>,
     end_line: Option<u32>,
 ) -> Result<Vec<NativeBlameCommit>, String> {
+    let clean_rev = rev_spec.trim();
+    if clean_rev.is_empty()
+        || clean_rev.starts_with('-')
+        || clean_rev
+            .bytes()
+            .any(|b| b == 0 || b == b'\n' || b == b'\r')
+    {
+        return Err(format!("invalid git blame revision spec: `{rev_spec}`"));
+    }
     let clean_root = canonical_repo_path(repo_root)?;
     let norm_path = unquote_git_c_path(rel_path).replace('\\', "/");
     let clean_rel = norm_path.strip_prefix("./").unwrap_or(&norm_path);
 
-    if let Ok(result) = blame_via_gix(&clean_root, rev_spec, clean_rel, start_line, end_line) {
+    #[cfg(feature = "git-gix")]
+    if let Ok(result) = blame_via_gix(&clean_root, clean_rev, clean_rel, start_line, end_line) {
         return Ok(result);
     }
 
-    blame_via_git_fallback(&clean_root, rev_spec, clean_rel, start_line, end_line)
+    blame_via_git_fallback(&clean_root, clean_rev, clean_rel, start_line, end_line)
 }
 
+#[cfg(feature = "git-gix")]
 pub(super) fn blame_via_gix(
     repo_root: &Path,
     rev_spec: &str,
@@ -213,6 +224,15 @@ pub(super) fn blame_via_git_fallback(
     start_line: Option<u32>,
     end_line: Option<u32>,
 ) -> Result<Vec<NativeBlameCommit>, String> {
+    let clean_rev = rev_spec.trim();
+    if clean_rev.is_empty()
+        || clean_rev.starts_with('-')
+        || clean_rev
+            .bytes()
+            .any(|b| b == 0 || b == b'\n' || b == b'\r')
+    {
+        return Err(format!("invalid git blame revision spec: `{rev_spec}`"));
+    }
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(repo_root)
@@ -222,7 +242,7 @@ pub(super) fn blame_via_git_fallback(
         let e = end_line.unwrap_or(s).max(s);
         cmd.args(["-L", &format!("{s},{e}")]);
     }
-    cmd.arg(rev_spec).arg("--").arg(rel_path);
+    cmd.arg(clean_rev).arg("--").arg(rel_path);
     cmd.stdin(Stdio::null());
 
     let output = cmd

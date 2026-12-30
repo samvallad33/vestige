@@ -6,10 +6,11 @@ case "$archive" in
   *.zip)
     if command -v unzip >/dev/null 2>&1; then
       members=$(unzip -Z1 "$archive")
-    elif command -v python3 >/dev/null 2>&1; then
-      members=$(python3 -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$archive")
+    elif command -v tar >/dev/null 2>&1; then
+      members=$(tar -tf "$archive")
     else
-      members=$(python -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$archive")
+      echo "neither unzip nor tar found to inspect $archive" >&2
+      exit 1
     fi
     if ! printf '%s\n' "$members" | tr -d '\r' | grep -qx 'vestige-upgrade.exe'; then
       echo "missing vestige-upgrade.exe in $archive" >&2

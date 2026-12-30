@@ -10,11 +10,9 @@ use parse::parse_manifest;
 
 const LOCAL_KERNEL_MANIFESTS: &[&str] = &[
     "crates/strata/Cargo.toml",
-    "crates/vestige-audio/Cargo.toml",
     "crates/vestige-core/Cargo.toml",
     "crates/vestige-hook/Cargo.toml",
     "crates/vestige-mcp/Cargo.toml",
-    "crates/vestige-observatory/Cargo.toml",
     "crates/vestige-telemetry/Cargo.toml",
 ];
 

@@ -65,6 +65,18 @@ impl TelemetryFrame {
         if frame.is_valid() { Some(frame) } else { None }
     }
 
+    #[inline]
+    #[must_use]
+    pub fn read_unaligned(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != TELEMETRY_FRAME_BYTES {
+            return None;
+        }
+        let Ok(frame) = bytemuck::try_pod_read_unaligned::<Self>(bytes) else {
+            return None;
+        };
+        if frame.is_valid() { Some(frame) } else { None }
+    }
+
     pub fn from_rsb_hydration(seq: u64, timestamp_us: u64, p: &RsbHydrationPayload) -> Self {
         let mut frame = Self::new(EventKind::RsbHydration, seq, timestamp_us);
         let src = bytemuck::bytes_of(p);

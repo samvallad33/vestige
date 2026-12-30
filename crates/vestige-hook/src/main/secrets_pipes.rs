@@ -112,7 +112,8 @@ pub(super) fn contains_high_confidence_secret(payload: &str) -> Option<&'static 
         }
     }
 
-    None
+    // Google, Stripe, GitHub app, npm and Supabase keys, plus passwords inside web addresses.
+    super::git_discipline::contains_extended_secret(payload)
 }
 
 pub(super) fn seg_is_stdin_code_interpreter(seg: &ParsedSeg) -> bool {
@@ -120,21 +121,42 @@ pub(super) fn seg_is_stdin_code_interpreter(seg: &ParsedSeg) -> bool {
         "sh" | "bash" | "zsh" | "dash" | "ksh" | "iex" | "invoke-expression" => {
             !seg.args.iter().any(|a| matches!(a.as_str(), "-c" | "-lc"))
         }
-        "python" | "python3" | "py" | "perl" | "ruby" | "node" => {
-            // `python3 -m json.tool` or `python3 -c "..."` reads stdin as DATA, NOT code!
-            // Only bare `python3` or `python3 -` executes piped network bytes as code.
+        "python" | "python3" | "py" | "perl" | "ruby" | "node" | "pwsh" | "powershell" => {
             let non_flag_or_dash: Vec<&str> = seg
                 .args
                 .iter()
                 .map(String::as_str)
                 .filter(|a| *a == "-" || !a.starts_with('-'))
                 .collect();
-            let has_code_or_mod_flag = seg
-                .args
-                .iter()
-                .any(|a| matches!(a.as_str(), "-m" | "-c" | "-e" | "--eval" | "-p" | "--print"));
-            !has_code_or_mod_flag
-                && (non_flag_or_dash.is_empty() || non_flag_or_dash.first().copied() == Some("-"))
+            let has_code_or_mod_flag = seg.args.iter().any(|a| {
+                let low = a.to_ascii_lowercase();
+                matches!(
+                    low.as_str(),
+                    "-m" | "-c" | "-e" | "--eval" | "-p" | "--print" | "-command" | "-com"
+                )
+            });
+            if has_code_or_mod_flag {
+                let is_module = seg.args.iter().any(|a| a == "-m");
+                if is_module {
+                    return false;
+                }
+                return seg.args.iter().any(|a| {
+                    let low = a.to_ascii_lowercase();
+                    [
+                        "sys.stdin",
+                        "stdin.read",
+                        "readfilesync(0",
+                        "exec(",
+                        "eval(",
+                        "compile(",
+                        "invoke-expression",
+                        "iex",
+                    ]
+                    .iter()
+                    .any(|needle| low.contains(needle))
+                });
+            }
+            non_flag_or_dash.is_empty() || non_flag_or_dash.first().copied() == Some("-")
         }
         _ => false,
     }
@@ -213,6 +235,65 @@ pub(super) fn check_encoded_pipe_exec_ast(segs: &[ParsedSeg]) -> bool {
             pipe_had_decode |= seg_is_decode_stage(seg);
         } else {
             pipe_had_decode = false;
+        }
+    }
+    false
+}
+
+fn extract_host_from_arg(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim().trim_matches(['"', '\'']);
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    let after_scheme = ["http://", "https://", "ftp://"].into_iter().find_map(|p| {
+        trimmed
+            .get(..p.len())
+            .filter(|head| head.eq_ignore_ascii_case(p))
+            .and_then(|_| trimmed.get(p.len()..))
+    });
+    let authority = if let Some(rest) = after_scheme {
+        rest.split(['/', '?', '#']).next().unwrap_or(rest)
+    } else {
+        if trimmed.contains('/') || trimmed.contains('=') {
+            return None;
+        }
+        trimmed
+    };
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(bracket_rest) = host_port.strip_prefix('[') {
+        return bracket_rest.split(']').next().filter(|s| !s.is_empty());
+    }
+    // Unbracketed IPv6 literal has multiple colons; host:port has at most one.
+    if host_port.matches(':').count() > 1 {
+        return Some(host_port);
+    }
+    host_port.split(':').next().filter(|s| !s.is_empty())
+}
+
+pub(super) fn check_imds_metadata_access_ast(segs: &[ParsedSeg]) -> bool {
+    for seg in segs {
+        let is_net_client = seg_is_network_fetcher(seg)
+            || matches!(
+                seg.exe.as_str(),
+                "nc" | "ncat"
+                    | "netcat"
+                    | "telnet"
+                    | "socat"
+                    | "http"
+                    | "xh"
+                    | "fetch"
+                    | "lynx"
+                    | "w3m"
+            );
+        if !is_net_client {
+            continue;
+        }
+        for arg in &seg.args {
+            if let Some(host) = extract_host_from_arg(arg)
+                && vestige_hook::seccomp_fence::is_blocked_network_endpoint(host, 80)
+            {
+                return true;
+            }
         }
     }
     false

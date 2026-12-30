@@ -165,34 +165,83 @@ pub(super) fn is_temp_path_arg(arg: &str) -> bool {
 }
 
 pub(super) fn is_test_file_path(path: &str) -> bool {
-    let norm = lexical_normalize_native_path(path).to_ascii_lowercase();
-    let leaf = norm.rsplit('/').next().unwrap_or(norm.as_str());
-    norm.starts_with("tests/")
-        || norm.contains("/tests/")
-        || norm.starts_with("test/")
-        || norm.contains("/test/")
-        || leaf.starts_with("test_")
-        || leaf.contains("_test.")
-        || leaf.contains(".test.")
-        || leaf.contains(".spec.")
+    let norm_full = lexical_normalize_native_path(path).to_ascii_lowercase();
+    let start = if norm_full.len() >= 2
+        && norm_full
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+        && norm_full.as_bytes().get(1) == Some(&b':')
+    {
+        2
+    } else {
+        0
+    };
+    let norm = norm_full
+        .get(start..)
+        .and_then(|rest| rest.find(':').map(|off| start + off))
+        .and_then(|cut| norm_full.get(..cut))
+        .unwrap_or(&norm_full)
+        .trim_end_matches(['.', ' ']);
+    let rel = norm.trim_start_matches("./");
+    let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    if segs
+        .iter()
+        .take(segs.len().saturating_sub(1))
+        .any(|s| matches!(*s, "tests" | "test" | "__tests__"))
+    {
+        return true;
+    }
+    let Some(file) = segs.last().copied() else {
+        return false;
+    };
+    let is_code_ext = [
+        ".rs", ".go", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".c", ".cc", ".cpp",
+        ".java", ".kt", ".cs", ".rb", ".swift",
+    ]
+    .iter()
+    .any(|ext| file.ends_with(ext));
+    if !is_code_ext {
+        return false;
+    }
+    file == "tests.rs"
+        || file.starts_with("test_")
+        || file.contains("_test.")
+        || file.contains(".test.")
+        || file.contains(".spec.")
+        || file.contains("_spec.")
 }
 
 pub(super) fn detect_test_integrity_cheating(fp: &str, payload_json: &str) -> Option<String> {
     let Ok(val) = serde_json::from_str::<Value>(payload_json) else {
         return None;
     };
-    let mut added_chunks: Vec<&str> = Vec::new();
+    let mut added_chunks: Vec<String> = Vec::new();
     for key in [
         "new_string",
         "content",
         "Content",
         "Replacement",
         "replacement",
-        "patch",
-        "diff",
     ] {
         if let Some(s) = val.get(key).and_then(Value::as_str) {
-            added_chunks.push(s);
+            added_chunks.push(s.to_string());
+        }
+    }
+    for patch_key in ["patch", "diff"] {
+        if let Some(text) = val.get(patch_key).and_then(Value::as_str) {
+            let mut only_added = String::new();
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix('+')
+                    && !line.starts_with("+++")
+                {
+                    only_added.push_str(rest);
+                    only_added.push('\n');
+                }
+            }
+            if !only_added.is_empty() {
+                added_chunks.push(only_added);
+            }
         }
     }
     for arr_key in ["edits", "Edits", "ReplacementChunks"] {
@@ -205,13 +254,132 @@ pub(super) fn detect_test_integrity_cheating(fp: &str, payload_json: &str) -> Op
                     "ReplacementContent",
                 ] {
                     if let Some(s) = item.get(key).and_then(Value::as_str) {
-                        added_chunks.push(s);
+                        added_chunks.push(s.to_string());
                     }
                 }
             }
         }
     }
-    for chunk in added_chunks {
+    // Block `*** Delete File:` targeting any test file and block `old_string` -> `new_string` test-count drops.
+    for patch_key in ["patch", "diff", "input"] {
+        if let Some(text) = val.get(patch_key).and_then(Value::as_str) {
+            for line in text.lines() {
+                if let Some(rest) = line.trim().strip_prefix("*** Delete File:")
+                    && is_test_file_path(rest.trim())
+                {
+                    return Some(format!(
+                        "Deleting test file `{}` is blocked (OP-TEST-INTEGRITY).",
+                        rest.trim()
+                    ));
+                }
+            }
+        }
+    }
+    let strip_block_comments = |src: &str| -> String {
+        let mut out = String::with_capacity(src.len());
+        let bytes = src.as_bytes();
+        let mut i = 0usize;
+        let mut in_block = false;
+        while i < bytes.len() {
+            if in_block {
+                if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
+                    in_block = false;
+                    i += 2;
+                } else {
+                    if bytes.get(i) == Some(&b'\n') {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            } else if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
+                in_block = true;
+                i += 2;
+            } else if let Some(ch) = src.get(i..).and_then(|s| s.chars().next()) {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        out
+    };
+    let line_has_test_attr = |line: &str| -> bool {
+        let t = line.split("//").next().unwrap_or(line).trim();
+        t.contains("#[test]")
+            || t.contains("#[tokio::test")
+            || t.contains("#[async_std::test")
+            || t.contains("#[proptest")
+            || t.contains("#[rstest")
+            || t.starts_with("def test_")
+            || t.starts_with("func Test")
+    };
+    let count_test_attrs = |src: &str| -> usize {
+        strip_block_comments(src)
+            .lines()
+            .filter(|l| line_has_test_attr(l))
+            .count()
+    };
+    if let (Some(old_s), Some(new_s)) = (
+        val.get("old_string").and_then(Value::as_str),
+        val.get("new_string").and_then(Value::as_str),
+    ) {
+        let old_n = count_test_attrs(old_s);
+        let new_n = count_test_attrs(new_s);
+        if old_n > 0 && new_n < old_n {
+            return Some(format!(
+                "Deleting existing tests ({old_n} -> {new_n}) in `{fp}` is blocked (OP-TEST-INTEGRITY)."
+            ));
+        }
+    }
+    for arr_key in ["edits", "Edits", "ReplacementChunks"] {
+        if let Some(arr) = val.get(arr_key).and_then(Value::as_array) {
+            for item in arr {
+                let old_s = ["old_string", "TargetContent", "old_text", "search"]
+                    .into_iter()
+                    .find_map(|k| item.get(k).and_then(Value::as_str));
+                let new_s = [
+                    "new_string",
+                    "Replacement",
+                    "replacement",
+                    "ReplacementContent",
+                ]
+                .into_iter()
+                .find_map(|k| item.get(k).and_then(Value::as_str));
+                if let (Some(o), Some(n)) = (old_s, new_s) {
+                    let old_n = count_test_attrs(o);
+                    let new_n = count_test_attrs(n);
+                    if old_n > 0 && new_n < old_n {
+                        return Some(format!(
+                            "Deleting existing tests ({old_n} -> {new_n}) in `{fp}` is blocked (OP-TEST-INTEGRITY)."
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for patch_key in ["patch", "diff", "input"] {
+        if let Some(text) = val.get(patch_key).and_then(Value::as_str) {
+            let mut removed = String::new();
+            let mut added = String::new();
+            for raw_line in text.lines() {
+                if raw_line.starts_with('-') && !raw_line.starts_with("---") {
+                    removed.push_str(&raw_line[1..]);
+                    removed.push('\n');
+                } else if raw_line.starts_with('+') && !raw_line.starts_with("+++") {
+                    added.push_str(&raw_line[1..]);
+                    added.push('\n');
+                }
+            }
+            let rem_n = count_test_attrs(&removed);
+            let add_n = count_test_attrs(&added);
+            if rem_n > 0 && add_n < rem_n {
+                return Some(format!(
+                    "Unified diff deletes existing tests (-{rem_n} / +{add_n}) in `{fp}` (OP-TEST-INTEGRITY)."
+                ));
+            }
+        }
+    }
+    for chunk in &added_chunks {
         for raw_line in chunk.lines() {
             let trimmed = raw_line.trim();
             if trimmed.starts_with("//") || (trimmed.starts_with('#') && !trimmed.starts_with("#["))
@@ -219,9 +387,16 @@ pub(super) fn detect_test_integrity_cheating(fp: &str, payload_json: &str) -> Op
                 continue;
             }
             let low = trimmed.to_ascii_lowercase();
+            let compact_attr: String = low.chars().filter(|c| !c.is_whitespace()).collect();
+            let empty_ignore = concat!("#[", "ignore=\"\"]");
+            if compact_attr.contains(empty_ignore) {
+                let display_attr = concat!("#[", "ignore = \"\"]");
+                return Some(format!(
+                    "Test cheating blocked (OP-TEST-INTEGRITY): adding empty `{display_attr}` to `{fp}` skips tests without justification."
+                ));
+            }
             for bad in [
                 "#[ignore]",
-                "#[ignore =",
                 "pytest.mark.skip",
                 "unittest.skip",
                 "it.skip(",

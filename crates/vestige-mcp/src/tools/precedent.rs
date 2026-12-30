@@ -129,6 +129,7 @@ fn parse_decision(v: Option<&str>) -> Result<Option<Vec<String>>, String> {
                 "STOP"
                     | "ALLOW"
                     | "SHADOW_STOP"
+                    | "AUDIT_STOP"
                     | "SHADOW_TASTE"
                     | "SHADOW_TASTE_MULTI"
                     | "PASS"
@@ -371,7 +372,9 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
         "selftest" => crate::tools::selftest::execute(storage, Some(raw)).await,
         "rules" => {
             crate::tools::reflex::ensure_compiled_rules_bootstrapped(storage.as_ref());
-            let snap = vestige_hook::rules::load_snapshot(storage.data_dir());
+            let snap = vestige_hook::rules::try_load_snapshot(storage.data_dir())
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default();
             Ok(json!({
                 "query": "rules",
                 "schema_version": snap.schema_version,
@@ -401,7 +404,9 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                 "tool_file_write" => vestige_hook::rules::RuleSurface::ToolFileWrite,
                 _ => vestige_hook::rules::RuleSurface::AllOutput,
             };
-            let snap = vestige_hook::rules::load_snapshot(storage.data_dir());
+            let snap = vestige_hook::rules::try_load_snapshot(storage.data_dir())
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default();
             let violations =
                 vestige_hook::rules::RuleEngine::new(&snap).evaluate_text(text, surface);
             Ok(json!({

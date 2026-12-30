@@ -95,31 +95,36 @@ fn carded_memory_ids(archive: &PortableArchive) -> Result<HashSet<String>, Migra
     Ok(ids)
 }
 
-pub(super) fn planned_fsrs_states(archive: &PortableArchive) -> u64 {
+pub(super) fn planned_fsrs_states(archive: &PortableArchive) -> Result<u64, MigrationError> {
     let Some(table) = source::table(archive, "knowledge_nodes") else {
-        return 0;
+        return Ok(0);
     };
-    let carded = carded_memory_ids(archive).unwrap_or_default();
-    (0..table.rows.len())
-        .filter(|&i| {
-            source::Row::new(table, i)
-                .text("id")
-                .is_ok_and(|id| !carded.contains(id))
-        })
-        .count() as u64
+    let carded = carded_memory_ids(archive)?;
+    let mut count = 0u64;
+    for i in 0..table.rows.len() {
+        let id = source::Row::new(table, i).text("id")?;
+        if !carded.contains(id) {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
-fn v3_decay(archive: &PortableArchive) -> f64 {
+fn v3_decay(archive: &PortableArchive) -> Result<f64, MigrationError> {
     let default = vestige_core::fsrs::DEFAULT_DECAY;
     let Some(table) = source::table(archive, "fsrs_config") else {
-        return default;
+        return Ok(default);
     };
-    (0..table.rows.len())
-        .map(|i| source::Row::new(table, i))
-        .find(|row| row.text("key").is_ok_and(|key| key == "w20"))
-        .and_then(|row| row.get("value").ok().and_then(portable_f64))
-        .filter(|w20| w20.is_finite() && *w20 > 0.0)
-        .unwrap_or(default)
+    for i in 0..table.rows.len() {
+        let row = source::Row::new(table, i);
+        if row.text("key")? == "w20" {
+            let value = row.get("value")?;
+            return Ok(portable_f64(value)
+                .filter(|w20| w20.is_finite() && *w20 > 0.0)
+                .unwrap_or(default));
+        }
+    }
+    Ok(default)
 }
 
 fn portable_f64(value: &PortableValue) -> Option<f64> {
@@ -130,33 +135,29 @@ fn portable_f64(value: &PortableValue) -> Option<f64> {
             reason = "integer coercion to f64 follows dynamic typing rules"
         )]
         PortableValue::Integer(v) => Some(*v as f64),
-        PortableValue::Text(text) => text.trim().parse().ok(),
+        PortableValue::Text(text) => text.trim().parse().ok(), // SILENT-OK: non-numeric SQLite text yields None
         PortableValue::Null | PortableValue::Blob(_) => None,
     }
 }
 
-fn fsrs_column(row: &source::Row<'_>, name: &str, default: f64) -> f64 {
+fn fsrs_column(row: &source::Row<'_>, name: &str, default: f64) -> Result<f64, MigrationError> {
     if !has_col(row, name) {
-        return default;
+        return Ok(default);
     }
-    row.get(name)
-        .ok()
-        .and_then(portable_f64)
+    let value = row.get(name)?;
+    Ok(portable_f64(value)
         .filter(|v| v.is_finite())
-        .unwrap_or(default)
+        .unwrap_or(default))
 }
 
-fn v3_phase(row: &source::Row<'_>) -> strata::kernel::fsrs::CardPhase {
+fn v3_phase(row: &source::Row<'_>) -> Result<strata::kernel::fsrs::CardPhase, MigrationError> {
     use strata::kernel::fsrs::CardPhase;
-    let state = opt_col_str(row, "learning_state")
-        .ok()
-        .flatten()
-        .unwrap_or("");
-    match state.trim().to_ascii_lowercase().as_str() {
+    let state = opt_col_str(row, "learning_state")?.unwrap_or("");
+    Ok(match state.trim().to_ascii_lowercase().as_str() {
         "review" => CardPhase::Review,
         "relearning" => CardPhase::Relearning,
         _ => CardPhase::Learning,
-    }
+    })
 }
 
 pub(super) fn extract_fsrs_states(
@@ -177,7 +178,7 @@ pub(super) fn extract_fsrs_states(
         )));
     }
     let carded = carded_memory_ids(archive)?;
-    let w20 = v3_decay(archive);
+    let w20 = v3_decay(archive)?;
     let import_clock_ms = chrono::Utc::now().timestamp_millis();
     let source_clock = node_records
         .iter()
@@ -198,21 +199,21 @@ pub(super) fn extract_fsrs_states(
         if carded.contains(&node.legacy_id) {
             continue;
         }
-        let stability = fsrs_column(&row, "stability", 1.0);
-        let difficulty = fsrs_column(&row, "difficulty", 5.0);
-        let sentiment = fsrs_column(&row, "sentiment_magnitude", 0.0);
+        let stability = fsrs_column(&row, "stability", 1.0)?;
+        let difficulty = fsrs_column(&row, "difficulty", 5.0)?;
+        let sentiment = fsrs_column(&row, "sentiment_magnitude", 0.0)?;
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             reason = "value is clamped to 0.0..=f64::from(u32::MAX) before narrowing to u32"
         )]
-        let reps = fsrs_column(&row, "reps", 0.0).clamp(0.0, f64::from(u32::MAX)) as u32;
+        let reps = fsrs_column(&row, "reps", 0.0)?.clamp(0.0, f64::from(u32::MAX)) as u32;
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             reason = "value is clamped to 0.0..=f64::from(reps) before narrowing to u32"
         )]
-        let lapses = fsrs_column(&row, "lapses", 0.0).clamp(0.0, f64::from(reps)) as u32;
+        let lapses = fsrs_column(&row, "lapses", 0.0)?.clamp(0.0, f64::from(reps)) as u32;
 
         let reviewed_at_ms = node.last_accessed_ms;
         let fitted_at_ms = source_clock.max(reviewed_at_ms.saturating_add(DAY_MS));
@@ -241,7 +242,7 @@ pub(super) fn extract_fsrs_states(
             difficulty_q: to_q32_32(difficulty.clamp(D_MIN, D_MAX)),
             review_count: reps,
             lapse_count: lapses,
-            phase: v3_phase(&row),
+            phase: v3_phase(&row)?,
             reviewed_at_ms,
             v3_retrievability_q: to_q32_32(v3_retrievability),
             v3_decay_q: to_q32_32(w20),

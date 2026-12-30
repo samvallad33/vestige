@@ -482,7 +482,17 @@ pub async fn get_observatory_why(
             .map(ToString::to_string);
 
         let compiled_rule = rule_code.as_deref().and_then(|code| {
-            let snap = vestige_hook::rules::load_snapshot(state.storage.data_dir());
+            let snap = match vestige_hook::rules::try_load_snapshot(state.storage.data_dir()) {
+                Ok(Some(s)) => s,
+                Ok(None) => return None,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed loading compiled rules snapshot for dashboard lookup"
+                    );
+                    return None;
+                }
+            };
             snap.rules
                 .into_iter()
                 .find(|r| r.rule_id.eq_ignore_ascii_case(code))

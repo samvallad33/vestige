@@ -199,7 +199,7 @@ pub(super) fn stage_borsh<T: BorshSerialize>(
         sync::sync_file(&f, SyncPurpose::Metadata)
     })();
     if staged.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&tmp); // SILENT-OK: best-effort tmp cleanup before returning staged error
     }
     staged
 }

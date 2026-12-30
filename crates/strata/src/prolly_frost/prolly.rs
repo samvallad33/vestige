@@ -101,7 +101,7 @@ impl ProllyTree {
             pages: BTreeMap::new(),
             snapshots: Vec::new(),
         };
-        let _ = tree.commit_snapshot();
+        tree.commit_snapshot();
         tree
     }
 
@@ -165,16 +165,18 @@ impl ProllyTree {
     /// Rolls the working state back to an earlier committed version in O(pages).
     pub fn rollback_to(&mut self, version: u64) -> Result<ProllySnapshot, ProllyFrostError> {
         let snap = usize::try_from(version)
-            .ok()
+            .ok() // SILENT-OK: None fails closed with SnapshotNotFound
             .and_then(|idx| self.snapshots.get(idx))
             .cloned()
             .ok_or(ProllyFrostError::SnapshotNotFound(version))?;
         let mut rebuilt = BTreeMap::new();
         for ph in &snap.page_hashes {
-            if let Some(page) = self.pages.get(ph) {
-                for (k, v) in &page.entries {
-                    rebuilt.insert(k.clone(), v.clone());
-                }
+            let page = self
+                .pages
+                .get(ph)
+                .ok_or(ProllyFrostError::MissingPage(*ph))?;
+            for (k, v) in &page.entries {
+                rebuilt.insert(k.clone(), v.clone());
             }
         }
         self.active_entries = rebuilt;
@@ -187,15 +189,17 @@ impl ProllyTree {
         version: u64,
     ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, ProllyFrostError> {
         let snap = usize::try_from(version)
-            .ok()
+            .ok() // SILENT-OK: None fails closed with SnapshotNotFound
             .and_then(|idx| self.snapshots.get(idx))
             .ok_or(ProllyFrostError::SnapshotNotFound(version))?;
         let mut out = BTreeMap::new();
         for ph in &snap.page_hashes {
-            if let Some(page) = self.pages.get(ph) {
-                for (k, v) in &page.entries {
-                    out.insert(k.clone(), v.clone());
-                }
+            let page = self
+                .pages
+                .get(ph)
+                .ok_or(ProllyFrostError::MissingPage(*ph))?;
+            for (k, v) in &page.entries {
+                out.insert(k.clone(), v.clone());
             }
         }
         Ok(out)

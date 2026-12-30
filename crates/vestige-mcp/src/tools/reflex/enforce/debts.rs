@@ -1,5 +1,9 @@
 use super::*;
 
+#[path = "debts/focus.rs"]
+mod focus;
+use focus::evaluate_stop_closure_gates;
+
 pub(super) fn debts(
     g: &mut Global,
     inp: &Input,
@@ -14,6 +18,18 @@ pub(super) fn debts(
             Vec::new()
         }
     };
+    if let Some(s) = (!inp.no_enforce)
+        .then(|| g.sessions.get(&inp.session))
+        .flatten()
+    {
+        if let Some(ref e) = s.ledger.storage_error_pending {
+            reasons.push(format!("Turn blocked [OP-STORAGE-ERR]: {e}"));
+        }
+        if !s.ledger.labile_anchors.is_empty() {
+            let ids = s.ledger.labile_anchors.join(", ");
+            reasons.push(format!("Turn blocked [OP-ANCHOR-LABILE]: {ids}"));
+        }
+    }
     if !inp.no_enforce && !inp.last_assistant_message.trim().is_empty() {
         ensure_compiled_rules_bootstrapped(storage.as_ref());
         match try_load_effective_rule_engine(storage.data_dir()) {
@@ -346,6 +362,12 @@ pub(super) fn debts(
         )
     };
     if !inp.no_enforce && matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
+        let cwd_root = if inp.cwd.trim().is_empty() {
+            ".".to_string()
+        } else {
+            find_git_root_for(&inp.cwd).unwrap_or_else(|| inp.cwd.clone())
+        };
+        let ledger_snap = g.session(&inp.session).ledger.clone();
         let unsaved: Vec<&str> = edited
             .iter()
             .map(String::as_str)
@@ -354,14 +376,55 @@ pub(super) fn debts(
                 let wid = vestige_hook::rules::waivers::short_waiver_id("edit", path);
                 !vestige_hook::rules::waivers::is_waived(&waivers, &[&wid, path])
             })
+            .filter(|path| {
+                let root = edited_roots
+                    .get(*path)
+                    .and_then(|rs| rs.first())
+                    .map_or(cwd_root.as_str(), String::as_str);
+                // Only exempt reverted/deleted files that were actually observed on disk
+                // (never drop simulated/synthetic PostToolUse edits lacking a snapshot).
+                let tracked_on_disk = ledger_snap
+                    .effect_snapshots
+                    .values()
+                    .any(|s| s.rel_path == *path);
+                if tracked_on_disk {
+                    if came_from_git(&ledger_snap, root, path) {
+                        return false;
+                    }
+                    let on_disk = Path::new(root).join(path).exists();
+                    if !on_disk && Path::new(root).join(".git").exists() {
+                        let has_head = std::process::Command::new("git")
+                            .args(["-C", root, "rev-parse", "--verify", "HEAD"])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .is_ok_and(|st| st.success()); // SILENT-OK: missing git HEAD skips created-then-deleted exemption
+                        if has_head {
+                            let in_head = std::process::Command::new("git")
+                                .args(["-C", root, "cat-file", "-e", &format!("HEAD:{path}")])
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status()
+                                .is_ok_and(|st| st.success()); // SILENT-OK: absent HEAD file proves untracked create-then-delete
+                            if !in_head {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            })
             .collect();
-        if !unsaved.is_empty() {
-            let wid = vestige_hook::rules::waivers::short_waiver_id("edit", &unsaved.join(","));
-            let cwd_root = if inp.cwd.trim().is_empty() {
-                ".".to_string()
-            } else {
-                find_git_root_for(&inp.cwd).unwrap_or_else(|| inp.cwd.clone())
-            };
+        let joined_wid = if unsaved.is_empty() {
+            String::new()
+        } else {
+            vestige_hook::rules::waivers::short_waiver_id("edit", &unsaved.join(","))
+        };
+        if !unsaved.is_empty() && !vestige_hook::rules::waivers::is_waived(&waivers, &[&joined_wid])
+        {
+            let wid = joined_wid;
             // One call per repo: `remember` checks the files against its `repo_path`.
             let mut by_root: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
             for path in &unsaved {
@@ -436,44 +499,20 @@ pub(super) fn debts(
         }
     }
     if matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
-        let retired_ids = storage.superseded_node_ids().unwrap_or_default();
-        let s = g.session(&inp.session);
-        if !s.ledger.quarantined_subagent_ids.is_empty() {
-            s.ledger.quarantined_subagent_ids.retain(|qid| {
-                if !is_memory_id(qid) {
-                    return true;
-                }
-                let retired_or_suppressed = retired_ids.contains(qid)
-                    || crate::strata_memory::read_store(storage.as_ref(), |st| {
-                        st.node_record(qid)
-                            .is_some_and(|rec| !rec.is_live() || rec.superseded_by.is_some())
-                    })
-                    .unwrap_or(false)
-                    || storage
-                        .get_node(qid)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|n| n.suppression_count > 0 || !n.is_currently_valid());
-                if retired_or_suppressed {
-                    return false;
-                }
-                !storage
-                    .get_connections_for_memory(qid)
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|e| {
-                        (e.source_id == *qid && e.link_type == "closed_by")
-                            || (e.target_id == *qid
-                                && matches!(e.link_type.as_str(), "closes" | "supersedes"))
-                    })
-            });
-            if s.ledger.quarantined_subagent_ids.is_empty() {
-                s.ledger.quarantined_subagent_error = None;
-            }
-        }
-        if let Some(quarantine_err) = s.ledger.quarantined_subagent_error.clone() {
-            reasons.push(quarantine_err);
-        }
+        focus::evaluate_quarantined_subagents(g, inp, storage, &mut reasons);
+    }
+    let mut gates = gates;
+    if matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
+        evaluate_stop_closure_gates(
+            g,
+            inp,
+            storage,
+            &waivers,
+            &edited,
+            &held,
+            &mut gates,
+            &mut reasons,
+        );
     }
     reasons.extend(crate::cognitive_kernel::audit_stop_output(
         storage.as_ref(),

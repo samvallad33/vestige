@@ -66,7 +66,7 @@ cargo check -p strata --no-default-features --locked
 echo "==> 6/9 Dynamic workspace test execution (Gates 3-10)"
 if cargo nextest --version >/dev/null 2>&1; then
   cargo nextest run --profile ci --workspace --all-targets --all-features
-  python3 ./scripts/check-nextest-junit.py target/nextest/ci/junit.xml
+  cargo run --locked -p vestige-ast-audit -- --check-junit target/nextest/ci/junit.xml
 else
   echo "INFO: cargo-nextest not installed; falling back to cargo test (install: cargo install cargo-nextest --locked)"
   cargo test --workspace --all-targets --all-features

@@ -17,13 +17,7 @@ export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 
-echo "==> 1/9 Checking 9-crate workspace topology & cargo fmt"
-EXPECTED_CRATES="strata vestige-ast-audit vestige-audio vestige-core vestige-hook vestige-mcp vestige-observatory vestige-telemetry vestige-wiring-audit"
-CRATES_LIST="$(find crates -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort | tr '\n' ' ' | sed 's/ *$//')"
-if [ "$CRATES_LIST" != "$EXPECTED_CRATES" ]; then
-  echo "ERROR: Expected strictly 9 crates ($EXPECTED_CRATES), found: $CRATES_LIST" >&2
-  exit 1
-fi
+echo "==> 1/9 Checking workspace topology & cargo fmt"
 cargo fmt --all -- --check
 
 echo "==> 2/9 Running Gate 1 (vestige-ast-audit) & Gate 2 (vestige-wiring-audit)"
@@ -40,8 +34,8 @@ bash "$ROOT_DIR/scripts/check-release-no-reqwest.sh"
 bash "$ROOT_DIR/scripts/check-no-private-cloud.sh"
 
 echo "==> 4/9 Checking Cargo & npm/extension manifest version parity"
-WORKSPACE_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
-python3 ./scripts/prepare-release.py check-version --version "$WORKSPACE_VER"
+WORKSPACE_VER="$(cargo run --locked -q -p xtask -- cargo-lock-version vestige-mcp)"
+cargo run --locked -p xtask -- check-version --version "$WORKSPACE_VER"
 
 echo "==> 5/9 Building default SQLite-free binaries & auditing zero SQLite symbols"
 cargo build --locked -p vestige-hook --bin vestige-hook
@@ -57,7 +51,7 @@ done
 echo "==> 6/9 Running dynamic workspace test suites across all crates & features"
 if cargo nextest --version >/dev/null 2>&1; then
   cargo nextest run --profile ci --workspace --all-targets --all-features
-  python3 ./scripts/check-nextest-junit.py target/nextest/ci/junit.xml
+  cargo run --locked -p vestige-ast-audit -- --check-junit target/nextest/ci/junit.xml
 else
   cargo test --workspace --all-targets --all-features
 fi
@@ -70,13 +64,7 @@ node ./scripts/ci-node-test.mjs --require-no-skips \
   packages/vestige-client/test/*.test.js \
   packages/vestige-mcp-npm/tests/*.test.js
 
-echo "==> 9/9 Running Python release & SDK contract suites"
-python3 -m unittest discover -s tests -p "test_*.py"
-PYTHONPATH="$ROOT_DIR/packages/vestige-client-py:$ROOT_DIR/packages/vestige-client-py/src:${PYTHONPATH:-}" \
-  python3 -m unittest discover -s packages/vestige-client-py/tests -p "test_*.py"
-if [ -d "$ROOT_DIR/integrations/python/tests" ]; then
-  PYTHONPATH="$ROOT_DIR/integrations/python/src:$ROOT_DIR/integrations/python:${PYTHONPATH:-}" \
-    python3 -m unittest discover -s integrations/python/tests -p "test_*.py"
-fi
+echo "==> 9/9 Running pure-Rust xtask release & no-reqwest suites"
+cargo test --locked -p xtask
 
 echo "FULL_WIRING_GATE_GREEN"

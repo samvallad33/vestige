@@ -1,8 +1,9 @@
+#[cfg(windows)]
+use super::OpenOptions;
 use super::{
     BufRead, BufReader, DETERMINISTIC_RULE_COUNT, GateStatusReport, GuardAuthority, GuardDecision,
-    GuardEvalRequest, OpenOptions, Path, Value, Write, active_seed_guard_provider,
-    evaluate_gate_request, fs, json, operator_home_dir, read_last_chain_digest_in_dir,
-    today_receipts_path,
+    GuardEvalRequest, Path, Value, Write, active_seed_guard_provider, evaluate_gate_request, fs,
+    json, operator_home_dir, read_last_chain_digest_in_dir, today_receipts_path,
 };
 
 pub fn run_self_test() -> (usize, usize) {
@@ -126,11 +127,14 @@ pub(super) fn query_daemon_tag_nodes_sync(
             "arguments": { "query": tag, "limit": 16 }
         }
     });
-    let exchange = |reader: &mut dyn BufRead,
-                    writer: &mut dyn Write|
-     -> Result<Vec<(String, String)>, String> {
+    let token_owned = token.to_string();
+    let expected_welcome_owned = expected_welcome;
+    let call_owned = call;
+    let exchange = move |reader: &mut dyn BufRead,
+                         writer: &mut dyn Write|
+          -> Result<Vec<(String, String)>, String> {
         writer
-            .write_all(format!("vestige-attach/1 {token}\n").as_bytes())
+            .write_all(format!("vestige-attach/1 {token_owned}\n").as_bytes())
             .map_err(|e| format!("write handshake: {e}"))?;
         writer
             .flush()
@@ -140,13 +144,13 @@ pub(super) fn query_daemon_tag_nodes_sync(
             .read_line(&mut line)
             .map_err(|e| format!("read welcome: {e}"))?;
         let trimmed = line.trim_end();
-        let ok_welcome =
-            trimmed == expected_welcome || trimmed.starts_with(&format!("{expected_welcome} "));
+        let ok_welcome = trimmed == expected_welcome_owned
+            || trimmed.starts_with(&format!("{expected_welcome_owned} "));
         if !ok_welcome {
             return Err(format!("unexpected welcome: {trimmed}"));
         }
         writer
-            .write_all(format!("{call}\n").as_bytes())
+            .write_all(format!("{call_owned}\n").as_bytes())
             .map_err(|e| format!("write recall call: {e}"))?;
         writer
             .flush()
@@ -164,9 +168,16 @@ pub(super) fn query_daemon_tag_nodes_sync(
             .pointer("/result/structuredContent")
             .cloned()
             .or_else(|| {
-                resp.pointer("/result/content/0/text")
-                    .and_then(Value::as_str)
-                    .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                let text = resp
+                    .pointer("/result/content/0/text")
+                    .and_then(Value::as_str)?;
+                match serde_json::from_str::<Value>(text) {
+                    Ok(v) => Some(v),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed parsing MCP content text JSON");
+                        None
+                    }
+                }
             })
             .ok_or_else(|| {
                 "missing structuredContent/text payload in recall response".to_string()
@@ -199,14 +210,34 @@ pub(super) fn query_daemon_tag_nodes_sync(
         let mut writer = stream;
         return exchange(&mut BufReader::new(cloned), &mut writer);
     }
+    #[cfg(windows)]
     if let Some(pipe_path) = addr_part.strip_prefix("pipe:") {
-        let mut pipe = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(pipe_path)
-            .map_err(|e| format!("open pipe {pipe_path}: {e}"))?;
+        let deadline = std::time::Instant::now() + timeout;
+        let pipe = loop {
+            match OpenOptions::new().read(true).write(true).open(pipe_path) {
+                Ok(f) => break f,
+                Err(e)
+                    if matches!(e.raw_os_error(), Some(2 | 231))
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => return Err(format!("open pipe {pipe_path}: {e}")),
+            }
+        };
         let cloned = pipe.try_clone().map_err(|e| format!("clone pipe: {e}"))?;
-        return exchange(&mut BufReader::new(cloned), &mut pipe);
+        let remaining = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .max(std::time::Duration::from_millis(20));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut pipe = pipe;
+            let res = exchange(&mut BufReader::new(cloned), &mut pipe);
+            let _ = tx.send(res); // SILENT-OK: receiver may have already timed out
+        });
+        return rx
+            .recv_timeout(remaining)
+            .map_err(|_| format!("pipe exchange timed out on {pipe_path}"))?;
     }
     let port = addr_part
         .parse::<u16>()

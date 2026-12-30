@@ -27,8 +27,11 @@ async fn suppress_memory_http_endpoint_evicts_compiled_mem_rules() {
         !compiled.is_empty(),
         "expected compiled MEM-RULE before suppression"
     );
+    let pre_snap = vestige_hook::rules::try_load_snapshot(storage.data_dir())
+        .expect("load pre-suppress snapshot")
+        .unwrap_or_default();
     assert!(
-        vestige_hook::rules::load_snapshot(storage.data_dir())
+        pre_snap
             .rules
             .iter()
             .any(|r| r.source_memory_id == rule_mem)
@@ -44,7 +47,9 @@ async fn suppress_memory_http_endpoint_evicts_compiled_mem_rules() {
     .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
 
-    let remaining = vestige_hook::rules::load_snapshot(storage.data_dir());
+    let remaining = vestige_hook::rules::try_load_snapshot(storage.data_dir())
+        .expect("load post-suppress snapshot")
+        .unwrap_or_default();
     assert!(
         remaining
             .rules

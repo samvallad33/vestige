@@ -142,6 +142,9 @@ pub(super) fn expand_cmd_var_indirection(segs: &[ParsedSeg], is_ps: bool) -> Vec
         let Some(head) = toks.first() else {
             continue;
         };
+        if toks.get(1).map(String::as_str) == Some("=") {
+            continue;
+        }
         let var_name = head
             .strip_prefix("${")
             .and_then(|s| s.strip_suffix('}'))

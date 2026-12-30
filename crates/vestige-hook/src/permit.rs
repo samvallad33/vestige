@@ -2,9 +2,137 @@
 //! consumes one verifies it here. A permit with no valid signature, or with no key to check it
 //! against, allows nothing.
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .fold(String::with_capacity(64), |mut out, b| {
+            let _ = write!(out, "{b:02x}"); // SILENT-OK: fmt::Write to String cannot fail
+            out
+        })
+}
+
+fn push_json_string(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32); // SILENT-OK: fmt::Write to String cannot fail
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn write_canonical_json(v: &Value, out: &mut String) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::String(s) => push_json_string(s, out),
+        Value::Array(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(x, out);
+            }
+            out.push(']');
+        }
+        Value::Object(o) => {
+            let mut keys: Vec<&String> = o.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (i, k) in keys.into_iter().enumerate() {
+                if let Some(child) = o.get(k) {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    push_json_string(k, out);
+                    out.push(':');
+                    write_canonical_json(child, out);
+                }
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn push_digest_field(hasher: &mut Sha256, field: &str) {
+    let len = u64::try_from(field.len()).unwrap_or(u64::MAX);
+    hasher.update(len.to_le_bytes());
+    hasher.update(field.as_bytes());
+}
+
+/// Shared v2 domain-separated 64-char SHA-256 action digest used by both `vestige-hook`
+/// and `vestige-mcp` so granted single-use permits match across crates.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "canonical v2 permit digest binds every action field"
+)]
+pub fn compute_action_digest_v2(
+    tool_name: &str,
+    cwd: Option<&str>,
+    command: Option<&str>,
+    file_path: Option<&str>,
+    extra_paths: &[String],
+    old_text: Option<&str>,
+    new_text: Option<&str>,
+    tool_input: &Value,
+) -> String {
+    let cwd_norm = cwd.unwrap_or("").replace('\\', "/");
+    let cmd = command.unwrap_or("");
+    let file_norm = file_path.unwrap_or("").replace('\\', "/");
+    let old_s = old_text.unwrap_or("");
+    let new_s = new_text.unwrap_or("");
+    let mut extras: Vec<String> = extra_paths
+        .iter()
+        .map(|p| p.replace('\\', "/"))
+        .filter(|p| p != &file_norm)
+        .collect();
+    extras.sort();
+    extras.dedup();
+    let mut input_text = String::new();
+    write_canonical_json(tool_input, &mut input_text);
+    let input_sha = sha256_hex(input_text.as_bytes());
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"vestige:permit-action-digest:v2\0");
+    push_digest_field(&mut hasher, tool_name);
+    push_digest_field(&mut hasher, &cwd_norm);
+    push_digest_field(&mut hasher, cmd);
+    push_digest_field(&mut hasher, &file_norm);
+    let extra_count = u64::try_from(extras.len()).unwrap_or(u64::MAX);
+    hasher.update(extra_count.to_le_bytes());
+    for ex in &extras {
+        push_digest_field(&mut hasher, ex);
+    }
+    push_digest_field(&mut hasher, old_s);
+    push_digest_field(&mut hasher, new_s);
+    push_digest_field(&mut hasher, &input_sha);
+
+    hasher
+        .finalize()
+        .iter()
+        .fold(String::with_capacity(64), |mut out, b| {
+            let _ = write!(out, "{b:02x}"); // SILENT-OK: fmt::Write to String cannot fail
+            out
+        })
+}
 
 /// File name of the 32-byte signing key, under the Operator home (or a store data dir).
 pub const KEY_FILE: &str = "permit.key";

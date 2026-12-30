@@ -6,6 +6,147 @@ use super::{
     today_receipts_path, try_consume_single_use_permit,
 };
 
+const MAX_PROXY_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+struct UniqueJsonValue;
+
+impl<'de> serde::de::DeserializeSeed<'de> for UniqueJsonValue {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct UniqueVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for UniqueVisitor {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+                Ok(Value::Bool(v))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+                Ok(Value::from(v))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+                Ok(Value::from(v))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Value, E>
+            where
+                E: serde::de::Error,
+            {
+                serde_json::Number::from_f64(v)
+                    .map(Value::Number)
+                    .ok_or_else(|| E::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+                Ok(Value::String(v.to_string()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Value, E> {
+                Ok(Value::String(v))
+            }
+
+            fn visit_unit<E>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut arr = Vec::new();
+                while let Some(elem) = seq.next_element_seed(UniqueJsonValue)? {
+                    arr.push(elem);
+                }
+                Ok(Value::Array(arr))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut obj = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if obj.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate JSON key rejected: `{key}`"
+                        )));
+                    }
+                    let val = map.next_value_seed(UniqueJsonValue)?;
+                    obj.insert(key, val);
+                }
+                Ok(Value::Object(obj))
+            }
+        }
+
+        deserializer.deserialize_any(UniqueVisitor)
+    }
+}
+
+fn parse_json_no_duplicate_keys(trimmed: &str) -> Result<Value, String> {
+    let mut de = serde_json::Deserializer::from_str(trimmed);
+    let val = serde::de::DeserializeSeed::deserialize(UniqueJsonValue, &mut de)
+        .map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(val)
+}
+
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut too_long = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() && !too_long {
+                return Ok(BoundedLine::Eof);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !too_long && let Some(take) = available.get(..=pos) {
+                if buf.len().saturating_add(take.len()) > max_bytes {
+                    too_long = true;
+                } else {
+                    buf.extend_from_slice(take);
+                }
+            }
+            reader.consume(pos + 1);
+            break;
+        }
+        let len = available.len();
+        if !too_long {
+            if buf.len().saturating_add(len) > max_bytes {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+    if too_long {
+        return Ok(BoundedLine::TooLong);
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(BoundedLine::Line(text))
+}
+
 /// Evaluate one JSON-RPC line inside the `vestige proxy` MCP stdio firewall.
 pub fn evaluate_proxy_jsonrpc_line(
     line: &str,
@@ -17,7 +158,23 @@ pub fn evaluate_proxy_jsonrpc_line(
     if trimmed.is_empty() {
         return (true, String::new());
     }
-    let msg: Value = match serde_json::from_str(trimmed) {
+    if trimmed.len() > MAX_PROXY_LINE_BYTES {
+        let reason = format!(
+            "OP-SIZE-LIMIT: rejected oversized JSON-RPC line ({} bytes > {MAX_PROXY_LINE_BYTES})",
+            trimmed.len()
+        );
+        tracing::error!("{reason}");
+        let resp = json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": {
+                "code": -32600,
+                "message": reason,
+            }
+        });
+        return (false, format!("{resp}\n"));
+    }
+    let msg: Value = match parse_json_no_duplicate_keys(trimmed) {
         Ok(v) => v,
         Err(err) => {
             let reason = format!("OP-PARSE-FAIL: rejected unparseable JSON-RPC line: {err}");
@@ -50,8 +207,24 @@ pub fn evaluate_proxy_jsonrpc_line(
         });
         return (false, format!("{resp}\n"));
     }
+    let canonical_line = match serde_json::to_string(&msg) {
+        Ok(s) => s,
+        Err(err) => {
+            let reason = format!("OP-PARSE-FAIL: failed to re-serialize JSON-RPC message: {err}");
+            tracing::error!("{reason}");
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32700,
+                    "message": reason,
+                }
+            });
+            return (false, format!("{resp}\n"));
+        }
+    };
     if msg.get("method").and_then(Value::as_str) != Some("tools/call") {
-        return (true, format!("{trimmed}\n"));
+        return (true, format!("{canonical_line}\n"));
     }
 
     let req_id = msg.get("id").cloned().unwrap_or(Value::Null);
@@ -160,7 +333,7 @@ pub fn evaluate_proxy_jsonrpc_line(
         return (false, format!("{resp}\n"));
     }
 
-    (true, format!("{trimmed}\n"))
+    (true, format!("{canonical_line}\n"))
 }
 
 pub(super) fn evaluate_proxy_data_dir_gates(
@@ -185,10 +358,21 @@ pub(super) fn evaluate_proxy_data_dir_gates(
                         }
                     };
                 let tool_low = req.tool_name.to_ascii_lowercase();
-                let is_mut = ["write", "edit", "replace", "patch", "remember", "curate"]
-                    .iter()
-                    .any(|k| tool_low.contains(k))
-                    || req.command.is_some();
+                let is_known_read = matches!(
+                    tool_low.as_str(),
+                    "read"
+                        | "read_file"
+                        | "view_file"
+                        | "glob"
+                        | "grep"
+                        | "ls"
+                        | "list_dir"
+                        | "recall"
+                        | "causal_walk"
+                        | "find_by_name"
+                        | "grep_search"
+                );
+                let is_mut = !is_known_read || req.command.is_some();
                 let now_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
@@ -199,7 +383,8 @@ pub(super) fn evaluate_proxy_data_dir_gates(
                     now_ms,
                     is_mutation: is_mut,
                 };
-                if let Err(code) = passport.verify_in_cwd(
+                if let Err(code) = passport.verify_with_revocation(
+                    data_dir,
                     &secret,
                     &cap_ctx,
                     req.cwd.as_deref().map(Path::new),
@@ -318,21 +503,50 @@ pub fn run_mcp_stdio_proxy(
     let out_mutex: Arc<Mutex<std::io::Stdout>> = Arc::new(Mutex::new(std::io::stdout()));
     let out_relay = Arc::clone(&out_mutex);
     let relay_handle = std::thread::spawn(move || {
-        for line in BufReader::new(child_stdout).lines() {
-            let Ok(text) = line else {
-                break;
-            };
-            let mut guard = out_relay.lock().unwrap_or_else(PoisonError::into_inner);
-            if writeln!(guard, "{text}").is_err() || guard.flush().is_err() {
-                break;
+        let mut reader = BufReader::new(child_stdout);
+        loop {
+            match read_bounded_line(&mut reader, MAX_PROXY_LINE_BYTES) {
+                Ok(BoundedLine::Line(text)) => {
+                    let mut guard = out_relay.lock().unwrap_or_else(PoisonError::into_inner); // SILENT-OK: stdout mutex guards only serial line writes
+                    if guard.write_all(text.as_bytes()).is_err() || guard.flush().is_err() {
+                        break;
+                    }
+                }
+                Ok(BoundedLine::TooLong) => {
+                    tracing::error!(
+                        "OP-SIZE-LIMIT: downstream MCP stdout line exceeded {MAX_PROXY_LINE_BYTES} bytes; closing relay"
+                    );
+                    break;
+                }
+                Ok(BoundedLine::Eof) | Err(_) => break,
             }
         }
     });
 
     let stdin = std::io::stdin();
-    for line in BufReader::new(stdin.lock()).lines() {
-        let Ok(raw_line) = line else {
-            break;
+    let mut stdin_reader = BufReader::new(stdin.lock());
+    loop {
+        let raw_line = match read_bounded_line(&mut stdin_reader, MAX_PROXY_LINE_BYTES) {
+            Ok(BoundedLine::Line(s)) => s,
+            Ok(BoundedLine::TooLong) => {
+                let reason = format!(
+                    "OP-SIZE-LIMIT: rejected oversized JSON-RPC line (> {MAX_PROXY_LINE_BYTES} bytes)"
+                );
+                tracing::error!("{reason}");
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32600,
+                        "message": reason,
+                    }
+                });
+                let mut guard = out_mutex.lock().unwrap_or_else(PoisonError::into_inner); // SILENT-OK: stdout mutex guards only serial line writes
+                let _ = writeln!(guard, "{resp}"); // SILENT-OK: client stdout closed during error reply
+                let _ = guard.flush(); // SILENT-OK: client stdout closed during error reply
+                continue;
+            }
+            Ok(BoundedLine::Eof) | Err(_) => break,
         };
         if raw_line.trim().is_empty() {
             continue;

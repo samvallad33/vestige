@@ -24,6 +24,7 @@ mod append;
 mod commit;
 #[path = "log/files.rs"]
 mod files;
+pub(crate) use files::rename_with_windows_retry;
 #[path = "log/head.rs"]
 mod head;
 #[path = "log/recover.rs"]
@@ -299,7 +300,7 @@ impl StrataLog {
             && let Ok(_quick_lock) = DirLock::try_acquire(&dir, Duration::ZERO)
             && let Ok(sk) = load_or_create_key(&dir, seed.as_ref(), true)
         {
-            let _ = ensure_writer_pub_on_disk(&dir, &sk);
+            ensure_writer_pub_on_disk(&dir, &sk).map_err(StrataError::Io)?;
         }
 
         match Self::scan_and_build(&dir, seed, false)? {

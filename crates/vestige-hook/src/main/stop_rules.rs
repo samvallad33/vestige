@@ -27,7 +27,12 @@ pub(super) fn check_stop_compiled_rules_in(
     let snap = match loaded {
         Ok(s) => s,
         Err(err) => {
-            let _ = vestige_hook::rules::preserve_corrupt_snapshot_copy(data_dir);
+            if let Some(copy_path) = vestige_hook::rules::preserve_corrupt_snapshot_copy(data_dir) {
+                eprintln!(
+                    "vestige-hook: preserved corrupt rules snapshot at {}",
+                    copy_path.display()
+                );
+            }
             let reason = format!("Vestige Active Rule Gate [OP-RULES-CORRUPT]: {err}");
             return Some((
                 reason.clone(),
@@ -63,6 +68,11 @@ pub(super) fn check_stop_compiled_rules_in(
     if !engine.is_satisfiable() {
         return None;
     }
+    let raw_violations = engine.evaluate_stop_message(assistant_msg);
+    if raw_violations.is_empty() {
+        reset_stop_rule_blocks(data_dir, session_id);
+        return None;
+    }
     let waivers = match vestige_hook::rules::waivers::load_active_waivers(data_dir) {
         Ok(w) => w,
         Err(werr) => {
@@ -79,8 +89,7 @@ pub(super) fn check_stop_compiled_rules_in(
             ));
         }
     };
-    let violations: Vec<_> = engine
-        .evaluate_stop_message(assistant_msg)
+    let violations: Vec<_> = raw_violations
         .into_iter()
         .filter(|v| {
             !vestige_hook::rules::waivers::is_waived(&waivers, &[&v.rule_id, &v.source_memory_id])
@@ -96,10 +105,20 @@ pub(super) fn check_stop_compiled_rules_in(
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(0);
     let next_blocks = prev_blocks.saturating_add(1);
-    if let Some(parent) = counter_path.parent() {
-        let _ = fs::create_dir_all(parent);
+    if let Some(parent) = counter_path.parent()
+        && let Err(err) = fs::create_dir_all(parent)
+    {
+        eprintln!(
+            "vestige-hook: failed creating stop counter dir {}: {err}",
+            parent.display()
+        );
     }
-    let _ = fs::write(&counter_path, next_blocks.to_string());
+    if let Err(err) = fs::write(&counter_path, next_blocks.to_string()) {
+        eprintln!(
+            "vestige-hook: failed writing stop counter {}: {err}",
+            counter_path.display()
+        );
+    }
     let mut reason = format!(
         "Stop block #{next_blocks} | Open debts ({}):",
         violations.len()
@@ -158,8 +177,18 @@ pub(super) fn emit_dispatch_stop_block_with_sys(
     reason: &str,
     system_message: Option<&str>,
 ) {
-    let (code, mut stdout_json, stderr_msg) = format_dispatch_stop_block(rt_lower, reason);
-    if let (Some(sm), Some(Value::Object(map))) = (system_message, &mut stdout_json)
+    let combined_reason = if matches!(rt_lower, "antigravity" | "agy") {
+        system_message
+            .map(str::trim)
+            .filter(|sm| !sm.is_empty() && !reason.contains(sm))
+            .map_or_else(|| reason.to_string(), |sm| format!("{reason} [{sm}]"))
+    } else {
+        reason.to_string()
+    };
+    let (code, mut stdout_json, stderr_msg) =
+        format_dispatch_stop_block(rt_lower, &combined_reason);
+    if !matches!(rt_lower, "antigravity" | "agy")
+        && let (Some(sm), Some(Value::Object(map))) = (system_message, &mut stdout_json)
         && !sm.trim().is_empty()
     {
         map.insert("systemMessage".into(), json!(sm));
@@ -226,8 +255,15 @@ pub(super) fn spool_pending_post(data_dir: &Path, session_id: &str, params: &Val
     }
 }
 
-pub(super) fn replay_pending_post_spool(data_dir: &Path) -> Result<(), String> {
-    replay_pending_post_spool_with_timeout(data_dir, 2_500, 0)
+fn quarantine_poison_line(dir: &Path, src_name: &str, raw_line: &str, reason: &str) {
+    let qdir = dir.join("quarantine");
+    if fs::create_dir_all(&qdir).is_err() {
+        return;
+    }
+    let bad = qdir.join(format!("{src_name}.bad"));
+    if let Ok(mut fh) = fs::OpenOptions::new().create(true).append(true).open(&bad) {
+        let _ = writeln!(fh, "# reason: {reason}\n{raw_line}"); // SILENT-OK: best-effort poison-pill quarantine log
+    }
 }
 
 pub(super) fn replay_pending_post_spool_with_timeout(
@@ -247,7 +283,13 @@ pub(super) fn replay_pending_post_spool_with_timeout(
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
         .collect();
     files.sort();
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     for path in files {
+        let src_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("spool")
+            .to_string();
         let raw = fs::read_to_string(&path)
             .map_err(|e| format!("read `{}` failed: {e}", path.display()))?;
         let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -256,21 +298,33 @@ pub(super) fn replay_pending_post_spool_with_timeout(
             continue;
         }
         for (idx, line) in lines.iter().enumerate() {
-            let val: Value = serde_json::from_str(line).map_err(|e| {
-                format!(
-                    "invalid spooled PostToolUse entry in `{}`: {e}",
-                    path.display()
-                )
-            })?;
-            match try_daemon_reflex_detailed(data_dir, &val, timeout_ms, startup_retry_ms) {
+            let Ok(val) = serde_json::from_str::<Value>(line) else {
+                quarantine_poison_line(&dir, &src_name, line, "invalid_json");
+                continue;
+            };
+            let rem_ms = u64::try_from(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis(),
+            )
+            .unwrap_or(0);
+            if rem_ms == 0 {
+                let rem = lines.get(idx..).unwrap_or(&[]).join("\n");
+                if !rem.is_empty() {
+                    let _ = fs::write(&path, format!("{rem}\n")); // SILENT-OK: best-effort persist remaining spool lines before returning Err
+                }
+                return Err("spool replay budget exhausted; deferred remaining entries".into());
+            }
+            let per_call_retry = startup_retry_ms.min(rem_ms);
+            match try_daemon_reflex_detailed(data_dir, &val, rem_ms, per_call_retry) {
                 DaemonRpcResult::Ok(_) => {}
-                DaemonRpcResult::Timeout(msg)
-                | DaemonRpcResult::Unreachable(msg)
-                | DaemonRpcResult::ErrorReply(msg)
-                | DaemonRpcResult::BadReply(msg) => {
+                DaemonRpcResult::ErrorReply(msg) | DaemonRpcResult::BadReply(msg) => {
+                    quarantine_poison_line(&dir, &src_name, line, &msg);
+                }
+                DaemonRpcResult::Timeout(msg) | DaemonRpcResult::Unreachable(msg) => {
                     let rem = lines.get(idx..).unwrap_or(&[]).join("\n");
                     if !rem.is_empty() {
-                        let _ = fs::write(&path, format!("{rem}\n"));
+                        let _ = fs::write(&path, format!("{rem}\n")); // SILENT-OK: best-effort persist remaining spool lines before returning Err
                     }
                     return Err(format!(
                         "failed replaying offline PostToolUse spool ({msg}); refusing stale state"
@@ -325,20 +379,26 @@ pub(super) fn extract_reflex_rule_code(reason: &str) -> String {
 }
 
 pub(super) fn full_offline_rule_text(data_dir: &Path, mem_id: &str, fallback: &str) -> String {
-    vestige_hook::rules::load_offline_rules_context(data_dir)
-        .ok()
-        .and_then(|items| {
-            items
-                .into_iter()
-                .find(|item| item.id == mem_id)
-                .map(|item| {
-                    item.content
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                })
+    let items = match vestige_hook::rules::load_offline_rules_context(data_dir) {
+        Ok(items) => items,
+        Err(err) => {
+            eprintln!(
+                "vestige-hook: failed loading offline rules context {}: {err}",
+                data_dir.display()
+            );
+            return fallback.to_string();
+        }
+    };
+    items
+        .into_iter()
+        .find(|item| item.id == mem_id)
+        .map(|item| {
+            item.content
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | ")
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| fallback.to_string())
@@ -413,3 +473,7 @@ pub(super) fn format_dispatch_deny(
         ),
     }
 }
+
+#[path = "stop_rules/ablate.rs"]
+mod ablate;
+pub(crate) use ablate::{maybe_run_stop_ablate, record_ablate_post_tool_use_with_input};

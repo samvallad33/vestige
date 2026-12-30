@@ -6,13 +6,13 @@ pub(super) fn format_compact_memory_pointers(
 ) -> (Option<String>, Option<String>) {
     let cap = max_chars.min(9_000);
     let mut rule_items: Vec<vestige_hook::rules::OfflineRuleContextItem> = Vec::new();
-    let mut shown_rule_ids: HashSet<String> = HashSet::new();
+    let mut shown_rule_keys: HashSet<(String, String)> = HashSet::new();
     if let Some(rules_arr) = packet.get("rules").and_then(Value::as_array) {
         for r in rules_arr {
             if let Ok(item) =
                 serde_json::from_value::<vestige_hook::rules::OfflineRuleContextItem>(r.clone())
             {
-                shown_rule_ids.insert(item.id.clone());
+                shown_rule_keys.insert((item.id.clone(), item.content.clone()));
                 rule_items.push(item);
             }
         }
@@ -56,8 +56,9 @@ pub(super) fn format_compact_memory_pointers(
         if let Some(rows) = packet.get("memories").and_then(Value::as_array)
             && !rows.is_empty()
         {
-            let mut out =
-                String::from("Vestige memory pointers (call recall(handle='<id>') for full text):");
+            let mut out = String::from(
+                "REFLEX — Vestige memory pointers (call recall(handle='<id>') for full text):",
+            );
             let mut added = 0usize;
             for row in rows {
                 if added >= 3 {
@@ -66,10 +67,10 @@ pub(super) fn format_compact_memory_pointers(
                 let Some(id) = row.get("id").and_then(Value::as_str) else {
                     continue;
                 };
-                if shown_rule_ids.contains(id) {
+                let raw_text = row.get("content").and_then(Value::as_str).unwrap_or("");
+                if shown_rule_keys.contains(&(id.to_string(), raw_text.to_string())) {
                     continue;
                 }
-                let raw_text = row.get("content").and_then(Value::as_str).unwrap_or("");
                 let clean: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
                 if clean.is_empty() {
                     continue;
@@ -182,55 +183,119 @@ pub(super) fn render_offline_rules_fallback(
     data_dir: &Path,
     cwd: &str,
 ) -> (Option<String>, Option<String>) {
-    match vestige_hook::rules::load_offline_rules_context(data_dir) {
-        Ok(mut items) => {
-            if items.is_empty()
-                && !vestige_hook::rules::rules_context_path(data_dir).exists()
-                && let Ok(Some(snap)) = vestige_hook::rules::try_load_snapshot(data_dir)
-            {
-                items = snap
-                    .rules
-                    .into_iter()
-                    .map(|r| vestige_hook::rules::OfflineRuleContextItem {
-                        id: r.source_memory_id,
-                        node_type: "rule".to_string(),
-                        content: r.summary,
-                        enforced: true,
-                        tags: if r.explicit_owner {
-                            vec!["owner-directive".to_string()]
-                        } else {
-                            Vec::new()
-                        },
-                        repo_roots: Vec::new(),
-                    })
-                    .collect();
+    let mut dirs = vec![data_dir.to_path_buf()];
+    match resolve_extra_rule_dirs(data_dir) {
+        Ok(extra) => dirs.extend(extra),
+        Err(broken) => dirs.extend(broken.dirs),
+    }
+    let mut items: Vec<vestige_hook::rules::OfflineRuleContextItem> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut first_err: Option<String> = None;
+
+    for dir in dirs {
+        match vestige_hook::rules::load_offline_rules_context(&dir) {
+            Ok(mut dir_items) => {
+                if dir_items.is_empty()
+                    && !vestige_hook::rules::rules_context_path(&dir).exists()
+                    && let Ok(Some(snap)) = vestige_hook::rules::try_load_snapshot(&dir)
+                {
+                    dir_items = snap
+                        .rules
+                        .into_iter()
+                        .map(|r| vestige_hook::rules::OfflineRuleContextItem {
+                            id: r.source_memory_id,
+                            node_type: "rule".to_string(),
+                            content: r.summary,
+                            enforced: true,
+                            tags: if r.explicit_owner {
+                                vec!["owner-directive".to_string()]
+                            } else {
+                                Vec::new()
+                            },
+                            repo_roots: Vec::new(),
+                        })
+                        .collect();
+                }
+                for item in dir_items {
+                    if seen_ids.insert(item.id.clone()) {
+                        items.push(item);
+                    }
+                }
             }
-            let cwd_opt = (!cwd.trim().is_empty()).then_some(cwd);
-            let filtered: Vec<_> = items
-                .into_iter()
-                .filter(|it| vestige_hook::rules::offline_rule_matches_cwd(it, cwd_opt))
-                .collect();
-            let (block, omitted) = vestige_hook::rules::render_authoritative_rules_block(
-                &filtered,
-                "Vestige rules (in force, offline signed copy):",
-                9_000,
-            );
-            let ctx = (!block.is_empty()).then_some(block);
-            let mut sys = String::from(
-                "Vestige server is unreachable; loaded signed local rules copy (offline mode).",
-            );
-            if !omitted.is_empty() {
-                let _ = write!(sys, " Omitted rules (budget cap): {}.", omitted.join(", "));
-            }
-            (ctx, Some(sys))
+            Err(err) if dir == data_dir => first_err = Some(err),
+            Err(_) => {}
         }
-        Err(err) => (
+    }
+
+    if items.is_empty()
+        && let Some(err) = first_err
+    {
+        return (
             None,
             Some(format!(
                 "Vestige server is unreachable and offline signed rules copy failed verification ({err})."
             )),
-        ),
+        );
     }
+
+    let cwd_opt = (!cwd.trim().is_empty()).then_some(cwd);
+    let filtered: Vec<_> = items
+        .into_iter()
+        .filter(|it| vestige_hook::rules::offline_rule_matches_cwd(it, cwd_opt))
+        .collect();
+    let (block, omitted) = vestige_hook::rules::render_authoritative_rules_block(
+        &filtered,
+        "REFLEX — Vestige rules (in force, offline signed copy):",
+        9_000,
+    );
+    let ctx = (!block.is_empty()).then_some(block);
+    let mut sys = String::from(
+        "Vestige server is unreachable; loaded signed local rules copy across registered stores (offline mode).",
+    );
+    if !omitted.is_empty() {
+        let _ = write!(sys, " Omitted rules (budget cap): {}.", omitted.join(", ")); // SILENT-OK: fmt::Write to String cannot fail
+    }
+    (ctx, Some(sys))
+}
+
+pub(super) fn attach_system_message_for_dialect(
+    rt_lower: &str,
+    canonical_ev: &str,
+    out_val: Option<Value>,
+    sys_msg: Option<&str>,
+) -> Option<Value> {
+    let Some(sm) = sys_msg.map(str::trim).filter(|s| !s.is_empty()) else {
+        return out_val;
+    };
+    if matches!(rt_lower, "antigravity" | "agy") {
+        if matches!(
+            canonical_ev,
+            "PreToolUse"
+                | "PostToolUse"
+                | "PostToolUseFailure"
+                | "PostInvocation"
+                | "Stop"
+                | "SubagentStop"
+        ) {
+            return out_val;
+        }
+        return match out_val {
+            Some(Value::Object(mut map)) => {
+                if let Some(Value::Array(steps)) = map.get_mut("injectSteps") {
+                    steps.push(json!({ "systemMessage": { "systemMessage": sm } }));
+                    Some(Value::Object(map))
+                } else {
+                    Some(json!({
+                        "injectSteps": [{ "systemMessage": { "systemMessage": sm } }]
+                    }))
+                }
+            }
+            _ => Some(json!({
+                "injectSteps": [{ "systemMessage": { "systemMessage": sm } }]
+            })),
+        };
+    }
+    attach_system_message(out_val, sys_msg)
 }
 
 pub(super) fn attach_system_message(
@@ -263,6 +328,11 @@ pub(super) fn extract_prompt_text(parsed: &Value) -> &str {
             "text",
             "input",
             "/message/content",
+            "/preInvocation/prompt",
+            "/preInvocation/lastUserInput",
+            "/preInvocation/userPrompt",
+            "/preInvocation/user_prompt",
+            "/preInvocation/message/content",
         ],
     )
     .unwrap_or("")

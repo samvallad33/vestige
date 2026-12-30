@@ -152,14 +152,19 @@ impl io::Write for Blake3Writer {
 /// Chain hash of a frame: blake3 over its full wire encoding.
 pub fn frame_hash(frame: &Frame) -> [u8; 32] {
     let mut w = Blake3Writer(blake3::Hasher::new());
-    let _ = frame.serialize(&mut w);
+    if frame.serialize(&mut w).is_err() {
+        // Blake3Writer::write is infallible; mark hash invalid if violated.
+        w.0.update(b"\x00strata-frame-hash-write-err");
+    }
     w.0.finalize().into()
 }
 
 /// Chain hash of a segment header: blake3 over its wire encoding.
 pub fn header_hash(header: &SegmentHeader) -> [u8; 32] {
     let mut w = Blake3Writer(blake3::Hasher::new());
-    let _ = header.serialize(&mut w);
+    if header.serialize(&mut w).is_err() {
+        w.0.update(b"\x00strata-header-hash-write-err");
+    }
     w.0.finalize().into()
 }
 

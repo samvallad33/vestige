@@ -2,7 +2,7 @@ use super::{
     FrameRecord, HeadInfo, LogReport, StrataError, StrataLog, TailReport, TailStop, TrailerCheck,
     WriterState, check_active_segment_on_disk, cut_file_to, format, fs, halt_err,
     halted_for_writes, list_segments, parse_header, read_active_head_sig, read_head_state,
-    scan_frames, sync, validate_trailer, walk_segments,
+    scan_frames, scan_frames_with, sync, validate_trailer, walk_segments,
 };
 
 impl StrataLog {
@@ -58,25 +58,74 @@ impl StrataLog {
         let holding_lock = self.inner.has_outer_tx_lock();
         let result = {
             let files = self.inner.lock_files();
-            if let Some(sig) = read_active_head_sig(&self.inner.dir)?
-                && !sig.verify_strict(&self.inner.signing.verifying_key())
-            {
-                Err(halt_err(
-                    wm,
-                    sig.segment_no,
-                    0,
-                    "head.sig: Ed25519 signature does not match strata.key",
-                ))
-            } else {
-                walk_segments(
+            let frames_total = files.frames_total;
+            (|| {
+                let report = walk_segments(
                     &self.inner.dir,
                     &self.inner.signing,
-                    files.frames_total,
+                    frames_total,
                     wm,
                     holding_lock,
                     |_| {},
-                )
-            }
+                )?;
+                if let Some(sig) = read_active_head_sig(&self.inner.dir)? {
+                    let segs = list_segments(&self.inner.dir)?;
+                    let Some((active_no, active_path)) = segs.last() else {
+                        return Err(halt_err(
+                            wm,
+                            sig.segment_no,
+                            0,
+                            "head.sig: log has no segments",
+                        ));
+                    };
+                    let bytes = fs::read(active_path)?;
+                    let Some(header) = parse_header(&bytes) else {
+                        return Err(halt_err(
+                            wm,
+                            *active_no,
+                            0,
+                            "head.sig verify: active segment header unreadable",
+                        ));
+                    };
+                    let mut frame_hashes = Vec::new();
+                    let (_, st) =
+                        scan_frames_with(&bytes, format::header_hash(&header), |_, fh| {
+                            frame_hashes.push(fh);
+                        });
+                    let prev_sealed = if segs.len() >= 2
+                        && let Some((prev_no, prev_path)) = segs.get(segs.len() - 2)
+                    {
+                        let pbytes = fs::read(prev_path)?;
+                        if let Some(pheader) = parse_header(&pbytes) {
+                            let (_, pst) = scan_frames(&pbytes, format::header_hash(&pheader));
+                            Some((
+                                *prev_no,
+                                pheader.segment_id,
+                                pst.frame_count,
+                                format::merkle_root(&pst.leaves),
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Err(msg) = sig.verify_active_tail(
+                        &self.inner.signing.verifying_key(),
+                        *active_no,
+                        &header.segment_id,
+                        &format::header_hash(&header),
+                        report.frames,
+                        st.frame_count,
+                        &st.leaves,
+                        &frame_hashes,
+                        prev_sealed,
+                    ) {
+                        return Err(halt_err(wm, *active_no, 0, msg));
+                    }
+                }
+                Ok(report)
+            })()
         };
         if let Err(err) = &result {
             self.latch_halt(err);
@@ -109,7 +158,14 @@ impl StrataLog {
             (g.next_seq, g.last_acked_seq)
         };
         let f = self.inner.lock_files();
-        let disk_wm = read_head_state(&self.inner.dir).ok().flatten().unwrap_or(0);
+        let disk_wm = match read_head_state(&self.inner.dir) {
+            Ok(Some(v)) => v,
+            Ok(None) => 0,
+            Err(err) => {
+                self.latch_halt(&err);
+                0
+            }
+        };
         let effective_total = f.frames_total.max(disk_wm);
         HeadInfo {
             last_acked_seq: last_acked_seq.max(disk_wm),
@@ -147,7 +203,11 @@ impl StrataLog {
         let (stop, st) = scan_frames(&bytes, format::header_hash(&header));
         let disk_wm = read_head_state(&self.inner.dir)?.unwrap_or(0);
         let total = f.frames_total.max(disk_wm).max(st.frame_count);
-        let first_seq = total.saturating_sub(st.frame_count) + 1;
+        let first_seq = if st.frame_count == 0 {
+            total
+        } else {
+            total.saturating_sub(st.frame_count) + 1
+        };
         let last_seq = total;
         match stop {
             TailStop::Clean => Ok(TailReport {

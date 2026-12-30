@@ -6,10 +6,11 @@ members = [
     "crates/vestige-hook",
     "crates/vestige-mcp",
     "crates/vestige-telemetry",
-    "crates/vestige-audio",
-    "crates/vestige-observatory",
     "crates/vestige-ast-audit",
     "crates/vestige-wiring-audit",
+    "crates/vestige-ablate",
+    "crates/vestige-contract-tests",
+    "crates/xtask",
 ]
 default-members = [
     "crates/strata",
@@ -17,12 +18,10 @@ default-members = [
     "crates/vestige-hook",
     "crates/vestige-mcp",
     "crates/vestige-telemetry",
-    "crates/vestige-ast-audit",
-    "crates/vestige-wiring-audit",
 ]
 
 [workspace.package]
-version = "7.2.4"
+version = "7.3.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "AGPL-3.0-only"
@@ -31,7 +30,7 @@ authors = ["Sam Valladares"]
 
 [workspace.dependencies]
 # Share deps across workspace (surgical tokio features; zero `full` bloat)
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "io-std", "signal", "fs"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "io-std", "signal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2"
@@ -86,16 +85,44 @@ inherits = "release"
 debug = true
 strip = "none"
 
+[profile.ci-release]
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 16
+
 [profile.dev]
-opt-level = 1
-debug = "line-tables-only"
+opt-level = 0
+debug = "none"
 incremental = true
 
-[profile.dev.package."*"]
+# Optimize only tiny hot crypto/hash/matcher crates in dev/test instead of all 686 crates.
+[profile.dev.package.blake3]
+opt-level = 2
+[profile.dev.package.sha2]
+opt-level = 2
+[profile.dev.package.ed25519-dalek]
+opt-level = 2
+[profile.dev.package.fips204]
+opt-level = 2
+[profile.dev.package.lz4_flex]
+opt-level = 2
+[profile.dev.package.daachorse]
+opt-level = 2
+# Where ed25519 and fips204 spend their time.
+[profile.dev.package.curve25519-dalek]
+opt-level = 2
+[profile.dev.package.sha3]
+opt-level = 2
+[profile.dev.package.keccak]
 opt-level = 2
 
 [profile.dev.build-override]
-opt-level = 3
+opt-level = 0
+
+[profile.test]
+opt-level = 0
+debug = "none"
 
 # Local benchmarking only: fast to build, fast to run. `release` stays the shipping profile.
 [profile.bench-fast]

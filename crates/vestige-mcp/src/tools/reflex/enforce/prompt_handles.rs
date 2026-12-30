@@ -79,46 +79,105 @@ pub(super) fn is_token_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-fn strip_line_suffix(raw: &str) -> &str {
-    let without_hash = raw
-        .rsplit_once("#L")
-        .filter(|(_, tail)| {
-            !tail.is_empty()
-                && tail
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || c == '-' || c == 'L')
-        })
-        .map_or(raw, |(head, _)| head);
-    if let Some((head, tail)) = without_hash.rsplit_once(':')
-        && !head.is_empty()
-        && head.len() > 1
-        && tail.chars().all(|c| c.is_ascii_digit() || c == '-')
-        && !tail.is_empty()
-    {
-        head
-    } else {
-        without_hash
+fn is_bare_code_filename(tok: &str) -> bool {
+    let low = tok.to_ascii_lowercase();
+    if matches!(low.as_str(), "makefile" | "dockerfile" | "justfile") {
+        return true;
     }
+    let Some((stem, ext)) = low.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && matches!(
+            ext,
+            "rs" | "ts"
+                | "tsx"
+                | "js"
+                | "jsx"
+                | "mjs"
+                | "cjs"
+                | "py"
+                | "go"
+                | "java"
+                | "kt"
+                | "c"
+                | "h"
+                | "cpp"
+                | "hpp"
+                | "cs"
+                | "rb"
+                | "sql"
+                | "toml"
+                | "yaml"
+                | "yml"
+                | "json"
+                | "md"
+                | "ps1"
+                | "sh"
+                | "ftl"
+        )
 }
 
 pub(super) fn prompt_handles(prompt: &str) -> Vec<String> {
     let mut out = memory_handles(prompt);
+    for sha in commit_handles(prompt) {
+        push_unique(&mut out, &format!("commit:{sha}"));
+    }
     for token in prompt.split_whitespace() {
         let trimmed = token.trim_matches(|c: char| {
             matches!(
                 c,
-                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | ',' | '.' | ';'
+                '"' | '\''
+                    | '`'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | ','
+                    | '.'
+                    | ';'
+                    | '?'
+                    | '!'
+                    | '*'
             )
         });
         let trimmed = trimmed.trim_end_matches(':');
-        if (trimmed.contains('/') || trimmed.contains('\\'))
-            && !trimmed.contains("://")
-            && trimmed.len() <= 260
-        {
-            let normalized = strip_line_suffix(trimmed).replace('\\', "/");
-            if !normalized.is_empty() {
-                push_unique(&mut out, &normalized);
+        if trimmed.is_empty() || trimmed.len() > 260 || trimmed.contains("://") {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("file:") {
+            let norm = strip_file_line_col_suffix(rest).replace('\\', "/");
+            if !norm.is_empty() {
+                push_unique(&mut out, &format!("file:{norm}"));
             }
+            continue;
+        }
+        if trimmed.starts_with("symbol:") {
+            push_unique(&mut out, trimmed);
+            continue;
+        }
+        if trimmed.starts_with("OP-")
+            && trimmed.len() <= 48
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            push_unique(&mut out, &format!("op-rule-{trimmed}"));
+            continue;
+        }
+        let cleaned = strip_file_line_col_suffix(trimmed).replace('\\', "/");
+        if cleaned.is_empty() {
+            continue;
+        }
+        if cleaned.contains('/') || is_bare_code_filename(&cleaned) {
+            push_unique(&mut out, &cleaned);
         }
     }
     out.truncate(MAX_CITATIONS);

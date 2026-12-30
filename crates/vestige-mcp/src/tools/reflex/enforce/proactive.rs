@@ -6,7 +6,7 @@
 
 use super::*;
 
-const MAX_PROACTIVE_LINES: usize = 6;
+const MAX_PROACTIVE_LINES: usize = 3;
 const MAX_REJECTED_SHOWN: usize = 3;
 const MAX_INVARIANT_CHARS: usize = 220;
 const MAX_REJECTED_CHARS: usize = 140;
@@ -94,7 +94,7 @@ fn classify_node(
             let _ = write!(summary, " Rejected: {}.", rejected_alternatives.join("; ")); // SILENT-OK: fmt::Write for String is infallible
         }
         return Some((
-            0,
+            1,
             ProactiveInjection {
                 handle: display_handle.to_string(),
                 memory_id: node.id.clone(),
@@ -131,15 +131,32 @@ fn classify_node(
         return None;
     }
 
-    if direct_handle {
+    let is_standing_authority = node.node_type == "rule"
+        || node
+            .tags
+            .iter()
+            .any(|t| matches!(t.as_str(), "owner-directive" | "pinned"));
+    let is_lesson = node
+        .tags
+        .iter()
+        .any(|t| matches!(t.as_str(), "operator-stop" | "lesson" | "correction"));
+    if direct_handle || is_standing_authority || is_lesson {
         let snippet = compact_trim(&node.content, MAX_SNIPPET_CHARS);
+        let kind = if is_standing_authority {
+            "rule"
+        } else if direct_handle {
+            "handle"
+        } else {
+            "lesson"
+        };
+        let prio = if is_standing_authority { 0 } else { 2 };
         let summary = format!("Vestige Reflex: [{display_handle}] ({}) {snippet}", node.id);
         return Some((
-            2,
+            prio,
             ProactiveInjection {
                 handle: display_handle.to_string(),
                 memory_id: node.id.clone(),
-                kind: "handle".to_string(),
+                kind: kind.to_string(),
                 invariant: String::new(),
                 rejected_alternatives: Vec::new(),
                 summary,
@@ -149,25 +166,24 @@ fn classify_node(
     None
 }
 
-pub(super) fn proactive_handle_lines(
-    g: &mut Global,
-    inp: &Input,
-    storage: &Arc<Storage>,
-) -> Vec<String> {
-    let handles = prompt_handles(&inp.prompt);
-    if handles.is_empty() {
-        return Vec::new();
-    }
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared per-store proactive collector keeps multi-store fan-out allocation-free"
+)]
+fn collect_proactive_from_store(
+    storage: &Storage,
+    handles: &[String],
+    held: &HashSet<String>,
+    cwd: &str,
+    now_ts: i64,
+    seen_ids: &mut HashSet<String>,
+    candidates: &mut Vec<(u8, ProactiveInjection)>,
+    resolved_handles: &mut Vec<String>,
+) {
     let retired = storage.superseded_node_ids().unwrap_or_default(); // SILENT-OK: on error old lessons stay in force, which is stricter
-    let held = held_ids(g, &inp.session, &inp.agent);
-    let now_ts = Utc::now().timestamp();
-    let mut seen_ids = HashSet::new();
-    let mut candidates: Vec<(u8, ProactiveInjection)> = Vec::new();
-    let mut resolved_handles: Vec<String> = Vec::new();
-
     for raw in handles {
-        if is_direct_handle(&raw) {
-            let resolution = storage.resolve_handle(&raw);
+        if is_direct_handle(raw) {
+            let resolution = storage.resolve_handle(raw);
             for id in resolution.ids {
                 if retired.contains(&id) || held.contains(&id) || !seen_ids.insert(id.clone()) {
                     continue;
@@ -178,23 +194,27 @@ pub(super) fn proactive_handle_lines(
                 if node.suppression_count > 0 || !node.is_currently_valid() {
                     continue;
                 }
-                if let Some(entry) = classify_node(&node, &raw, true, now_ts) {
-                    push_unique(&mut resolved_handles, &raw);
+                if let Some(entry) = classify_node(&node, raw, true, now_ts) {
+                    push_unique(resolved_handles, raw);
                     candidates.push(entry);
                 }
             }
             continue;
         }
 
-        let file_cwd = target_repo_cwd(&raw, &inp.cwd);
-        let norm = normalize_repo_path(&raw, &file_cwd);
+        let raw_path = raw.strip_prefix("file:").unwrap_or(raw);
+        let file_cwd = target_repo_cwd(raw_path, cwd);
+        let norm = normalize_repo_path(raw_path, &file_cwd);
         let repo = RepoScope::new(&file_cwd);
         let mut lookups = Vec::new();
-        if raw.starts_with("file:") || raw.starts_with("symbol:") {
-            push_unique(&mut lookups, &raw);
+        if raw.starts_with("symbol:") || raw.starts_with("commit:") {
+            push_unique(&mut lookups, raw);
         } else if !norm.is_empty() {
             for anchor in anchor_paths(&norm) {
                 push_unique(&mut lookups, &format!("file:{anchor}"));
+            }
+            if raw.starts_with("file:") {
+                push_unique(&mut lookups, raw);
             }
         }
         for lookup in lookups {
@@ -213,11 +233,127 @@ pub(super) fn proactive_handle_lines(
                     continue;
                 }
                 if let Some(entry) = classify_node(&node, &lookup, false, now_ts) {
-                    push_unique(&mut resolved_handles, &lookup);
+                    push_unique(resolved_handles, &lookup);
                     candidates.push(entry);
                 }
             }
         }
+    }
+}
+
+pub(super) fn proactive_handle_lines(
+    g: &mut Global,
+    inp: &Input,
+    storage: &Arc<Storage>,
+) -> Vec<String> {
+    let handles = prompt_handles(&inp.prompt);
+    let held = held_ids(g, &inp.session, &inp.agent);
+    let now_ts = Utc::now().timestamp();
+    let mut seen_ids = HashSet::new();
+    let mut candidates: Vec<(u8, ProactiveInjection)> = Vec::new();
+    let mut resolved_handles: Vec<String> = Vec::new();
+
+    if !handles.is_empty() {
+        collect_proactive_from_store(
+            storage.as_ref(),
+            &handles,
+            &held,
+            &inp.cwd,
+            now_ts,
+            &mut seen_ids,
+            &mut candidates,
+            &mut resolved_handles,
+        );
+        for extra_dir in crate::store_registry::list_registered_store_dirs(storage.data_dir()) {
+            if let Ok(extra_store) = crate::strata_memory::open_cached(&extra_dir) {
+                collect_proactive_from_store(
+                    extra_store.as_ref(),
+                    &handles,
+                    &held,
+                    &inp.cwd,
+                    now_ts,
+                    &mut seen_ids,
+                    &mut candidates,
+                    &mut resolved_handles,
+                );
+            }
+        }
+    }
+
+    // Standing owner/hardware constraints: fire even when the prompt names no `file:` handle.
+    let retired = match storage.superseded_node_ids() {
+        Ok(set) => set,
+        Err(err) => {
+            tracing::warn!(error = %err, "proactive standing lookup failed loading superseded ids");
+            HashSet::new()
+        }
+    };
+    for standing_tag in ["owner-directive", "pinned"] {
+        for id in storage.resolve_handle(standing_tag).ids {
+            if retired.contains(&id) || held.contains(&id) || !seen_ids.insert(id.clone()) {
+                continue;
+            }
+            let Ok(Some(node)) = storage.get_node(&id) else {
+                continue;
+            };
+            if node.suppression_count > 0 || !node.is_currently_valid() {
+                continue;
+            }
+            if let Some(entry) = classify_node(&node, standing_tag, false, now_ts) {
+                candidates.push(entry);
+            }
+        }
+    }
+
+    // Proactive RSB surface: inject top RSB-boosted causes even without a `file:` handle.
+    let mut rsb_receipts = match storage.salience_receipts() {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(error = %err, "proactive RSB lookup failed loading salience receipts");
+            Vec::new()
+        }
+    };
+    rsb_receipts.sort_by_key(|r| {
+        std::cmp::Reverse(r.get("timestamp_ms").and_then(Value::as_i64).unwrap_or(0))
+    });
+    for r in rsb_receipts {
+        let (Some(new_q), Some(old_q)) = (
+            r.get("new_stability_q").and_then(Value::as_i64),
+            r.get("old_stability_q").and_then(Value::as_i64),
+        ) else {
+            continue;
+        };
+        if new_q <= old_q {
+            continue;
+        }
+        let Some(id) = r.get("memory_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if retired.contains(id) || held.contains(id) || !seen_ids.insert(id.to_string()) {
+            continue;
+        }
+        let Ok(Some(node)) = storage.get_node(id) else {
+            continue;
+        };
+        if node.suppression_count > 0 || !node.is_currently_valid() {
+            continue;
+        }
+        let snippet = compact_trim(&node.content, MAX_SNIPPET_CHARS);
+        let reason = compact_trim(r.get("reason").and_then(Value::as_str).unwrap_or(""), 120);
+        candidates.push((
+            0,
+            ProactiveInjection {
+                handle: "rsb-cause".to_string(),
+                memory_id: node.id.clone(),
+                kind: "rsb_boosted".to_string(),
+                invariant: snippet.clone(),
+                rejected_alternatives: Vec::new(),
+                summary: format!(
+                    "Vestige Reflex [RSB] ({}): {snippet} (boosted: {reason})",
+                    node.id
+                ),
+            },
+        ));
     }
 
     candidates.sort_by_key(|(prio, _)| *prio);
@@ -380,6 +516,8 @@ mod tests {
             no_enforce: false,
             completed_tools: Vec::new(),
             command_unreadable: false,
+            strict_workflow_override: None,
+            synthetic_probe: false,
         };
 
         let lines = proactive_handle_lines(&mut g, &inp, &storage);

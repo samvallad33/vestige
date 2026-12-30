@@ -241,7 +241,9 @@ pub(super) fn load_cached_snapshot(
     let entity_tags: Vec<String> = entity_surfaces.into_iter().map(|(raw, ..)| raw).collect();
     let person_tags: Vec<String> = person_surfaces.into_iter().map(|(raw, ..)| raw).collect();
 
-    let full_retrieval = (live_nodes.len() <= FULL_ENGINE_NODE_CAP).then(|| {
+    let wordnet_warm = vestige_core::wordnet::is_noun_table_ready()
+        && vestige_core::wordnet::is_full_lexicon_ready();
+    let full_retrieval = (wordnet_warm && live_nodes.len() <= FULL_ENGINE_NODE_CAP).then(|| {
         let all_idx: Vec<usize> = (0..live_nodes.len()).collect();
         Arc::new(build_retrieval_engine_subset(
             &live_nodes,
@@ -271,7 +273,8 @@ pub(super) fn load_cached_snapshot(
         standing_idx: Arc::new(standing_idx),
         full_retrieval,
     };
-    if stamp.0 > 0
+    if wordnet_warm
+        && stamp.0 > 0
         && let Ok(mut guard) = packet_cache().lock()
     {
         if guard.len() >= 16 {

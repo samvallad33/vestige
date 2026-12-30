@@ -131,8 +131,12 @@ pub(in crate::tools::reflex) struct TurnLedger {
     pub completed_tools: Vec<String>,
     #[serde(skip)]
     pub pending_steer_halt: Option<String>,
-    #[serde(skip)]
-    pub pending_context_omit_warning: Option<String>,
+    #[serde(default)]
+    pub omitted_rule_ids: Vec<String>,
+    #[serde(default)]
+    pub storage_error_pending: Option<String>,
+    #[serde(default)]
+    pub labile_anchors: Vec<String>,
     #[serde(default)]
     pub quarantined_subagent_error: Option<String>,
     #[serde(default)]
@@ -177,6 +181,28 @@ pub(in crate::tools::reflex) struct TurnLedger {
     pub last_proactive_injections: Vec<super::proactive::ProactiveInjection>,
     #[serde(default)]
     pub touched_repo_roots: Vec<String>,
+    #[serde(default)]
+    pub amnesia_guard: bool,
+    #[serde(default)]
+    pub contract_drift_files: Vec<String>,
+    #[serde(default)]
+    pub last_green_code_hash: String,
+    #[serde(default)]
+    pub last_green_test_hash: String,
+    #[serde(default)]
+    pub active_file_leases: BTreeMap<String, (String, i64)>,
+    #[serde(default)]
+    pub reads_without_walk_by_target: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub unwalked_reads_total: u32,
+    #[serde(skip)]
+    pub in_flight_reads: Vec<(String, String, i64)>,
+    #[serde(default)]
+    pub walked_targets: Vec<String>,
+    #[serde(default)]
+    pub external_fails_without_research: u32,
+    #[serde(default)]
+    pub last_external_fail_sig: String,
 }
 
 impl TurnLedger {
@@ -205,6 +231,12 @@ impl TurnLedger {
         self.require_causal_walk_this_turn = false;
         self.causal_walk_satisfied_this_turn = false;
         self.causal_walk_empty_this_turn = false;
+        self.reads_without_walk_by_target.clear();
+        self.unwalked_reads_total = 0;
+        self.in_flight_reads.clear();
+        self.external_fails_without_research = 0;
+        self.last_external_fail_sig.clear();
+        self.research_required_before_edit = false;
         if !self.researched.is_empty() {
             self.research_required_before_edit = false;
         }
@@ -230,22 +262,25 @@ impl TurnLedger {
         }
     }
 
-    /// Whether a memory naming `path` in `repo` pays its debt: every repo the path is owed in
-    /// must be that one. With no repo recorded the cwd stands in, as it does for a stored
-    /// memory. A call that names no repo pays nothing.
-    pub(super) fn repo_pays(&self, path: &str, repo: Option<&str>, cwd: &str) -> bool {
+    /// Whether a memory naming `path` in `repo` pays its debt: removes matching repos from
+    /// `edited_roots` and returns true only once every repo the path was edited in is paid.
+    /// With no repo recorded the cwd stands in. A call that names no repo pays nothing.
+    pub(super) fn pay_edit_root(&mut self, path: &str, repo: Option<&str>, cwd: &str) -> bool {
         let Some(repo) = repo else {
             return false;
         };
         let tag = [format!("git-root:{repo}")];
-        match self
-            .edited_roots
-            .get(path)
-            .filter(|roots| !roots.is_empty())
+        if let Some(roots) = self.edited_roots.get_mut(path)
+            && !roots.is_empty()
         {
-            Some(roots) => roots.iter().all(|root| RepoScope::new(root).matches(&tag)),
-            None => RepoScope::new(cwd).matches(&tag),
+            roots.retain(|root| !RepoScope::new(root).matches(&tag));
+            if roots.is_empty() {
+                self.edited_roots.remove(path);
+                return true;
+            }
+            return false;
         }
+        RepoScope::new(cwd).matches(&tag)
     }
 
     pub(super) fn reset_spiral_state(&mut self) {

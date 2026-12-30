@@ -148,7 +148,11 @@ impl ReplicaLog {
         })?;
         let before = bytes.len() as u64;
         if let Err(err) = extend_file(&path, before, &wire) {
-            let _ = truncate_to(&path, before);
+            if let Err(rb_err) = truncate_to(&path, before) {
+                return Err(StrataError::Corrupt(format!(
+                    "{err}; rollback truncate failed: {rb_err}"
+                )));
+            }
             return Err(err);
         }
         let seq = frames_on_disk(&self.dir, &self.verifying)?;
@@ -187,7 +191,11 @@ impl ReplicaLog {
         }
         let before = bytes.len() as u64;
         if let Err(err) = extend_file(&path, before, &wire) {
-            let _ = truncate_to(&path, before);
+            if let Err(rb_err) = truncate_to(&path, before) {
+                return Err(StrataError::Corrupt(format!(
+                    "{err}; rollback truncate failed: {rb_err}"
+                )));
+            }
             return Err(err);
         }
         Ok(())

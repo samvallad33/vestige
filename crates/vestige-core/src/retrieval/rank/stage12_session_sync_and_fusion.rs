@@ -1063,17 +1063,32 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         && smax > 0.0
     {
         // 1.30 in Q16.16: Session #1 dominance ratio protecting its 2nd turn in Top-5 coverage.
-        const NAMED_HEAD_DOM_Q16: u32 = 85_197;
+        const NAMED_HEAD_DOM_Q16: u128 = 85_197;
         // 0.38 in Q16.16: minimum Top-5 session score fraction of `smax` for Top-5 coverage seating (T64).
-        const NAMED_COV_FLOOR_Q16: u32 = 24_904;
-        const Q16_SCALE_F32: f32 = 65_536.0;
-        let head_dom_ratio = (NAMED_HEAD_DOM_Q16 as f32) / Q16_SCALE_F32;
-        let cov_floor_ratio = (NAMED_COV_FLOOR_Q16 as f32) / Q16_SCALE_F32;
+        const NAMED_COV_FLOOR_Q16: u128 = 24_904;
+        const Q16_SCALE_U128: u128 = 65_536;
+        let to_q16_u128 = |x: f32| -> u128 {
+            if x.is_finite() && x > 0.0 {
+                let scaled = f64::from(x) * 65_536.0;
+                if scaled >= u64::MAX as f64 {
+                    u64::MAX as u128
+                } else {
+                    scaled as u128
+                }
+            } else {
+                0
+            }
+        };
         let head_s = final_session_indices.first().copied();
         let head_dominant = final_session_indices.len() >= 2
-            && (s_score[final_session_indices[0]] + bridge_boost[final_session_indices[0]])
-                > head_dom_ratio
-                    * (s_score[final_session_indices[1]] + bridge_boost[final_session_indices[1]]);
+            && to_q16_u128(
+                s_score[final_session_indices[0]] + bridge_boost[final_session_indices[0]],
+            )
+            .saturating_mul(Q16_SCALE_U128)
+                > to_q16_u128(
+                    s_score[final_session_indices[1]] + bridge_boost[final_session_indices[1]],
+                )
+                .saturating_mul(NAMED_HEAD_DOM_Q16);
         let q_toks_t64 = raw_tokens(&q.text);
         let mut q_sp_t64: Vec<String> = Vec::new();
         for tr in ix.turns.iter().take(64) {
@@ -1105,8 +1120,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             hits <= 1 && !has_rare
         };
         for &si in final_session_indices.iter().take(5) {
+            if final_turn_indices.len() < 5 {
+                break;
+            }
             let si_sight = s_score[si] + bridge_boost[si];
-            if si_sight < cov_floor_ratio * smax {
+            if to_q16_u128(si_sight).saturating_mul(Q16_SCALE_U128)
+                < to_q16_u128(smax).saturating_mul(NAMED_COV_FLOOR_Q16)
+            {
                 continue;
             }
             if final_turn_indices[..5]
@@ -4788,6 +4808,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     {
         let mut seated_tail = 0usize;
         for sr in ctx.standing_rules.iter().take(2) {
+            if ctx.final_session_indices.len() < 5 || ctx.final_turn_indices.len() < 5 {
+                break;
+            }
             let Some(r_ti) = ctx.ix.turns.iter().position(|t| t.id == sr.id) else {
                 continue;
             };

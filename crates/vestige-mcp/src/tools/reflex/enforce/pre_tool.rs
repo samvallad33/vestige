@@ -1,5 +1,9 @@
 use super::*;
 
+#[path = "pre_tool/fence.rs"]
+mod fence;
+use fence::finalize_pre_tool_allowed;
+
 pub(super) fn pre_tool_decision(
     g: &mut Global,
     inp: &Input,
@@ -10,68 +14,14 @@ pub(super) fn pre_tool_decision(
     if pre_tool_security_gates(g, inp, storage, d) {
         return;
     }
-    if !inp.no_enforce && !inp.command.is_empty() {
-        let cmd_hash = super::super::command_hash(&inp.command);
-        let norm_cmd = normalize_command(&inp.command);
-        let now = Utc::now().timestamp();
-        if let Some(pos) =
-            find_valid_permit_pos(&g.p.permits, &inp.session, &norm_cmd, &cmd_hash, now)
-        {
-            if let Some(permit) = g.p.permits.get_mut(pos) {
-                permit.consumed = true;
-                permit.consumed_call.clone_from(&inp.call);
-                g.dirty = true;
-            }
-        } else if let Some(d16) = super::super::lookup(&g.p.commands, &cmd_hash).cloned()
-            && g.p.open.iter().any(|o| o.d16 == d16)
-        {
-            let node = super::super::lookup(&g.p.done, &d16)
-                .cloned()
-                .unwrap_or_default();
-            let (rule, ts) =
-                g.p.recent
-                    .iter()
-                    .find(|r| r.d16 == d16)
-                    .map(|r| (r.rule.clone(), r.ts.clone()))
-                    .or_else(|| {
-                        g.p.open
-                            .iter()
-                            .find(|o| o.d16 == d16)
-                            .map(|o| (o.rule.clone(), o.ts.clone()))
-                    })
-                    .unwrap_or_default();
-            let when = if rule.is_empty() {
-                String::new()
-            } else {
-                format!(" under {rule} at {}", super::super::hhmm(&ts))
-            };
-            d.deny_pre_tool(format!(
-                "Operator already stopped this exact command{when} (receipt {d16}, memory {node}). Call recall(handle=\"op-receipt-{d16}\") and take the safe path it named, or ask the owner for a one-time permit."
-            ));
-            return;
-        }
+    if fence::check_command_permit_or_repeat(g, inp, d) {
+        return;
     }
-    // Lease & SubagentPassport gates already ran in `pre_tool_security_gates`.
-    if !inp.no_enforce
-        && !inp.tool.trim().is_empty()
-        && !is_vestige_tool_name(&inp.tool)
-        && !is_non_code_ui_tool(&inp.tool)
-        && g.sessions.get(&inp.session).is_some_and(|s| {
-            s.ledger.require_causal_walk_this_turn && !s.ledger.causal_walk_satisfied_this_turn
-        })
-    {
-        let suggested = extract_all_candidate_paths(&inp.file, &inp.tool_input)
-            .into_iter()
-            .next()
-            .map(|p| normalize_repo_path(&p, &inp.cwd))
-            .filter(|p| !p.is_empty())
-            .map_or_else(|| "vst:focusing".to_string(), |p| format!("file:{p}"));
-        d.deny_pre_tool(format!(
-            "Vestige Causal-First Gate [OP-CAUSAL-FIRST]: this prompt reported a bug, regression, or failure. Call `causal_walk(action=\"walk\", from_handle=\"{suggested}\")` first before reading, searching, editing files, or running shell commands. `causal_walk` and `recall` remain open, and all tools unlock immediately once `causal_walk` succeeds."
-        ));
+    if fence::check_workflow_gates(g, inp, d) {
         return;
     }
     if !inp.no_enforce
+        && fence::strict_workflow_enabled(inp)
         && is_subagent_spawn_tool(&inp.tool)
         && let Some(limit) = resolve_owner_subagent_limit(storage.as_ref(), &inp.cwd)
     {
@@ -89,6 +39,111 @@ pub(super) fn pre_tool_decision(
     let is_mutating_edit_or_write = is_edit_tool(&inp.tool)
         || (pairing::is_shell(&inp.tool) && is_shell_command_mutating_write(&inp.command));
     if !inp.no_enforce
+        && is_mutating_edit_or_write
+        && let Some(s) = g.sessions.get(&inp.session)
+    {
+        if !s.ledger.omitted_rule_ids.is_empty() {
+            d.deny_pre_tool(format!(
+                "Vestige Rule Budget Gate [OP-OMITTED-RULES]: recall omitted rule IDs before mutating: {}",
+                s.ledger.omitted_rule_ids.join(", ")
+            ));
+            return;
+        }
+        if let Some(ref err) = s.ledger.storage_error_pending {
+            d.deny_pre_tool(format!("Vestige Storage Gate [OP-STORAGE-ERR]: {err}"));
+            return;
+        }
+    }
+    if let Some(reason) = fence::cmd_rule_deny_reason(g, inp, storage.as_ref()) {
+        d.deny_pre_tool(reason);
+        return;
+    }
+    if !inp.no_enforce
+        && fence::strict_workflow_enabled(inp)
+        && is_mutating_edit_or_write
+        && g.sessions
+            .get(&inp.session)
+            .is_some_and(|s| s.ledger.amnesia_guard)
+    {
+        d.deny_pre_tool(
+            "Vestige Amnesia Lock [OP-AMNESIA-LOCK]: context compacted this session. Call `recall` or `causal_walk` once to re-ground active constraints before editing files or running mutating shell commands.",
+        );
+        return;
+    }
+    if !inp.no_enforce && is_mutating_edit_or_write {
+        let now_sec = Utc::now().timestamp();
+        let cur_agent = inp.agent.trim();
+        let effective_agent = if cur_agent.is_empty() {
+            "main"
+        } else {
+            cur_agent
+        };
+        let held = held_ids(g, &inp.session, cur_agent);
+        let retired = storage.superseded_node_ids().unwrap_or_default(); // SILENT-OK: fail-safe keeps old incident nodes guarded
+        let mut candidate_paths = extract_all_candidate_paths(&inp.file, &inp.tool_input);
+        if pairing::is_shell(&inp.tool) {
+            let (shell_targets, _) =
+                extract_shell_write_candidates_fast(&inp.command, &inp.cwd, &[], None, None);
+            for t in shell_targets {
+                if !candidate_paths.iter().any(|p| p == &t) {
+                    candidate_paths.push(t);
+                }
+            }
+        }
+        let mut lease_paths: Vec<String> = Vec::new();
+        for raw_p in candidate_paths {
+            let eff_cwd = target_repo_cwd(&raw_p, &inp.cwd);
+            let norm = normalize_repo_path(&raw_p, &eff_cwd);
+            if norm.is_empty() {
+                continue;
+            }
+            // OP-LEASE-COLLISION: block concurrent distinct agents (including main) writing the same canonical file.
+            if let Some((owner, exp)) = g
+                .sessions
+                .get(&inp.session)
+                .and_then(|s| s.ledger.active_file_leases.get(&norm))
+                && owner != effective_agent
+                && !owner.is_empty()
+                && *exp > now_sec
+            {
+                d.deny_pre_tool(format!(
+                    "Vestige Lease Collision [OP-LEASE-COLLISION]: `{norm}` is currently leased by agent `{owner}` until epoch {exp}. Wait or release lease before editing."
+                ));
+                return;
+            }
+            // OP-INCIDENT-LOCK: require recalling active incident/postmortem nodes anchored to this file.
+            for anchor in anchor_paths(&norm) {
+                for id in storage.resolve_handle(&format!("file:{anchor}")).ids {
+                    if retired.contains(&id) || held.contains(&id) {
+                        continue;
+                    }
+                    if let Ok(Some(node)) = storage.get_node(&id)
+                        && node.suppression_count == 0
+                        && node.is_currently_valid()
+                        && node
+                            .tags
+                            .iter()
+                            .any(|t| matches!(t.as_str(), "incident" | "postmortem"))
+                    {
+                        d.deny_pre_tool(format!(
+                            "Vestige Incident Lock [OP-INCIDENT-LOCK]: `{norm}` has active incident/postmortem `{id}`. Call `recall(handle=\"{id}\")` before editing."
+                        ));
+                        return;
+                    }
+                }
+            }
+            lease_paths.push(norm);
+        }
+        // Grant leases only after every target passes both collision and incident checks.
+        for norm in lease_paths {
+            g.session(&inp.session)
+                .ledger
+                .active_file_leases
+                .insert(norm, (effective_agent.to_string(), now_sec + 300));
+        }
+    }
+    if fence::strict_workflow_enabled(inp)
+        && !inp.no_enforce
         && is_mutating_edit_or_write
         && g.sessions.get(&inp.session).is_some_and(|s| {
             s.ledger.research_required_before_edit && s.ledger.researched.is_empty()
@@ -268,7 +323,10 @@ pub(super) fn pre_tool_decision(
                 d.deny_pre_tool(why);
                 return;
             }
-            Err(_) => None,
+            Err(why) => {
+                tracing::warn!(reason = %why, "active_decision_why_cached failed while no_enforce is active");
+                None
+            }
         }
     } else {
         None
@@ -529,64 +587,5 @@ pub(super) fn pre_tool_decision(
             }
         }
     }
-    if !inp.no_enforce
-        && let Some(deny_reason) = {
-            let current_fail_key =
-                super::super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
-            anti_spiral_pre_tool_check(g, inp, &current_fail_key)
-        }
-    {
-        d.deny_pre_tool(deny_reason);
-        return;
-    }
-    // Snapshot all Decision-Why protected files right before an allowed call runs
-    // so PostToolUse / next PreToolUse / Stop can detect & revert opaque or background writes
-    // while preserving the user's own unsaved work that existed before this call.
-    if !inp.cwd.is_empty() && !is_vestige_tool_name(&inp.tool) {
-        let s = g.session(&inp.session);
-        if let Some(why) = capture_effect_snapshots(&mut s.ledger, storage.as_ref(), &inp.cwd)
-            && !inp.no_enforce
-        {
-            d.deny_pre_tool(why);
-            return;
-        }
-    }
-    if let Err(deny_reason) = coach_check_limits(inp) {
-        d.deny_pre_tool(deny_reason);
-        return;
-    }
-    let mut current_input = inp.tool_input.clone();
-    let mut rewritten = false;
-    let mut notes = Vec::new();
-    if let Some((coached, _)) = coach_rewrite_input(&inp.tool, &current_input) {
-        current_input = coached;
-        rewritten = true;
-    }
-    let mut swapped_inp = inp.clone();
-    swapped_inp.tool_input = current_input.clone();
-    if let Some((updated, swap_note)) = swap_replaced(&swapped_inp, storage) {
-        current_input = updated;
-        rewritten = true;
-        notes.push(swap_note);
-    }
-    if rewritten {
-        d.updated_input = Some(current_input);
-        d.rewrite_notes.extend(notes);
-    }
-    if !inp.no_enforce
-        && d.permission_decision.is_none()
-        && !d.halt_loop
-        && is_subagent_spawn_tool(&inp.tool)
-        && resolve_owner_subagent_limit(storage.as_ref(), &inp.cwd).is_some()
-    {
-        let s = g.session(&inp.session);
-        if inp.call.is_empty() {
-            s.ledger.subagents_spawned_this_turn =
-                s.ledger.subagents_spawned_this_turn.saturating_add(1);
-            s.ledger.pending_subagent_reservations =
-                s.ledger.pending_subagent_reservations.saturating_add(1);
-        } else {
-            push_unique(&mut s.ledger.spawned_subagent_ids, &inp.call);
-        }
-    }
+    finalize_pre_tool_allowed(g, inp, storage, d);
 }

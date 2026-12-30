@@ -26,8 +26,10 @@ pub(super) fn instruction_file_lines(
     let sup = match SupersessionIndex::load(storage) {
         Ok(idx) => idx,
         Err(err) => {
+            let msg = format!("failed to load supersession index ({err})");
+            g.session(&inp.session).ledger.storage_error_pending = Some(msg.clone());
             return vec![format!(
-                "Vestige ledger [OP-STORAGE-ERR]: failed to load supersession index ({err}); instruction handle check failed closed."
+                "Vestige ledger [OP-STORAGE-ERR]: {msg}; instruction handle check failed closed."
             )];
         }
     };
@@ -101,9 +103,9 @@ pub(super) fn subagent_lines(
     g: &mut Global,
     inp: &Input,
     storage: &Storage,
-) -> (Vec<String>, Option<String>) {
+) -> (Vec<String>, Vec<String>) {
     let mut out = Vec::new();
-    let mut omit_warn = None;
+    let mut omitted_ids = Vec::new();
     let cwd_opt = (!inp.cwd.is_empty()).then_some(inp.cwd.as_str());
     if let Some(rendered) = crate::rules_hook::render_authoritative_context(
         storage,
@@ -112,12 +114,7 @@ pub(super) fn subagent_lines(
         7_600,
     ) {
         out.push(rendered.text);
-        if !rendered.omitted_ids.is_empty() {
-            omit_warn = Some(format!(
-                "Vestige rule budget capped (7,600 chars): omitted rules [{}].",
-                rendered.omitted_ids.join(", ")
-            ));
-        }
+        omitted_ids = rendered.omitted_ids;
     }
     let rules: Vec<String> =
         g.p.rules
@@ -143,7 +140,7 @@ pub(super) fn subagent_lines(
             1_200,
         ));
     }
-    (out, omit_warn)
+    (out, omitted_ids)
 }
 
 pub(super) fn response_has_mcp_error(resp: &Value) -> bool {
@@ -228,7 +225,7 @@ pub(super) fn explicit_exit_zero_or_unknown(resp: &Value) -> Option<bool> {
     raw.map(|c| c == 0)
 }
 
-pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) {
+pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes) -> bool {
     let agent = inp.agent.clone();
     let s = g.session(&inp.session);
     let stopped_debt_agents = s.ledger.subagent_stopped_with_debt.clone();
@@ -324,6 +321,14 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
                     256,
                 );
                 push_unique(&mut s.ledger.gates, inp.command.trim());
+                s.ledger.contract_drift_files.clear();
+                if let Some(root) = find_git_root_for(&inp.cwd)
+                    && let Some(digests) =
+                        super::super::receipt_hash::compute_workspace_digests(Path::new(&root))
+                {
+                    s.ledger.last_green_code_hash = digests.semantic_code_hash;
+                    s.ledger.last_green_test_hash = digests.test_tree_hash;
+                }
             }
         }
         let (shell_write_targets, _) = super::super::shell_ast::extract_write_targets(&inp.command);
@@ -338,6 +343,10 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
                     s.ledger.turn_started_ms = Utc::now().timestamp_millis();
                 }
                 push_unique(&mut s.ledger.edited, &norm);
+                if !is_doc_only_edit_path(&norm) {
+                    s.ledger.gates.clear();
+                    s.ledger.last_executed_tests = 0;
+                }
                 s.ledger
                     .note_edit_root(&norm, edit_repo_root(&raw_t, &eff_cwd));
                 s.ledger.saved.retain(|sv| !path_matches_covered(&norm, sv));
@@ -367,6 +376,13 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
                 s.ledger.turn_started_ms = Utc::now().timestamp_millis();
             }
             push_unique(&mut s.ledger.edited, &norm);
+            if is_contract_drift_edit(&norm, &inp.tool_input) {
+                push_unique(&mut s.ledger.contract_drift_files, &norm);
+            }
+            if !is_doc_only_edit_path(&norm) {
+                s.ledger.gates.clear();
+                s.ledger.last_executed_tests = 0;
+            }
             s.ledger.note_edit_root(&norm, edit_repo_root(d, &eff_cwd));
             s.ledger.saved.retain(|sv| !path_matches_covered(&norm, sv));
         }
@@ -394,6 +410,10 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
                 continue;
             }
             push_unique(&mut s.ledger.edited, &collateral);
+            if !is_doc_only_edit_path(&collateral) {
+                s.ledger.gates.clear();
+                s.ledger.last_executed_tests = 0;
+            }
             for raw in &observed {
                 if normalize_repo_path(raw, &inp.cwd) == collateral {
                     s.ledger
@@ -431,7 +451,7 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
             s.ledger.head_before_turn = sha;
         }
     }
-    if is_memory_write(inp) {
+    if is_memory_write(inp) && !mcp_has_error && receipt_present(&inp.tool_response) {
         let blob = format!("{}{}", inp.tool_response, inp.tool_input);
         s.ledger.pending.clear();
         settle_receipts(&mut s.ledger, &blob);
@@ -441,6 +461,24 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
         }
         let edited = s.ledger.edited.clone();
         let covered = extract_remember_covered_files(&inp.tool_input, &inp.cwd);
+        let has_supersedes = inp
+            .tool_input
+            .get("supersedes")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+            || inp
+                .tool_input
+                .get("links")
+                .and_then(Value::as_array)
+                .is_some_and(|a| {
+                    a.iter()
+                        .any(|l| l.get("kind").and_then(Value::as_str) == Some("supersedes"))
+                });
+        if has_supersedes {
+            s.ledger
+                .contract_drift_files
+                .retain(|p| !covered.iter().any(|(c, _)| path_matches_covered(p, c)));
+        }
         for (c, repo) in &covered {
             let mut hits: Vec<&String> = edited.iter().filter(|p| *p == c).collect();
             if hits.is_empty() {
@@ -454,10 +492,67 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
                 }
             }
             for path in hits {
-                if s.ledger.repo_pays(path, repo.as_deref(), &inp.cwd) {
+                if s.ledger.pay_edit_root(path, repo.as_deref(), &inp.cwd) {
                     push_unique(&mut s.ledger.saved, path);
                 }
             }
         }
     }
+    is_passing_shell_verify
+}
+
+fn is_contract_drift_edit(norm: &str, tool_input: &Value) -> bool {
+    let low = norm.replace('\\', "/").to_ascii_lowercase();
+    if low.contains("/migrations/")
+        || low.starts_with("migrations/")
+        || Path::new(&low)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("sql"))
+        || low.ends_with("schema.json")
+        || low.contains("openapi.")
+    {
+        return true;
+    }
+    if Path::new(&low)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+    {
+        for key in [
+            "new_string",
+            "ReplacementContent",
+            "content",
+            "Content",
+            "patch",
+            "diff",
+        ] {
+            if let Some(txt) = tool_input.get(key).and_then(Value::as_str)
+                && [
+                    "pub fn ",
+                    "pub async fn ",
+                    "pub struct ",
+                    "pub enum ",
+                    "pub trait ",
+                ]
+                .iter()
+                .any(|kw| txt.contains(kw))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_doc_only_edit_path(path: &str) -> bool {
+    let low = path.replace('\\', "/").to_ascii_lowercase();
+    let leaf = low.rsplit('/').next().unwrap_or(low.as_str());
+    // By file name only: a `docs/` folder or a `license_` prefix can hold real code.
+    if matches!(leaf, "requirements.txt" | "cmakelists.txt") {
+        return false;
+    }
+    [".md", ".txt", ".rst", ".adoc"]
+        .iter()
+        .any(|ext| leaf.ends_with(ext))
+        || matches!(leaf, "changelog" | "license" | "readme")
+        || leaf.starts_with("license-")
 }

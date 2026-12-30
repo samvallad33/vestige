@@ -271,7 +271,10 @@ pub fn run_import(
             Some(HoldReason::MissingProvenanceReceipt)
         };
 
-        let metadata_json = serde_json::to_string(&clean_meta).unwrap_or_else(|_| "{}".to_string());
+        let metadata_json = match serde_json::to_string(&clean_meta) {
+            Ok(s) => s,
+            Err(_) => "{}".to_string(),
+        };
 
         let mut fh = blake3::Hasher::new();
         fh.update(&chain_head);

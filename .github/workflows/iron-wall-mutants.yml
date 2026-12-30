@@ -1,8 +1,6 @@
-name: Iron Wall Mutants, DST & Fuzz
+name: Nightly Mutants, DST, Fuzz, Compat & Advisories
 
 on:
-  pull_request:
-    branches: [main]
   schedule:
     - cron: "0 7 * * *"
   workflow_dispatch:
@@ -20,8 +18,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: iron-wall-mutants-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: iron-wall-nightly-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -173,12 +171,12 @@ jobs:
             -p vestige-hook \
             -p vestige-core \
             -p strata
-          python3 scripts/check-nextest-junit.py target/nextest/ci/junit.xml
+          cargo run --locked -p vestige-ast-audit -- --check-junit target/nextest/ci/junit.xml
           cargo nextest run --profile ci -p vestige-mcp \
             --test deterministic_concurrency_sim \
             --test metamorphic_retrieval_and_dag \
             --test crash_consistency_and_locks
-          python3 scripts/check-nextest-junit.py target/nextest/ci/junit.xml
+          cargo run --locked -p vestige-ast-audit -- --check-junit target/nextest/ci/junit.xml
 
   bounded-fuzz:
     name: Bounded LibFuzzer Sweep (shell_parser_diff & mcp_json_smuggle)
@@ -211,3 +209,90 @@ jobs:
           MAX_TIME="${{ inputs.fuzz_seconds || '45' }}"
           cargo +nightly fuzz run --target x86_64-unknown-linux-gnu --fuzz-dir fuzz shell_parser_diff -- -max_total_time="${MAX_TIME}"
           cargo +nightly fuzz run --target x86_64-unknown-linux-gnu --fuzz-dir fuzz mcp_json_smuggle -- -max_total_time="${MAX_TIME}"
+
+  nightly-advisories:
+    name: Nightly RUSTSEC Advisories (cargo-deny)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install cargo-deny and cargo-audit
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        with:
+          tool: cargo-deny,cargo-audit
+
+      - name: Check RUSTSEC advisories (cargo-deny & cargo-audit)
+        run: |
+          set -euo pipefail
+          cargo deny check advisories
+          cargo audit --deny warnings
+
+  nightly-miri:
+    name: Nightly Miri (nightly-2026-09-22, zero secrets)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install pinned Miri toolchain (>= nightly-2026-09-22)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: nightly-2026-09-22
+          components: miri
+
+      - name: Cache Cargo registry (main only; never save PR target/)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run Miri strict-provenance subset on vestige-core
+        env:
+          MIRIFLAGS: "-Zmiri-strict-provenance"
+        run: cargo +nightly-2026-09-22 miri test --locked -p vestige-core --lib -- focusing fsrs q16
+
+  nightly-compat-matrix:
+    name: Nightly Compat (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            label: ubuntu-22.04-glibc-2.35
+          - os: macos-15
+            label: macos-15-arm64-and-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+
+      - name: Build release trio
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --profile ci-release -p vestige-hook --bin vestige-hook
+          cargo build --locked --profile ci-release -p vestige-mcp --bin vestige --bin vestige-mcp
+          if [ "${{ matrix.os }}" = "ubuntu-22.04" ]; then
+            bash scripts/check-linux-glibc.sh target/ci-release/vestige-mcp
+            bash scripts/check-linux-glibc.sh target/ci-release/vestige
+            bash scripts/check-linux-glibc.sh target/ci-release/vestige-hook
+          fi
+          if [ "${{ matrix.os }}" = "macos-15" ]; then
+            rustup target add x86_64-apple-darwin
+            cargo check --locked --target x86_64-apple-darwin -p vestige-mcp -p vestige-hook
+          fi
