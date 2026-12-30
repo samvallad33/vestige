@@ -348,7 +348,54 @@ pub(super) fn run_suite(repo_path: &Path, command: Option<&str>) -> ((u8, Vec<u8
                     .as_bytes(),
                 );
             }
-            (program, words.collect())
+            let rest: Vec<String> = words.collect();
+            let sub_ok = match prog_base {
+                "pytest" => true,
+                "cargo" | "npm" | "pnpm" | "yarn" | "forge" | "go" => {
+                    rest.first().map(String::as_str) == Some("test")
+                }
+                "npx" => matches!(
+                    (
+                        rest.first().map(String::as_str),
+                        rest.get(1).map(String::as_str)
+                    ),
+                    (Some("hardhat"), Some("test"))
+                        | (Some("vitest"), Some("run"))
+                        | (Some("jest"), _)
+                ),
+                _ => false,
+            };
+            if !sub_ok {
+                return fail(
+                    b"testCommand must invoke an allowlisted test subcommand (cargo/npm/pnpm/yarn/forge/go test, pytest, npx hardhat test, npx vitest run, npx jest)",
+                );
+            }
+            if rest.iter().any(|a| {
+                let low = a.to_ascii_lowercase();
+                matches!(
+                    low.as_str(),
+                    "-c" | "--config"
+                        | "--call"
+                        | "-e"
+                        | "--eval"
+                        | "-y"
+                        | "--yes"
+                        | "-p"
+                        | "--package"
+                        | "-o"
+                        | "--override-ini"
+                        | "exec"
+                ) || low.starts_with("--config=")
+                    || low.starts_with("--call=")
+                    || low.starts_with("--eval=")
+                    || low.starts_with("--package=")
+                    || low.starts_with("--override-ini=")
+                    || low.starts_with("-o=")
+                    || low.starts_with("rustc-wrapper")
+            }) {
+                return fail(b"testCommand contains a disallowed flag that can execute arbitrary code");
+            }
+            (program, rest)
         }
         None if repo_path.join("foundry.toml").is_file() => ("forge".into(), vec!["test".into()]),
         None if repo_path.join("hardhat.config.js").is_file()

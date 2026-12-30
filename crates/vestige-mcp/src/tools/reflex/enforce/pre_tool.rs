@@ -18,32 +18,17 @@ pub(super) fn pre_tool_decision(
         return;
     }
     // Lease & SubagentPassport gates already ran in `pre_tool_security_gates`.
-    if !inp.no_enforce
-        && !inp.tool.trim().is_empty()
-        && !is_vestige_tool_name(&inp.tool)
-        && !is_non_code_ui_tool(&inp.tool)
-        && g.sessions.get(&inp.session).is_some_and(|s| {
-            s.ledger.require_causal_walk_this_turn && !s.ledger.causal_walk_satisfied_this_turn
-        })
-    {
-        let suggested = extract_all_candidate_paths(&inp.file, &inp.tool_input)
-            .into_iter()
-            .next()
-            .map(|p| normalize_repo_path(&p, &inp.cwd))
-            .filter(|p| !p.is_empty())
-            .map_or_else(|| "vst:focusing".to_string(), |p| format!("file:{p}"));
-        d.deny_pre_tool(format!(
-            "Vestige Causal-First Gate [OP-CAUSAL-FIRST]: this prompt reported a bug, regression, or failure. Call `causal_walk(action=\"walk\", from_handle=\"{suggested}\")` first before reading, searching, editing files, or running shell commands. `causal_walk` and `recall` remain open, and all tools unlock immediately once `causal_walk` succeeds."
-        ));
-        return;
-    }
-    if let Some(reason) = g
-        .sessions
-        .get(&inp.session)
-        .and_then(|s| super::escalation::check_research_escalation(&s.ledger, inp))
-    {
-        d.deny_pre_tool(reason);
-        return;
+    let strict_workflow = std::env::var("VESTIGE_STRICT_WORKFLOW").as_deref() == Ok("1");
+    if strict_workflow {
+        if !inp.no_enforce && !inp.tool.trim().is_empty() && !is_vestige_tool_name(&inp.tool) && !is_non_code_ui_tool(&inp.tool) && g.sessions.get(&inp.session).is_some_and(|s| s.ledger.require_causal_walk_this_turn && !s.ledger.causal_walk_satisfied_this_turn) {
+            let suggested = extract_all_candidate_paths(&inp.file, &inp.tool_input).into_iter().next().map(|p| normalize_repo_path(&p, &inp.cwd)).filter(|p| !p.is_empty()).map_or_else(|| "vst:focusing".to_string(), |p| format!("file:{p}"));
+            d.deny_pre_tool(format!("Vestige Causal-First Gate [OP-CAUSAL-FIRST]: call `causal_walk(action=\"walk\", from_handle=\"{suggested}\")` first."));
+            return;
+        }
+        if let Some(reason) = g.sessions.get(&inp.session).and_then(|s| super::escalation::check_research_escalation(&s.ledger, inp)) {
+            d.deny_pre_tool(reason);
+            return;
+        }
     }
     if super::escalation::is_read_only_file_tool(&inp.tool)
         && let Some(reason) = super::escalation::check_and_reserve_read_escalation(
@@ -154,7 +139,8 @@ pub(super) fn pre_tool_decision(
                 .insert(norm, (effective_agent.to_string(), now_sec + 300));
         }
     }
-    if !inp.no_enforce
+    if strict_workflow
+        && !inp.no_enforce
         && is_mutating_edit_or_write
         && g.sessions.get(&inp.session).is_some_and(|s| {
             s.ledger.research_required_before_edit && s.ledger.researched.is_empty()

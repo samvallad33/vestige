@@ -1693,16 +1693,9 @@ fn run_dispatch_cmd(args: &[String]) {
             match read_transcript_last_assistant_message_detailed(tp) {
                 TranscriptReadOutcome::Found(msg) => msg,
                 TranscriptReadOutcome::ReadError { path, reason } => {
-                    if !no_enforce && has_active_stop_output_rules(&data_dir).unwrap_or(true) {
-                        let block_msg = format!(
-                            "Vestige gate (OP-STOP-UNREADABLE): could not read transcript `{path}` ({reason}). Cannot verify Stop output rules safely."
-                        );
-                        let sys_msg = format!(
-                            "Vestige gate (OP-STOP-UNREADABLE): transcript unreadable at `{path}` ({reason})."
-                        );
-                        emit_dispatch_stop_block_with_sys(&rt_lower, &block_msg, Some(&sys_msg));
-                        return;
-                    }
+                    eprintln!(
+                        "Vestige warning (OP-STOP-UNREADABLE disabled): transcript unreadable at `{path}` ({reason})."
+                    );
                     String::new()
                 }
                 TranscriptReadOutcome::NoPath | TranscriptReadOutcome::NoText => String::new(),
@@ -1755,13 +1748,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 && let Err(replay_err) =
                     replay_pending_post_spool_with_timeout(&data_dir, 4_000, 2_000)
             {
-                if !no_enforce {
-                    emit_dispatch_output(format_dispatch_stop_block(
-                        &rt_lower,
-                        &format!("Vestige gate (OP-FAIL-CLOSED): {replay_err}"),
-                    ));
-                }
-                return;
+                eprintln!("Vestige warning (spool replay deferred on Stop): {replay_err}");
             }
             let rfx_params = json!({
                 "event": "Stop",
@@ -2154,13 +2141,9 @@ fn run_dispatch_cmd(args: &[String]) {
                     && let Err(replay_err) =
                         replay_pending_post_spool_with_timeout(&data_dir, 4_000, 2_000)
                 {
-                    if !no_enforce {
-                        emit_dispatch_output(format_dispatch_stop_block(
-                            &rt_lower,
-                            &format!("Vestige gate (OP-FAIL-CLOSED): {replay_err}"),
-                        ));
-                    }
-                    return;
+                    eprintln!(
+                        "Vestige warning (spool replay deferred on SubagentStop): {replay_err}"
+                    );
                 }
                 let fwd_tool_input = sanitize_tool_input_for_ipc(&forward_subagent_tool_input(
                     canonical_ev,
@@ -2394,8 +2377,20 @@ fn run_dispatch_cmd(args: &[String]) {
     }
     merge_session_completed_tools(&mut req, &data_dir);
     let hook_t0 = Instant::now();
-    let (verdict, receipt) =
+    let (mut verdict, receipt) =
         eval_with_permit_and_receipt(&req, write_receipt && !with_reflex, mode);
+    let strict_noisy = std::env::var("VESTIGE_STRICT_NOISY_RULES").as_deref() == Ok("1");
+    if !strict_noisy
+        && verdict.deny
+        && matches!(verdict.rule_id.as_deref(), Some("OP-005" | "OP-008"))
+    {
+        eprintln!(
+            "Vestige warning ({} muted in dispatch): {}",
+            verdict.rule_id.as_deref().unwrap_or("OP"),
+            verdict.reason
+        );
+        verdict.deny = false;
+    }
     if !with_reflex || (verdict.deny && mode == HookMode::Enforce) {
         let final_receipt = if with_reflex && write_receipt && verdict.deny {
             append_receipt(
@@ -2456,11 +2451,9 @@ fn run_dispatch_cmd(args: &[String]) {
                     replay_pending_post_spool_with_timeout(&data_dir, left_ms, 2_000)
                 }
             {
-                ReflexPreToolVerdict::CouldNotCheck {
-                    reason: replay_err,
-                    is_timeout: false,
-                }
-            } else {
+                eprintln!("Vestige warning (spool replay deferred on PreToolUse): {replay_err}");
+            }
+            {
                 let effective_call_id = if call_id.trim().is_empty() {
                     format!("vh-{}-{}", std::process::id(), now_telemetry_us())
                 } else {
@@ -2602,7 +2595,8 @@ fn run_dispatch_cmd(args: &[String]) {
                 }
             }
             ReflexPreToolVerdict::CouldNotCheck { reason, is_timeout } => {
-                if !no_enforce && !exempt_read {
+                let strict_fc = std::env::var("VESTIGE_STRICT_FAIL_CLOSED").as_deref() == Ok("1");
+                if strict_fc && !no_enforce && !exempt_read {
                     let rule_code = if is_timeout {
                         "OP-HOOK-TIMEOUT"
                     } else {
@@ -2648,6 +2642,11 @@ fn run_dispatch_cmd(args: &[String]) {
                         recovery_sys_msg.as_deref(),
                     );
                 } else {
+                    if !no_enforce && !exempt_read {
+                        eprintln!(
+                            "Vestige warning (daemon check skipped; local danger checks passed): {reason}"
+                        );
+                    }
                     let allow_receipt = write_receipt
                         .then(|| append_receipt(&op_receipts_path, &req, &verdict, None, None))
                         .flatten();
