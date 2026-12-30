@@ -168,6 +168,9 @@ fn mem_sort_key(row: &Value, store_rank: usize, pos: usize) -> MemSortKey {
     )
 }
 
+type DedupSet = HashSet<(String, String)>;
+type RankedMems = Vec<(MemSortKey, Value)>;
+
 fn item_dedup_key(item: &Value, id: &str, rank: usize) -> (String, String) {
     let content = item
         .get("content")
@@ -179,12 +182,7 @@ fn item_dedup_key(item: &Value, id: &str, rank: usize) -> (String, String) {
     }
 }
 
-fn push_unique(
-    out: &mut Vec<Value>,
-    seen: &mut HashSet<(String, String)>,
-    item: &Value,
-    key: (String, String),
-) {
+fn push_unique(out: &mut Vec<Value>, seen: &mut DedupSet, item: &Value, key: (String, String)) {
     if seen.insert(key) {
         out.push(item.clone());
     }
@@ -215,14 +213,10 @@ pub(crate) fn packet_all_stores(
     .unwrap_or(8);
     let mut total_count = 0u64;
     let mut entities = BTreeSet::new();
-    let (mut rules, mut seen_rules): (Vec<Value>, HashSet<(String, String)>) =
-        (Vec::new(), HashSet::new());
-    let (mut mems, mut seen_mems): (Vec<(MemSortKey, Value)>, HashSet<(String, String)>) =
-        (Vec::new(), HashSet::new());
-    let (mut bridges, mut seen_bridges): (Vec<Value>, HashSet<(String, String)>) =
-        (Vec::new(), HashSet::new());
-    let (mut receipts, mut seen_receipts): (Vec<Value>, HashSet<(String, String)>) =
-        (Vec::new(), HashSet::new());
+    let (mut rules, mut seen_rules): (Vec<Value>, DedupSet) = (Vec::new(), HashSet::new());
+    let (mut mems, mut seen_mems): (RankedMems, DedupSet) = (Vec::new(), HashSet::new());
+    let (mut bridges, mut seen_bridges): (Vec<Value>, DedupSet) = (Vec::new(), HashSet::new());
+    let (mut receipts, mut seen_receipts): (Vec<Value>, DedupSet) = (Vec::new(), HashSet::new());
     let mut best_selection = String::from("abstained_below_floor");
 
     let mut fold = |pkt: &Value, rank: usize| {

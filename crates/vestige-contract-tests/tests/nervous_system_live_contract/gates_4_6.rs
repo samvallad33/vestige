@@ -200,7 +200,7 @@ fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
         let target = dst.join(entry.file_name());
         if ty.is_dir() {
             copy_dir_all(&entry.path(), &target);
-        } else {
+        } else if ty.is_file() {
             fs::copy(entry.path(), target).expect("copy file");
         }
     }

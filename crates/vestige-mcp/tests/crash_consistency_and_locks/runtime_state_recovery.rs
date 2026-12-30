@@ -344,7 +344,9 @@ fn windows_open_read_handle_sharing_during_receipt_and_state_writes() {
     assert_eq!(reloaded_lease.id, "lease-v2");
     assert_eq!(reloaded_lease.denied_command_patterns.len(), 2);
 
-    let reloaded_rules = load_snapshot(dir.path());
+    let reloaded_rules = try_load_snapshot(dir.path())
+        .expect("committed rules snapshot must stay valid")
+        .unwrap_or_default();
     assert_eq!(reloaded_rules.schema_version, RULES_SCHEMA_VERSION);
     assert!(
         reloaded_rules.rules.len() >= 2,
