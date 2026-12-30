@@ -13,7 +13,14 @@ pub(in crate::tools::reflex) fn observe(
     let mut lines = Vec::new();
     if matches!(
         inp.event.as_str(),
-        "UserPromptSubmit" | "PreInvocation" | "PreToolUse" | "PostToolUse" | "PostToolBatch"
+        "SessionStart"
+            | "SubagentStart"
+            | "PreModelSwitch"
+            | "UserPromptSubmit"
+            | "PreInvocation"
+            | "PreToolUse"
+            | "PostToolUse"
+            | "PostToolBatch"
     ) {
         let (steer_lines, steer_halt) =
             super::super::lease::consume_steers_for_session(storage.data_dir(), &inp.session);
@@ -47,8 +54,19 @@ pub(in crate::tools::reflex) fn observe(
             }
             lines.extend(handle_lines(g, inp, storage));
             lines.extend(resume_lines(g, inp));
+            lines.extend(crate::cognitive_kernel::anchor_watch_lines(
+                storage.as_ref(),
+                None,
+            ));
             lines.extend(crate::cognitive_kernel::drain_due_intention_lines(
                 storage.as_ref(),
+            ));
+            lines.extend(crate::cognitive_kernel::context_intention_lines(
+                storage.as_ref(),
+                &inp.cwd,
+                &inp.prompt,
+                &inp.file,
+                &inp.tool,
             ));
         }
         "SessionStart" => {
@@ -70,6 +88,10 @@ pub(in crate::tools::reflex) fn observe(
             }
             lines.extend(resume_lines(g, inp));
             lines.extend(instruction_file_lines(g, inp, storage));
+            lines.extend(crate::cognitive_kernel::anchor_watch_lines(
+                storage.as_ref(),
+                None,
+            ));
             lines.extend(crate::cognitive_kernel::drain_due_intention_lines(
                 storage.as_ref(),
             ));
@@ -96,6 +118,13 @@ pub(in crate::tools::reflex) fn observe(
             }
             lines.extend(crate::cognitive_kernel::drain_due_intention_lines(
                 storage.as_ref(),
+            ));
+            lines.extend(crate::cognitive_kernel::context_intention_lines(
+                storage.as_ref(),
+                &inp.cwd,
+                &inp.prompt,
+                &inp.file,
+                &inp.tool,
             ));
         }
         "PostToolUse" => observe_post_tool_use(g, inp, storage, probes, &mut lines),

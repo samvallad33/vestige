@@ -1,5 +1,5 @@
 use super::{
-    BTreeSet, HashSet, PoisonError, ReflexPostVerdict, Storage, check_claim_against_memories,
+    BTreeSet, HashSet, ReflexPostVerdict, Storage, check_claim_against_memories,
     collect_active_conflict_holds, kernel_registry, labile_memory_ids, pole_summary_for_stop,
     verify_completion_claim, verify_post_generation,
 };
@@ -214,9 +214,13 @@ pub fn push_due_intentions(storage: &Storage, due_items: &[(String, String)]) {
         return;
     }
     let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut reg = match kernel_registry().lock() {
+        Ok(guard) => guard,
+        Err(err) => {
+            tracing::warn!(error = %err, "context_intention_lines: kernel registry mutex poisoned");
+            err.into_inner()
+        }
+    };
     let k = reg.entry(dir).or_default();
     for (id, summary) in due_items {
         if k.announced_due.insert(id.clone()) {
@@ -227,9 +231,13 @@ pub fn push_due_intentions(storage: &Storage, due_items: &[(String, String)]) {
 
 /// Drain pending due intentions on the very next `UserPromptSubmit` or `PreToolUse` hook firing.
 pub fn drain_due_intention_lines(storage: &Storage) -> Vec<String> {
-    let mut reg = kernel_registry()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut reg = match kernel_registry().lock() {
+        Ok(guard) => guard,
+        Err(err) => {
+            tracing::warn!(error = %err, "context_intention_lines: kernel registry mutex poisoned");
+            err.into_inner()
+        }
+    };
     let Some(k) = reg.get_mut(storage.data_dir()) else {
         return Vec::new();
     };
@@ -238,4 +246,81 @@ pub fn drain_due_intention_lines(storage: &Storage) -> Vec<String> {
         .take(4)
         .map(|(id, summary)| format!("Prospective Trigger due ({id}): {summary}"))
         .collect()
+}
+
+/// Synchronously evaluate active context-triggered intentions on `UserPromptSubmit` / `PreToolUse`.
+pub fn context_intention_lines(
+    storage: &Storage,
+    cwd: &str,
+    prompt: &str,
+    file: &str,
+    tool: &str,
+) -> Vec<String> {
+    if !crate::strata_memory::is_strata_backend(storage) {
+        return Vec::new();
+    }
+    let intentions = match storage.get_active_intentions() {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::debug!(error = %err, "context_intention_lines: get_active_intentions failed");
+            return Vec::new();
+        }
+    };
+    let now = chrono::Utc::now();
+    let active_files = if file.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![file.trim().to_string()]
+    };
+    let recent_events = if tool.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![tool.trim().to_string()]
+    };
+    let context = vestige_core::neuroscience::prospective_memory::Context {
+        timestamp: now,
+        project_path: (!cwd.trim().is_empty()).then(|| cwd.trim().to_string()),
+        active_files,
+        recent_events: recent_events.clone(),
+        conversation_context: (!prompt.trim().is_empty()).then(|| prompt.trim().to_string()),
+        ..Default::default()
+    };
+    let mut reg = match kernel_registry().lock() {
+        Ok(guard) => guard,
+        Err(err) => {
+            tracing::warn!(error = %err, "context_intention_lines: kernel registry mutex poisoned");
+            err.into_inner()
+        }
+    };
+    let k = reg.entry(storage.data_dir().to_path_buf()).or_default();
+    let mut out = Vec::new();
+    for intention in intentions {
+        if intention.snoozed_until.is_some_and(|until| until > now)
+            || intention.trigger_type != "context"
+        {
+            continue;
+        }
+        let trigger = match crate::tools::intention_unified::stored_prospective_trigger(&intention)
+        {
+            Ok(Some(t)) => t,
+            Ok(None) => continue,
+            Err(err) => {
+                tracing::debug!(error = %err, id = %intention.id, "context_intention_lines: trigger parse skipped");
+                continue;
+            }
+        };
+        if trigger.is_triggered(&context, &recent_events)
+            && k.announced_due.insert(format!("ctx:{}", intention.id))
+        {
+            let summary: String = intention.content.chars().take(160).collect();
+            out.push(format!(
+                "Prospective Context Trigger ({}): {summary}",
+                intention.id
+            ));
+            if out.len() >= 3 {
+                break;
+            }
+        }
+    }
+    out
 }

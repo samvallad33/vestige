@@ -94,7 +94,7 @@ fn classify_node(
             let _ = write!(summary, " Rejected: {}.", rejected_alternatives.join("; ")); // SILENT-OK: fmt::Write for String is infallible
         }
         return Some((
-            0,
+            1,
             ProactiveInjection {
                 handle: display_handle.to_string(),
                 memory_id: node.id.clone(),
@@ -131,19 +131,28 @@ fn classify_node(
         return None;
     }
 
-    let is_authority_or_lesson = node.node_type == "rule"
-        || node.tags.iter().any(|t| {
-            matches!(
-                t.as_str(),
-                "owner-directive" | "pinned" | "operator-stop" | "lesson" | "correction"
-            )
-        });
-    if direct_handle || is_authority_or_lesson {
+    let is_standing_authority = node.node_type == "rule"
+        || node
+            .tags
+            .iter()
+            .any(|t| matches!(t.as_str(), "owner-directive" | "pinned"));
+    let is_lesson = node
+        .tags
+        .iter()
+        .any(|t| matches!(t.as_str(), "operator-stop" | "lesson" | "correction"));
+    if direct_handle || is_standing_authority || is_lesson {
         let snippet = compact_trim(&node.content, MAX_SNIPPET_CHARS);
-        let kind = if direct_handle { "handle" } else { "lesson" };
+        let kind = if is_standing_authority {
+            "rule"
+        } else if direct_handle {
+            "handle"
+        } else {
+            "lesson"
+        };
+        let prio = if is_standing_authority { 0 } else { 2 };
         let summary = format!("Vestige Reflex: [{display_handle}] ({}) {snippet}", node.id);
         return Some((
-            2,
+            prio,
             ProactiveInjection {
                 handle: display_handle.to_string(),
                 memory_id: node.id.clone(),

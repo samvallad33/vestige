@@ -41,12 +41,58 @@ impl SeedGuardProvider for LocalSeedGuardProvider {
                 elapsed_us(),
             );
         }
+        if ring0.guardfall {
+            return GuardEvalVerdict::deny(
+                self.provider_id(),
+                "OP-GUARDFALL",
+                None,
+                "Blocked GuardFall shell obfuscation before LLM evaluation.",
+                elapsed_us(),
+            );
+        }
+        if ring0.dom_hidden {
+            return GuardEvalVerdict::deny(
+                self.provider_id(),
+                "OP-DOM-HIDDEN",
+                None,
+                "Blocked hidden DOM/CSS/ARIA prompt-injection payload before LLM evaluation.",
+                elapsed_us(),
+            );
+        }
+        if !ring0.mcp_hash_ok {
+            return GuardEvalVerdict::deny(
+                self.provider_id(),
+                "OP-MCP-HASH",
+                None,
+                "Blocked unverified or tampered MCP tool schema hash before LLM evaluation.",
+                elapsed_us(),
+            );
+        }
 
         let strata = if self.config.hydrate_strata {
             Self::hydrate_strata(req, self.config.data_dir.as_deref())
         } else {
             StrataHydrationContext::default()
         };
+
+        if let Some((ab_id, ab_summary)) = strata.antibodies.first() {
+            return GuardEvalVerdict::deny(
+                self.provider_id(),
+                "OP-ANTIBODY-HIT",
+                None,
+                format!("Blocked by Strata regression antibody {ab_id}: {ab_summary}"),
+                elapsed_us(),
+            );
+        }
+        if strata.has_unresolved_failure {
+            return GuardEvalVerdict::deny(
+                self.provider_id(),
+                "OP-UNRESOLVED-FAILURE",
+                None,
+                "Blocked because target has an unresolved failure recorded in Strata.",
+                elapsed_us(),
+            );
+        }
 
         if let Some(unwaived_hit) = strata
             .compiled_violations
