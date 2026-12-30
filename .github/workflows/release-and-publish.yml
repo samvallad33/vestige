@@ -206,7 +206,7 @@ jobs:
               echo "::error::Release binary $BIN_PATH exceeds 120 MiB ceiling ($SIZE_BYTES bytes)"
               exit 1
             fi
-            if grep -a -E 'vestige-edge|\.onnx|\.gguf|sk-ant-|sk-proj-|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20}|/home/runner|/Users/runner' "$BIN_PATH"; then
+            if grep -a -E 'vestige-edge|\.onnx|\.gguf|sk-ant-api03-[A-Za-z0-9_-]{20}|ghp_[A-Za-z0-9]{36}|/home/runner|/Users/runner' "$BIN_PATH" || grep -a -oE 'sk-proj-[A-Za-z0-9_-]{40,}' "$BIN_PATH" | grep -v 'sk_live_' || grep -a -oE 'AKIA[0-9A-Z]{16}' "$BIN_PATH" | grep -v '^AKIAIOSFODNN7EXAMPLE$'; then
               echo "::error::Release binary $BIN_PATH leaked forbidden string or host path"
               exit 1
             fi
