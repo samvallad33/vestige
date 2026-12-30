@@ -349,7 +349,7 @@ fn publish(staging: &Path, dest: &Path) -> Result<(), MigrationError> {
         if let Err(err) = copy_res {
             return match rename_with_windows_retry(&bak, dest) {
                 Ok(()) => Err(err.into()),
-                Err(rb_err) => Err(MigrateError::Io(std::io::Error::other(format!(
+                Err(rb_err) => Err(MigrationError::Io(std::io::Error::other(format!(
                     "{err}; rollback rename failed: {rb_err}"
                 )))),
             };
@@ -357,7 +357,7 @@ fn publish(staging: &Path, dest: &Path) -> Result<(), MigrationError> {
         if let Err(err) = rename_with_windows_retry(staging, dest) {
             return match rename_with_windows_retry(&bak, dest) {
                 Ok(()) => Err(err.into()),
-                Err(rb_err) => Err(MigrateError::Io(std::io::Error::other(format!(
+                Err(rb_err) => Err(MigrationError::Io(std::io::Error::other(format!(
                     "{err}; rollback rename failed: {rb_err}"
                 )))),
             };

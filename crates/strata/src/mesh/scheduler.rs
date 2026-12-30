@@ -107,7 +107,7 @@ pub fn segment_contains(segment: &[u8], handle: &str) -> bool {
         return false;
     };
     let mut found = false;
-    let scan_res = scan_frames_with(segment, header_hash(&header), |frame, _| {
+    let (_stop, _state) = scan_frames_with(segment, header_hash(&header), |frame, _| {
         if !found
             && frame
                 .payload
@@ -117,9 +117,6 @@ pub fn segment_contains(segment: &[u8], handle: &str) -> bool {
             found = true;
         }
     });
-    if scan_res.is_err() {
-        return false;
-    }
     found
 }
 

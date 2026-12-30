@@ -213,10 +213,7 @@ pub fn load_peers(dir: &std::path::Path) -> Vec<PeerRecord> {
     let Ok(bytes) = std::fs::read(dir.join("mesh/peers.json")) else {
         return Vec::new();
     };
-    match serde_json::from_slice(&bytes) {
-        Ok(peers) => peers,
-        Err(_) => Vec::new(),
-    }
+    serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
 /// Replace the recorded peer list for `dir`.

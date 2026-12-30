@@ -128,8 +128,5 @@ pub fn parse_tags(raw: Option<&str>) -> Vec<String> {
     let Some(s) = raw else {
         return Vec::new();
     };
-    match serde_json::from_str::<Vec<String>>(s) {
-        Ok(tags) => tags,
-        Err(_) => Vec::new(),
-    }
+    serde_json::from_str::<Vec<String>>(s).unwrap_or_default()
 }
