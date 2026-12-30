@@ -54,7 +54,10 @@ const ENFORCED_PREFIXES: &[&str] = &[
 ];
 
 fn is_enforced_file(rel_path: &str) -> bool {
-    if !rel_path.ends_with(".rs") {
+    if !std::path::Path::new(rel_path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+    {
         return false;
     }
     if rel_path.ends_with("_test.rs")
@@ -152,7 +155,7 @@ mod tests {
         let sample =
             r#"fn f() { eprintln!("Vestige gate (OP-HOOK-TIMEOUT): blocked fail-closed."); }"#;
         let mut out = Vec::new();
-        scan_file("crates/vestige-hook/src/main.rs", &sample, &mut out);
+        scan_file("crates/vestige-hook/src/main.rs", sample, &mut out);
         assert!(out.is_empty(), "unexpected findings: {out:?}");
     }
 
@@ -164,6 +167,6 @@ mod tests {
         );
         let mut out = Vec::new();
         scan_file("crates/vestige-hook/src/main_test.rs", &sample, &mut out);
-        assert!(out.is_empty());
+        assert_eq!(out, [] as [Finding; 0]);
     }
 }

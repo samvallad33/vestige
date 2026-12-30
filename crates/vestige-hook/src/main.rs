@@ -1276,6 +1276,16 @@ fn evaluate_gate_with_home_inner(req: &EvalReq, home: &Path, strict_profile: boo
                         }
                     }
                 }
+                if !merged.rules.is_empty() {
+                    match vestige_hook::rules::canonical_rules_sha256(&merged.rules) {
+                        Ok(sha) => merged.sha256 = sha,
+                        Err(sha_err) => {
+                            eprintln!(
+                                "vestige-hook: failed hashing merged rules on read: {sha_err}"
+                            );
+                        }
+                    }
+                }
                 merged
             } else {
                 return deny_verdict(started, "OP-RULES-CORRUPT", err.to_string());

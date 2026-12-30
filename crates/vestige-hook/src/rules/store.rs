@@ -279,7 +279,7 @@ fn now_epoch_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-pub(super) fn canonical_rules_sha256(rules: &[CompiledRule]) -> Result<String, String> {
+pub fn canonical_rules_sha256(rules: &[CompiledRule]) -> Result<String, String> {
     let bytes =
         serde_json::to_vec(rules).map_err(|e| format!("canonical rules serialize failed: {e}"))?;
     let digest = Sha256::digest(bytes);
