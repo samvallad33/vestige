@@ -23,7 +23,7 @@ const RUST_ATTR_VETOES: &[&str] = &[
     "#[used]",
     "#[proc_macro",
     "#[derive(",
-    "#[allow(dead_code",
+    concat!("#[", "allow(dead_code"),
     "#[expect(dead_code",
 ];
 

@@ -166,3 +166,80 @@ pub(super) fn check_workflow_gates(g: &mut Global, inp: &Input, d: &mut HostDeci
     }
     false
 }
+
+pub(super) fn cmd_rule_deny_reason(g: &Global, inp: &Input, storage: &Storage) -> Option<String> {
+    if inp.no_enforce || !pairing::is_shell(&inp.tool) || inp.command.trim().is_empty() {
+        return None;
+    }
+    let tokens: Vec<&str> = inp.command.split_whitespace().collect();
+    let mut cmd_handles: Vec<String> = Vec::new();
+    if let Some(bin) = tokens.first() {
+        let bare = bin.rsplit(['/', '\\']).next().unwrap_or(bin);
+        cmd_handles.push(format!("cmd:{bare}"));
+        cmd_handles.push(bare.to_string());
+    }
+    for pair in tokens.windows(2) {
+        if let [flag, val] = pair
+            && matches!(*flag, "--profile" | "--target")
+        {
+            cmd_handles.push((*val).to_string());
+        }
+    }
+    if tokens.contains(&"--release") {
+        cmd_handles.push("--release".to_string());
+    }
+    let retired = match storage.superseded_node_ids() {
+        Ok(set) => set,
+        Err(err) => {
+            tracing::warn!(error = %err, "cmd rule gate failed loading superseded ids");
+            HashSet::new()
+        }
+    };
+    let held = held_ids(g, &inp.session, &inp.agent);
+    for h in cmd_handles {
+        for id in storage.resolve_handle(&h).ids {
+            if retired.contains(&id) || held.contains(&id) {
+                continue;
+            }
+            if let Ok(Some(node)) = storage.get_node(&id)
+                && node.suppression_count == 0
+                && node.is_currently_valid()
+            {
+                let is_authority = node.node_type == "rule"
+                    || node
+                        .tags
+                        .iter()
+                        .any(|t| t == "owner-directive" || t == "pinned");
+                let lower = node.content.to_ascii_lowercase();
+                let is_prohibition = [
+                    "never ",
+                    "do not ",
+                    "don't ",
+                    "avoid ",
+                    "forbid ",
+                    "ban ",
+                    "must not ",
+                ]
+                .iter()
+                .any(|p| lower.contains(p));
+                if is_authority || is_prohibition {
+                    let code = if is_authority {
+                        "OP-CMD-RULE"
+                    } else {
+                        "OP-CMD-MEMORY"
+                    };
+                    let summary = node
+                        .content
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    return Some(format!(
+                        "Vestige Command Gate [{code}] ({}): {summary} (matched `{h}` before execution).",
+                        node.id
+                    ));
+                }
+            }
+        }
+    }
+    None
+}

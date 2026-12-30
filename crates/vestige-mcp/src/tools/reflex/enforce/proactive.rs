@@ -296,6 +296,57 @@ pub(super) fn proactive_handle_lines(
         }
     }
 
+    // Proactive RSB surface: inject top RSB-boosted causes even without a `file:` handle.
+    let mut rsb_receipts = match storage.salience_receipts() {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(error = %err, "proactive RSB lookup failed loading salience receipts");
+            Vec::new()
+        }
+    };
+    rsb_receipts.sort_by_key(|r| {
+        std::cmp::Reverse(r.get("timestamp_ms").and_then(Value::as_i64).unwrap_or(0))
+    });
+    for r in rsb_receipts {
+        let (Some(new_q), Some(old_q)) = (
+            r.get("new_stability_q").and_then(Value::as_i64),
+            r.get("old_stability_q").and_then(Value::as_i64),
+        ) else {
+            continue;
+        };
+        if new_q <= old_q {
+            continue;
+        }
+        let Some(id) = r.get("memory_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if retired.contains(id) || held.contains(id) || !seen_ids.insert(id.to_string()) {
+            continue;
+        }
+        let Ok(Some(node)) = storage.get_node(id) else {
+            continue;
+        };
+        if node.suppression_count > 0 || !node.is_currently_valid() {
+            continue;
+        }
+        let snippet = compact_trim(&node.content, MAX_SNIPPET_CHARS);
+        let reason = compact_trim(r.get("reason").and_then(Value::as_str).unwrap_or(""), 120);
+        candidates.push((
+            0,
+            ProactiveInjection {
+                handle: "rsb-cause".to_string(),
+                memory_id: node.id.clone(),
+                kind: "rsb_boosted".to_string(),
+                invariant: snippet.clone(),
+                rejected_alternatives: Vec::new(),
+                summary: format!(
+                    "Vestige Reflex [RSB] ({}): {snippet} (boosted: {reason})",
+                    node.id
+                ),
+            },
+        ));
+    }
+
     candidates.sort_by_key(|(prio, _)| *prio);
     candidates.truncate(MAX_PROACTIVE_LINES);
     if candidates.is_empty() {
@@ -320,83 +371,6 @@ pub(super) fn proactive_handle_lines(
     s.ledger.last_proactive_injections.extend(records);
     lines.extend(rsb_receipt_lines(storage.as_ref(), &matched_ids, 2));
     lines
-}
-
-pub(super) fn cmd_rule_deny_reason(g: &Global, inp: &Input, storage: &Storage) -> Option<String> {
-    if inp.no_enforce || !pairing::is_shell(&inp.tool) || inp.command.trim().is_empty() {
-        return None;
-    }
-    let tokens: Vec<&str> = inp.command.split_whitespace().collect();
-    let mut cmd_handles: Vec<String> = Vec::new();
-    if let Some(bin) = tokens.first() {
-        let bare = bin.rsplit(['/', '\\']).next().unwrap_or(bin);
-        cmd_handles.push(format!("cmd:{bare}"));
-        cmd_handles.push(bare.to_string());
-    }
-    for pair in tokens.windows(2) {
-        if let [flag, val] = pair
-            && matches!(*flag, "--profile" | "--target")
-        {
-            cmd_handles.push((*val).to_string());
-        }
-    }
-    if tokens.contains(&"--release") {
-        cmd_handles.push("--release".to_string());
-    }
-    let retired = match storage.superseded_node_ids() {
-        Ok(set) => set,
-        Err(err) => {
-            tracing::warn!(error = %err, "cmd rule gate failed loading superseded ids");
-            HashSet::new()
-        }
-    };
-    let held = held_ids(g, &inp.session, &inp.agent);
-    for h in cmd_handles {
-        for id in storage.resolve_handle(&h).ids {
-            if retired.contains(&id) || held.contains(&id) {
-                continue;
-            }
-            if let Ok(Some(node)) = storage.get_node(&id)
-                && node.suppression_count == 0
-                && node.is_currently_valid()
-            {
-                let is_authority = node.node_type == "rule"
-                    || node
-                        .tags
-                        .iter()
-                        .any(|t| t == "owner-directive" || t == "pinned");
-                let lower = node.content.to_ascii_lowercase();
-                let is_prohibition = [
-                    "never ",
-                    "do not ",
-                    "don't ",
-                    "avoid ",
-                    "forbid ",
-                    "ban ",
-                    "must not ",
-                ]
-                .iter()
-                .any(|p| lower.contains(p));
-                if is_authority || is_prohibition {
-                    let code = if is_authority {
-                        "OP-CMD-RULE"
-                    } else {
-                        "OP-CMD-MEMORY"
-                    };
-                    let summary = node
-                        .content
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    return Some(format!(
-                        "Vestige Command Gate [{code}] ({}): {summary} (matched `{h}` before execution).",
-                        node.id
-                    ));
-                }
-            }
-        }
-    }
-    None
 }
 
 pub(super) fn rsb_receipt_lines(

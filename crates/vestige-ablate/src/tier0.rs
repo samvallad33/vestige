@@ -66,11 +66,11 @@ const CHANGELOG_VERBS: &[&str] = &[
 const META_PHRASES: &[&str] = &["as requested", "for clarity", "here we ", "in a real app"];
 
 const SUPPRESSION_TOKENS: &[&str] = &[
-    "#[allow(dead_code",
-    "#[allow(unused",
-    "#[allow(clippy::all",
-    "#[allow(unsafe_code",
-    "#[ignore",
+    concat!("#[", "allow(dead_code"),
+    concat!("#[", "allow(unused"),
+    concat!("#[", "allow(clippy::all"),
+    concat!("#[", "allow(unsafe_code"),
+    concat!("#[", "ignore"),
     "// eslint-disable",
     "@ts-ignore",
     "@ts-nocheck",

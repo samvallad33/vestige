@@ -54,7 +54,7 @@ pub(super) fn pre_tool_decision(
             return;
         }
     }
-    if let Some(reason) = proactive::cmd_rule_deny_reason(g, inp, storage.as_ref()) {
+    if let Some(reason) = fence::cmd_rule_deny_reason(g, inp, storage.as_ref()) {
         d.deny_pre_tool(reason);
         return;
     }
