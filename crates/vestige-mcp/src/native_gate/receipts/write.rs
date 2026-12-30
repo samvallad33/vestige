@@ -104,8 +104,7 @@ pub(super) fn append_receipt_with_decision_and_action(
     let decision = decision_override.map_or_else(
         || match verdict.decision {
             GuardDecision::Allow => "PASS".to_string(),
-            GuardDecision::Deny => "STOP".to_string(),
-            GuardDecision::Ask => "STOP".to_string(),
+            GuardDecision::Deny | GuardDecision::Ask => "STOP".to_string(),
         },
         str::to_string,
     );

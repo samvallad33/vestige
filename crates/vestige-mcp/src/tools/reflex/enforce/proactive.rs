@@ -238,37 +238,61 @@ pub(super) fn proactive_handle_lines(
     storage: &Arc<Storage>,
 ) -> Vec<String> {
     let handles = prompt_handles(&inp.prompt);
-    if handles.is_empty() {
-        return Vec::new();
-    }
     let held = held_ids(g, &inp.session, &inp.agent);
     let now_ts = Utc::now().timestamp();
     let mut seen_ids = HashSet::new();
     let mut candidates: Vec<(u8, ProactiveInjection)> = Vec::new();
     let mut resolved_handles: Vec<String> = Vec::new();
 
-    collect_proactive_from_store(
-        storage.as_ref(),
-        &handles,
-        &held,
-        &inp.cwd,
-        now_ts,
-        &mut seen_ids,
-        &mut candidates,
-        &mut resolved_handles,
-    );
-    for extra_dir in crate::store_registry::list_registered_store_dirs(storage.data_dir()) {
-        if let Ok(extra_store) = crate::strata_memory::open_cached(&extra_dir) {
-            collect_proactive_from_store(
-                extra_store.as_ref(),
-                &handles,
-                &held,
-                &inp.cwd,
-                now_ts,
-                &mut seen_ids,
-                &mut candidates,
-                &mut resolved_handles,
-            );
+    if !handles.is_empty() {
+        collect_proactive_from_store(
+            storage.as_ref(),
+            &handles,
+            &held,
+            &inp.cwd,
+            now_ts,
+            &mut seen_ids,
+            &mut candidates,
+            &mut resolved_handles,
+        );
+        for extra_dir in crate::store_registry::list_registered_store_dirs(storage.data_dir()) {
+            if let Ok(extra_store) = crate::strata_memory::open_cached(&extra_dir) {
+                collect_proactive_from_store(
+                    extra_store.as_ref(),
+                    &handles,
+                    &held,
+                    &inp.cwd,
+                    now_ts,
+                    &mut seen_ids,
+                    &mut candidates,
+                    &mut resolved_handles,
+                );
+            }
+        }
+    }
+
+    // Standing owner/hardware constraints: fire even when the prompt names no `file:` handle.
+    let retired = match storage.superseded_node_ids() {
+        Ok(set) => set,
+        Err(err) => {
+            tracing::warn!(error = %err, "proactive standing lookup failed loading superseded ids");
+            HashSet::new()
+        }
+    };
+    for standing_tag in ["owner-directive", "pinned"] {
+        for id in storage.resolve_handle(standing_tag).ids {
+            if retired.contains(&id) || held.contains(&id) || !seen_ids.insert(id.clone()) {
+                continue;
+            }
+            let Ok(Some(node)) = storage.get_node(&id) else {
+                continue;
+            };
+            if node.suppression_count > 0 || !node.is_currently_valid() {
+                continue;
+            }
+            if let Some(entry) = classify_node(&node, standing_tag, false, now_ts) {
+                candidates.push(entry);
+            }
         }
     }
 
@@ -296,6 +320,83 @@ pub(super) fn proactive_handle_lines(
     s.ledger.last_proactive_injections.extend(records);
     lines.extend(rsb_receipt_lines(storage.as_ref(), &matched_ids, 2));
     lines
+}
+
+pub(super) fn cmd_rule_deny_reason(g: &Global, inp: &Input, storage: &Storage) -> Option<String> {
+    if inp.no_enforce || !pairing::is_shell(&inp.tool) || inp.command.trim().is_empty() {
+        return None;
+    }
+    let tokens: Vec<&str> = inp.command.split_whitespace().collect();
+    let mut cmd_handles: Vec<String> = Vec::new();
+    if let Some(bin) = tokens.first() {
+        let bare = bin.rsplit(['/', '\\']).next().unwrap_or(bin);
+        cmd_handles.push(format!("cmd:{bare}"));
+        cmd_handles.push(bare.to_string());
+    }
+    for pair in tokens.windows(2) {
+        if let [flag, val] = pair
+            && matches!(*flag, "--profile" | "--target")
+        {
+            cmd_handles.push((*val).to_string());
+        }
+    }
+    if tokens.contains(&"--release") {
+        cmd_handles.push("--release".to_string());
+    }
+    let retired = match storage.superseded_node_ids() {
+        Ok(set) => set,
+        Err(err) => {
+            tracing::warn!(error = %err, "cmd rule gate failed loading superseded ids");
+            HashSet::new()
+        }
+    };
+    let held = held_ids(g, &inp.session, &inp.agent);
+    for h in cmd_handles {
+        for id in storage.resolve_handle(&h).ids {
+            if retired.contains(&id) || held.contains(&id) {
+                continue;
+            }
+            if let Ok(Some(node)) = storage.get_node(&id)
+                && node.suppression_count == 0
+                && node.is_currently_valid()
+            {
+                let is_authority = node.node_type == "rule"
+                    || node
+                        .tags
+                        .iter()
+                        .any(|t| t == "owner-directive" || t == "pinned");
+                let lower = node.content.to_ascii_lowercase();
+                let is_prohibition = [
+                    "never ",
+                    "do not ",
+                    "don't ",
+                    "avoid ",
+                    "forbid ",
+                    "ban ",
+                    "must not ",
+                ]
+                .iter()
+                .any(|p| lower.contains(p));
+                if is_authority || is_prohibition {
+                    let code = if is_authority {
+                        "OP-CMD-RULE"
+                    } else {
+                        "OP-CMD-MEMORY"
+                    };
+                    let summary = node
+                        .content
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    return Some(format!(
+                        "Vestige Command Gate [{code}] ({}): {summary} (matched `{h}` before execution).",
+                        node.id
+                    ));
+                }
+            }
+        }
+    }
+    None
 }
 
 pub(super) fn rsb_receipt_lines(
