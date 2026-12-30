@@ -177,6 +177,18 @@ static CACHED_STORES: Mutex<Vec<CachedStoreEntry>> = Mutex::new(Vec::new());
 /// canonical directory path, refreshing only when `store.meta` or the latest `.seg` changes.
 pub fn open_cached(dir: impl AsRef<Path>) -> Result<Arc<Storage>, StorageError> {
     let key = dunce::canonicalize(dir.as_ref()).unwrap_or_else(|_| dir.as_ref().to_path_buf());
+    {
+        let mut open = OPEN_LOGS.lock().unwrap_or_else(PoisonError::into_inner);
+        open.retain(|(_, weak)| weak.strong_count() > 0);
+        if let Some(live) = open.iter().rev().find_map(|(_, weak)| {
+            let candidate = weak.upgrade()?;
+            let canon_data = dunce::canonicalize(&candidate.data_dir)
+                .unwrap_or_else(|_| candidate.data_dir.clone());
+            (canon_data == key).then_some(candidate)
+        }) {
+            return Ok(live);
+        }
+    }
     let fp = store_disk_fingerprint(&key);
     {
         let mut cache = CACHED_STORES.lock().unwrap_or_else(PoisonError::into_inner);

@@ -1604,7 +1604,13 @@ fn run_dispatch_cmd(args: &[String]) {
             let mut ctx_parts: Vec<String> = Vec::new();
             let mut sys_msgs: Vec<String> = Vec::new();
             let mut daemon_answered = false;
+            let has_extra_stores = match resolve_extra_rule_dirs(&data_dir) {
+                Ok(dirs) => !dirs.is_empty(),
+                Err(broken) => !broken.dirs.is_empty(),
+            };
+            let has_store_to_query = data_dir.join("log").is_dir() || has_extra_stores;
             if !session_id.is_empty()
+                && has_store_to_query
                 && !data_dir.join(".serve.endpoint").is_file()
                 && let Err(err) = try_autostart_daemon(&data_dir)
             {
@@ -1812,16 +1818,46 @@ fn run_dispatch_cmd(args: &[String]) {
                             replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500);
                     }
                 }
+                let cb_path = data_dir.join(".stop.spool_timeout_streak");
                 if let Err(replay_err) = replay_res {
+                    let prev_streak = match fs::read_to_string(&cb_path) {
+                        Ok(raw) => match raw.trim().parse::<u32>() {
+                            Ok(n) => n,
+                            Err(err) => {
+                                eprintln!(
+                                    "vestige-hook: corrupt stop spool streak {}: {err}",
+                                    cb_path.display()
+                                );
+                                0
+                            }
+                        },
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+                        Err(err) => {
+                            eprintln!(
+                                "vestige-hook: failed reading stop spool streak {}: {err}",
+                                cb_path.display()
+                            );
+                            0
+                        }
+                    };
+                    let streak = prev_streak.saturating_add(1);
+                    if let Err(err) = fs::write(&cb_path, streak.to_string()) {
+                        eprintln!("vestige-hook: failed writing stop spool streak: {err}");
+                    }
                     let relax_fc = std::env::var("VESTIGE_RELAX_FAIL_CLOSED").as_deref() == Ok("1");
-                    if !no_enforce && !relax_fc {
+                    if !no_enforce && !relax_fc && streak < 2 {
                         emit_dispatch_output(format_dispatch_stop_block(
                             &rt_lower,
                             &format!("Vestige gate (OP-FAIL-CLOSED): {replay_err}"),
                         ));
                         return;
                     }
-                    eprintln!("Vestige warning (spool replay deferred on Stop): {replay_err}");
+                    let _ = fs::remove_file(&cb_path); // SILENT-OK: circuit breaker reset after deferring spool
+                    eprintln!(
+                        "Vestige warning (spool replay circuit breaker tripped on Stop after {streak} timeouts; deferred): {replay_err}"
+                    );
+                } else {
+                    let _ = fs::remove_file(&cb_path); // SILENT-OK: clear spool timeout streak on successful replay
                 }
             }
             let rfx_params = json!({

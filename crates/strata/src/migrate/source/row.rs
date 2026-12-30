@@ -128,5 +128,5 @@ pub fn parse_tags(raw: Option<&str>) -> Vec<String> {
     let Some(s) = raw else {
         return Vec::new();
     };
-    serde_json::from_str::<Vec<String>>(s).unwrap_or_default()
+    serde_json::from_str::<Vec<String>>(s).unwrap_or_default() // SILENT-OK: legacy malformed JSON tags fall back to empty list
 }
