@@ -15,14 +15,7 @@ pub(super) fn check_git_hygiene(segs: &[ParsedSeg]) -> Option<String> {
 }
 
 pub(super) fn check_git_hygiene_with_profile(segs: &[ParsedSeg], strict: bool) -> Option<String> {
-    let maybe_block = |msg: String| -> Option<String> {
-        if strict {
-            Some(msg)
-        } else {
-            eprintln!("Vestige warning (OP-004; pass --strict to hard-block): {msg}");
-            None
-        }
-    };
+    let maybe_block = |msg: String| -> Option<String> { strict.then_some(msg) };
     for seg in segs {
         // Check leading env assignments (including after `env` / shell wrappers) on this segment
         // for hook-skip overrides (`HUSKY=0`, `HUSKY_SKIP_HOOKS=1`, `LEFTHOOK=0`).

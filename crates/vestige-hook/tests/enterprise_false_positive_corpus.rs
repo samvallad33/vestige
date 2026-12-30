@@ -911,7 +911,7 @@ fn gate3_shadow_mode_and_positive_adversarial_controls_hold_100_percent() {
             &home_dir,
             &data_dir,
             &["gate", "--source", "claude", "--data-dir", data_str],
-            &[],
+            &[("VESTIGE_STRICT", "1")],
             &raw,
         );
         assert_eq!(

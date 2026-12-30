@@ -53,7 +53,23 @@ pub(super) fn permission_denied_decision(g: &mut Global, inp: &Input, d: &mut Ho
     }
 }
 
-pub(super) fn model_decision(_g: &mut Global, _inp: &Input, _d: &mut HostDecision) {}
+pub(super) fn model_decision(g: &mut Global, inp: &Input, d: &mut HostDecision) {
+    if inp.no_enforce {
+        return;
+    }
+    if let Some(s) = g.sessions.get(&inp.session)
+        && (s.ledger.amnesia_guard
+            || s.ledger.quarantined_subagent_error.is_some()
+            || !s.ledger.unpaired.is_empty()
+            || !s.ledger.edited.is_empty())
+    {
+        d.block_reason = Some(
+            "OP-MODEL-SWITCH-DIRTY: resolve pending amnesia, quarantine, edit, or failed-test debts before switching models."
+                .into(),
+        );
+        d.exit_code = Some(2);
+    }
+}
 
 pub(super) fn worktree_decision(probes: &ExternalProbes, d: &mut HostDecision) {
     if let Some(reason) = probes.dirty_worktree_reason.as_ref() {

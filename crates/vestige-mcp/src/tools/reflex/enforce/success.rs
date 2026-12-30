@@ -26,8 +26,10 @@ pub(super) fn instruction_file_lines(
     let sup = match SupersessionIndex::load(storage) {
         Ok(idx) => idx,
         Err(err) => {
+            let msg = format!("failed to load supersession index ({err})");
+            g.session(&inp.session).ledger.storage_error_pending = Some(msg.clone());
             return vec![format!(
-                "Vestige ledger [OP-STORAGE-ERR]: failed to load supersession index ({err}); instruction handle check failed closed."
+                "Vestige ledger [OP-STORAGE-ERR]: {msg}; instruction handle check failed closed."
             )];
         }
     };
@@ -101,9 +103,9 @@ pub(super) fn subagent_lines(
     g: &mut Global,
     inp: &Input,
     storage: &Storage,
-) -> (Vec<String>, Option<String>) {
+) -> (Vec<String>, Vec<String>) {
     let mut out = Vec::new();
-    let mut omit_warn = None;
+    let mut omitted_ids = Vec::new();
     let cwd_opt = (!inp.cwd.is_empty()).then_some(inp.cwd.as_str());
     if let Some(rendered) = crate::rules_hook::render_authoritative_context(
         storage,
@@ -112,12 +114,7 @@ pub(super) fn subagent_lines(
         7_600,
     ) {
         out.push(rendered.text);
-        if !rendered.omitted_ids.is_empty() {
-            omit_warn = Some(format!(
-                "Vestige rule budget capped (7,600 chars): omitted rules [{}].",
-                rendered.omitted_ids.join(", ")
-            ));
-        }
+        omitted_ids = rendered.omitted_ids;
     }
     let rules: Vec<String> =
         g.p.rules
@@ -143,7 +140,7 @@ pub(super) fn subagent_lines(
             1_200,
         ));
     }
-    (out, omit_warn)
+    (out, omitted_ids)
 }
 
 pub(super) fn response_has_mcp_error(resp: &Value) -> bool {

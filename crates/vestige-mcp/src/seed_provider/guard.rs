@@ -275,7 +275,7 @@ impl LocalSeedGuardProvider {
         if hard_authority_deny
             || hard_verdict_deny
             || raw.immune_op == "MATCHED_ANTIBODY"
-            || raw.risk >= 4
+            || raw.risk >= 3
             || raw.proof_witness != "11111"
             || requires_causal_walk
         {

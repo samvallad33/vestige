@@ -42,21 +42,6 @@ pub(in crate::tools::reflex) fn decide(
         "PostToolBatch" => batch_decision(g, inp, storage, &mut d),
         _ => {}
     }
-    if matches!(inp.event.as_str(), "SessionStart" | "SubagentStart")
-        && let Some(warn) = g
-            .session(&inp.session)
-            .ledger
-            .pending_context_omit_warning
-            .take()
-    {
-        match &mut d.system_message {
-            Some(existing) if !existing.is_empty() => {
-                existing.push(' ');
-                existing.push_str(&warn);
-            }
-            _ => d.system_message = Some(warn),
-        }
-    }
     if matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
         let blocks = g.session(&inp.session).ledger.stop_blocks;
         let mut enforce = json!({

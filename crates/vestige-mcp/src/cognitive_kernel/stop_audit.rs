@@ -21,7 +21,7 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
         Ok(ids) => ids.into_iter().collect(),
         Err(err) => {
             reasons.push(format!(
-                "Output Operator warning [STORAGE-DEGRADED]: failed to load superseded_node_ids ({err}); overruling audit incomplete."
+                "Output Operator blocked [OP-STORAGE-DEGRADED]: failed to load superseded_node_ids ({err}); overruling audit incomplete."
             ));
             BTreeSet::new()
         }
@@ -186,7 +186,7 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
             Ok(None) => {}
             Err(err) => {
                 reasons.push(format!(
-                    "Output Operator warning [STORAGE-DEGRADED]: failed to load forbid-rule memory {id} ({err})."
+                    "Output Operator blocked [OP-STORAGE-DEGRADED]: failed to load forbid-rule memory {id} ({err})."
                 ));
             }
         }

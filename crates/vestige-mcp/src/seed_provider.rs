@@ -369,7 +369,7 @@ pub fn maybe_install_local_seed_provider() {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(30_000);
         let fail_closed = std::env::var("VESTIGE_SEED_FAIL_CLOSED")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"));
         if let Some(cfg) =
             LocalSeedConfig::from_url(&url, Duration::from_millis(timeout_ms), fail_closed)
         {

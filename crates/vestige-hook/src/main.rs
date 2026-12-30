@@ -184,11 +184,11 @@ use segments::{
 };
 use stdin_scripts::extract_stdin_script_fragments;
 use stop_rules::{
-    check_stop_compiled_rules_with_profile, emit_dispatch_stop_block_with_sys,
-    extract_reflex_rule_code, format_dispatch_deny, format_stop_stderr, full_offline_rule_text,
-    has_active_stop_output_rules, has_pending_post_spool, maybe_run_stop_ablate,
-    record_ablate_post_tool_use_with_input, replay_pending_post_spool_with_timeout,
-    sanitize_tool_input_for_ipc, spool_pending_post, trim_ipc_field_str,
+    check_stop_compiled_rules, emit_dispatch_stop_block_with_sys, extract_reflex_rule_code,
+    format_dispatch_deny, format_stop_stderr, full_offline_rule_text, has_active_stop_output_rules,
+    has_pending_post_spool, maybe_run_stop_ablate, record_ablate_post_tool_use_with_input,
+    replay_pending_post_spool_with_timeout, sanitize_tool_input_for_ipc, spool_pending_post,
+    trim_ipc_field_str,
 };
 use tamper_lessons::{check_offline_lessons, check_vestige_cli_tamper};
 use test_integrity::check_write_ironclad;
@@ -1465,10 +1465,6 @@ fn run_dispatch_cmd(args: &[String]) {
         if mode == HookMode::Shadow {
             return;
         }
-        if !strict_cli_or_env {
-            eprintln!("Vestige warning (OP-PARSE-FAIL; pass --strict to fail closed): {err_msg}");
-            return;
-        }
         emit_dispatch_output(if is_stop_or_subagent_stop {
             format_dispatch_stop_block(
                 &rt_lower,
@@ -1766,12 +1762,7 @@ fn run_dispatch_cmd(args: &[String]) {
             match read_transcript_last_assistant_message_detailed(tp) {
                 TranscriptReadOutcome::Found(msg) => msg,
                 TranscriptReadOutcome::ReadError { path, reason } => {
-                    let relax_fc = std::env::var("VESTIGE_RELAX_FAIL_CLOSED").as_deref() == Ok("1");
-                    if strict_profile
-                        && !no_enforce
-                        && !relax_fc
-                        && has_active_stop_output_rules(&data_dir).unwrap_or(true)
-                    {
+                    if !no_enforce && has_active_stop_output_rules(&data_dir).unwrap_or(true) {
                         let block_msg = format!(
                             "Vestige gate (OP-STOP-UNREADABLE): could not read transcript `{path}` ({reason}). Cannot verify Stop output rules safely."
                         );
@@ -1781,9 +1772,6 @@ fn run_dispatch_cmd(args: &[String]) {
                         emit_dispatch_stop_block_with_sys(&rt_lower, &block_msg, Some(&sys_msg));
                         return;
                     }
-                    eprintln!(
-                        "Vestige warning (OP-STOP-UNREADABLE; pass --strict to block): `{path}` ({reason})"
-                    );
                     String::new()
                 }
                 TranscriptReadOutcome::NoPath | TranscriptReadOutcome::NoText => String::new(),
@@ -1791,18 +1779,15 @@ fn run_dispatch_cmd(args: &[String]) {
         } else {
             String::new()
         };
-        if let Some((reason, verdict)) = check_stop_compiled_rules_with_profile(
-            &data_dir,
-            &session_id,
-            &stop_msg,
-            strict_profile,
-        ) {
+        if let Some((reason, verdict)) =
+            check_stop_compiled_rules(&data_dir, &session_id, &stop_msg)
+        {
             if write_receipt {
                 req.event = "Stop".into();
                 req.tool_name = "Stop".into();
                 req.data_dir = Some(data_dir.clone());
                 let (dec_ov, via_ov) = if mode == HookMode::Shadow {
-                    (Some("SHADOW_STOP"), Some("shadow"))
+                    (Some("AUDIT_STOP"), Some("shadow"))
                 } else {
                     (None, None)
                 };
@@ -1813,6 +1798,15 @@ fn run_dispatch_cmd(args: &[String]) {
                     dec_ov,
                     via_ov,
                 ) {
+                    if !no_enforce {
+                        emit_dispatch_output(format_dispatch_stop_block(
+                            &rt_lower,
+                            &format!(
+                                "Vestige gate (OP-RECEIPT-FAIL): Stop receipt write failed ({err})."
+                            ),
+                        ));
+                        return;
+                    }
                     eprintln!("vestige-hook: Stop audit receipt write failed: {err}");
                 }
             }
@@ -1857,46 +1851,14 @@ fn run_dispatch_cmd(args: &[String]) {
                             replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500);
                     }
                 }
-                let cb_path = data_dir.join(".stop.spool_timeout_streak");
                 if let Err(replay_err) = replay_res {
-                    let prev_streak = match fs::read_to_string(&cb_path) {
-                        Ok(raw) => match raw.trim().parse::<u32>() {
-                            Ok(n) => n,
-                            Err(err) => {
-                                eprintln!(
-                                    "vestige-hook: corrupt stop spool streak {}: {err}",
-                                    cb_path.display()
-                                );
-                                0
-                            }
-                        },
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
-                        Err(err) => {
-                            eprintln!(
-                                "vestige-hook: failed reading stop spool streak {}: {err}",
-                                cb_path.display()
-                            );
-                            0
-                        }
-                    };
-                    let streak = prev_streak.saturating_add(1);
-                    if let Err(err) = fs::write(&cb_path, streak.to_string()) {
-                        eprintln!("vestige-hook: failed writing stop spool streak: {err}");
-                    }
-                    let relax_fc = std::env::var("VESTIGE_RELAX_FAIL_CLOSED").as_deref() == Ok("1");
-                    if strict_profile && !no_enforce && !relax_fc && streak < 2 {
+                    if !no_enforce {
                         emit_dispatch_output(format_dispatch_stop_block(
                             &rt_lower,
-                            &format!("Vestige gate (OP-FAIL-CLOSED): {replay_err}"),
+                            &format!("Vestige gate (OP-SPOOL-REPLAY-FAIL): {replay_err}"),
                         ));
                         return;
                     }
-                    let _ = fs::remove_file(&cb_path); // SILENT-OK: circuit breaker reset after deferring spool
-                    eprintln!(
-                        "Vestige warning (spool replay circuit breaker tripped on Stop after {streak} timeouts; deferred): {replay_err}"
-                    );
-                } else {
-                    let _ = fs::remove_file(&cb_path); // SILENT-OK: clear spool timeout streak on successful replay
                 }
             }
             let rfx_params = json!({
@@ -2025,17 +1987,13 @@ fn run_dispatch_cmd(args: &[String]) {
                     return;
                 }
                 DaemonRpcResult::Timeout(msg) => {
-                    if strict_profile && !no_enforce {
+                    if !no_enforce {
                         exit_fail_closed(
                             &rt_lower,
                             true,
                             &format!(
                                 "Vestige gate (OP-HOOK-TIMEOUT): Reflex server timed out on Stop ({msg}); blocked fail-closed."
                             ),
-                        );
-                    } else if !no_enforce {
-                        eprintln!(
-                            "Vestige warning (OP-HOOK-TIMEOUT on Stop; pass --strict to fail closed): {msg}"
                         );
                     }
                     if no_enforce
@@ -2062,15 +2020,11 @@ fn run_dispatch_cmd(args: &[String]) {
                         ) {
                             emit_dispatch_output((0, Some(out), None));
                         }
-                    } else if strict_profile {
+                    } else {
                         emit_dispatch_output(format_dispatch_stop_block(
                             &rt_lower,
                             "Vestige gate (OP-FAIL-CLOSED): Reflex server unreachable on Stop; blocked fail-closed.",
                         ));
-                    } else {
-                        eprintln!(
-                            "Vestige warning (OP-FAIL-CLOSED on Stop; pass --strict to fail closed): Reflex server unreachable."
-                        );
                     }
                     return;
                 }
@@ -2120,22 +2074,35 @@ fn run_dispatch_cmd(args: &[String]) {
                 "host": runtime,
                 "tool_input": parsed,
             });
-            if let DaemonRpcResult::Ok(rfx) =
-                try_daemon_reflex_detailed(&data_dir, &m_params, 2_500, 0)
-                && matches!(
-                    rfx.get("decision").and_then(Value::as_str),
-                    Some("block" | "deny")
-                )
-            {
-                let reason = rfx
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Vestige Reflex blocked model switch.");
-                emit_dispatch_output(format_dispatch_pretool_deny(
-                    &rt_lower,
-                    "OP-MODEL-SWITCH",
-                    reason,
-                ));
+            match try_daemon_reflex_detailed(&data_dir, &m_params, 2_500, 0) {
+                DaemonRpcResult::Ok(rfx) => {
+                    if matches!(
+                        rfx.get("decision").and_then(Value::as_str),
+                        Some("block" | "deny")
+                    ) {
+                        let reason = rfx
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Vestige Reflex blocked model switch.");
+                        emit_dispatch_output(format_dispatch_pretool_deny(
+                            &rt_lower,
+                            "OP-MODEL-SWITCH",
+                            reason,
+                        ));
+                    }
+                }
+                DaemonRpcResult::Timeout(msg)
+                | DaemonRpcResult::Unreachable(msg)
+                | DaemonRpcResult::ErrorReply(msg)
+                | DaemonRpcResult::BadReply(msg) => {
+                    emit_dispatch_output(format_dispatch_pretool_deny(
+                        &rt_lower,
+                        "OP-MODEL-SWITCH-RPC",
+                        &format!(
+                            "Vestige gate (OP-MODEL-SWITCH-RPC): PreModelSwitch RPC failed ({msg})."
+                        ),
+                    ));
+                }
             }
         }
         return;
@@ -2297,10 +2264,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 match read_transcript_last_assistant_message_detailed(tp) {
                     TranscriptReadOutcome::Found(msg) => msg,
                     TranscriptReadOutcome::ReadError { path, reason } => {
-                        if strict_profile
-                            && !no_enforce
-                            && has_active_stop_output_rules(&data_dir).unwrap_or(true)
-                        {
+                        if !no_enforce && has_active_stop_output_rules(&data_dir).unwrap_or(true) {
                             let block_msg = format!(
                                 "Vestige gate (OP-STOP-UNREADABLE): could not read transcript `{path}` ({reason}). Cannot verify SubagentStop output rules safely."
                             );
@@ -2314,9 +2278,6 @@ fn run_dispatch_cmd(args: &[String]) {
                             );
                             return;
                         }
-                        eprintln!(
-                            "Vestige warning (OP-STOP-UNREADABLE on SubagentStop; pass --strict to block): `{path}` ({reason})"
-                        );
                         String::new()
                     }
                     TranscriptReadOutcome::NoPath | TranscriptReadOutcome::NoText => String::new(),
@@ -2324,18 +2285,15 @@ fn run_dispatch_cmd(args: &[String]) {
             } else {
                 String::new()
             };
-            if let Some((reason, verdict)) = check_stop_compiled_rules_with_profile(
-                &data_dir,
-                &session_id,
-                &stop_msg,
-                strict_profile,
-            ) {
+            if let Some((reason, verdict)) =
+                check_stop_compiled_rules(&data_dir, &session_id, &stop_msg)
+            {
                 if write_receipt {
                     req.event = "SubagentStop".into();
                     req.tool_name = "SubagentStop".into();
                     req.data_dir = Some(data_dir.clone());
                     let (dec_ov, via_ov) = if mode == HookMode::Shadow {
-                        (Some("SHADOW_STOP"), Some("shadow"))
+                        (Some("AUDIT_STOP"), Some("shadow"))
                     } else {
                         (None, None)
                     };
@@ -2346,6 +2304,15 @@ fn run_dispatch_cmd(args: &[String]) {
                         dec_ov,
                         via_ov,
                     ) {
+                        if !no_enforce {
+                            emit_dispatch_output(format_dispatch_stop_block(
+                                &rt_lower,
+                                &format!(
+                                    "Vestige gate (OP-RECEIPT-FAIL): SubagentStop receipt write failed ({err})."
+                                ),
+                            ));
+                            return;
+                        }
                         eprintln!("vestige-hook: SubagentStop audit receipt write failed: {err}");
                     }
                 }
@@ -2391,19 +2358,14 @@ fn run_dispatch_cmd(args: &[String]) {
                                 replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500);
                         }
                     }
-                    if let Err(replay_err) = replay_res {
-                        let relax_fc =
-                            std::env::var("VESTIGE_RELAX_FAIL_CLOSED").as_deref() == Ok("1");
-                        if strict_profile && !no_enforce && !relax_fc {
-                            emit_dispatch_output(format_dispatch_stop_block(
-                                &rt_lower,
-                                &format!("Vestige gate (OP-FAIL-CLOSED): {replay_err}"),
-                            ));
-                            return;
-                        }
-                        eprintln!(
-                            "Vestige warning (spool replay deferred on SubagentStop): {replay_err}"
-                        );
+                    if let Err(replay_err) = replay_res
+                        && !no_enforce
+                    {
+                        emit_dispatch_output(format_dispatch_stop_block(
+                            &rt_lower,
+                            &format!("Vestige gate (OP-SPOOL-REPLAY-FAIL): {replay_err}"),
+                        ));
+                        return;
                     }
                 }
                 let fwd_tool_input = sanitize_tool_input_for_ipc(&forward_subagent_tool_input(
@@ -2475,7 +2437,7 @@ fn run_dispatch_cmd(args: &[String]) {
                         }
                     }
                     DaemonRpcResult::Timeout(msg) => {
-                        if strict_profile && !no_enforce {
+                        if !no_enforce {
                             exit_fail_closed(
                                 &rt_lower,
                                 true,
@@ -2483,24 +2445,16 @@ fn run_dispatch_cmd(args: &[String]) {
                                     "Vestige gate (OP-HOOK-TIMEOUT): Reflex server timed out on SubagentStop ({msg}); blocked fail-closed."
                                 ),
                             );
-                        } else if !no_enforce {
-                            eprintln!(
-                                "Vestige warning (OP-HOOK-TIMEOUT on SubagentStop; pass --strict to fail closed): {msg}"
-                            );
                         }
                     }
                     DaemonRpcResult::Unreachable(_)
                     | DaemonRpcResult::ErrorReply(_)
                     | DaemonRpcResult::BadReply(_) => {
-                        if strict_profile && !no_enforce {
+                        if !no_enforce {
                             emit_dispatch_output(format_dispatch_stop_block(
                                 &rt_lower,
                                 "Vestige gate (OP-FAIL-CLOSED): Reflex server unreachable on SubagentStop; blocked fail-closed.",
                             ));
-                        } else if !no_enforce {
-                            eprintln!(
-                                "Vestige warning (OP-FAIL-CLOSED on SubagentStop; pass --strict to fail closed): Reflex server unreachable."
-                            );
                         }
                     }
                 }
@@ -2662,22 +2616,20 @@ fn run_dispatch_cmd(args: &[String]) {
     if req.data_dir.is_none() {
         req.data_dir = Some(data_dir.clone());
     }
-    merge_session_completed_tools(&mut req, &data_dir);
-    let hook_t0 = Instant::now();
-    let (mut verdict, receipt) =
-        eval_with_permit_and_receipt(&req, write_receipt && !with_reflex, mode);
-    let relax_noisy = std::env::var("VESTIGE_RELAX_NOISY_RULES").as_deref() == Ok("1");
-    if relax_noisy
-        && verdict.deny
-        && matches!(verdict.rule_id.as_deref(), Some("OP-005" | "OP-008"))
+    if let Err(err) = merge_session_completed_tools(&mut req, &data_dir)
+        && mode == HookMode::Enforce
+        && !no_enforce
     {
-        eprintln!(
-            "Vestige warning ({} muted in dispatch): {}",
-            verdict.rule_id.as_deref().unwrap_or("OP"),
-            verdict.reason
-        );
-        verdict.deny = false;
+        emit_dispatch_output(format_dispatch_pretool_deny(
+            &rt_lower,
+            "OP-ORDER-STATE-CORRUPT",
+            &err,
+        ));
+        return;
     }
+    let hook_t0 = Instant::now();
+    let (verdict, receipt) =
+        eval_with_permit_and_receipt(&req, write_receipt && !with_reflex, mode);
     if !with_reflex || (verdict.deny && mode == HookMode::Enforce) {
         let final_receipt = if with_reflex && write_receipt && verdict.deny {
             append_receipt_logged(
@@ -2747,10 +2699,15 @@ fn run_dispatch_cmd(args: &[String]) {
                             replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500);
                     }
                 }
-                if let Err(replay_err) = replay_res {
-                    eprintln!(
-                        "Vestige warning (spool replay deferred on PreToolUse): {replay_err}"
-                    );
+                if let Err(replay_err) = replay_res
+                    && !no_enforce
+                {
+                    emit_dispatch_output(format_dispatch_pretool_deny(
+                        &rt_lower,
+                        "OP-SPOOL-REPLAY-FAIL",
+                        &format!("Vestige gate (OP-SPOOL-REPLAY-FAIL): {replay_err}"),
+                    ));
+                    return;
                 }
             }
             {
@@ -2895,11 +2852,6 @@ fn run_dispatch_cmd(args: &[String]) {
                 if no_enforce
                     || (!strict_profile && !seatbelt::is_default_seatbelt_rule(&rule_code))
                 {
-                    if !no_enforce {
-                        eprintln!(
-                            "Vestige warning ({rule_code}; pass --strict or set VESTIGE_STRICT=1 to hard-block): {reason}"
-                        );
-                    }
                     emit_dispatch_allow(&rt_lower, None);
                 } else {
                     emit_dispatch_output(format_dispatch_pretool_deny(
@@ -2908,12 +2860,11 @@ fn run_dispatch_cmd(args: &[String]) {
                 }
             }
             ReflexPreToolVerdict::CouldNotCheck { reason, is_timeout } => {
-                let strict_fc = strict_profile;
-                if strict_fc && !no_enforce && !exempt_read {
+                if !no_enforce && !exempt_read {
                     let rule_code = if is_timeout {
                         "OP-HOOK-TIMEOUT"
                     } else {
-                        "OP-FAIL-CLOSED"
+                        "OP-DAEMON-UNREACHABLE"
                     };
                     let fail_verdict = EvalVerdict {
                         deny: true,
@@ -2950,16 +2901,11 @@ fn run_dispatch_cmd(args: &[String]) {
                     }
                     emit_dispatch_pretool_deny_with_sys(
                         &rt_lower,
-                        "OP-FAIL-CLOSED",
-                        &reason,
+                        "OP-DAEMON-UNREACHABLE",
+                        &format!("Vestige gate (OP-DAEMON-UNREACHABLE): {reason}"),
                         recovery_sys_msg.as_deref(),
                     );
                 } else {
-                    if !no_enforce && !exempt_read {
-                        eprintln!(
-                            "Vestige warning (daemon check skipped; local danger checks passed): {reason}"
-                        );
-                    }
                     let allow_receipt = write_receipt
                         .then(|| {
                             append_receipt_logged(&op_receipts_path, &req, &verdict, None, None)

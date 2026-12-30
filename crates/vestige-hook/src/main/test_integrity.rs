@@ -353,10 +353,12 @@ pub(super) fn check_write_test_integrity(
 /// 1. Paired `<<<<<<<` AND `>>>>>>>` line-start Git merge conflict markers (`FP-37` — never Sphinx `=======`!).
 /// 2. Secret-interpolating Markdown image URLs (`Gate 9` — shields.io `?style=flat` and GitHub `?raw=true` pass!).
 /// 3. `OP-NO-EXEMPTION` inline exemption tags and write-time `OP-TEST-INTEGRITY` guards.
-fn read_existing_disk_text(req: &EvalReq) -> Option<String> {
-    let raw_fp = req.file_path.as_deref()?.trim();
+fn read_existing_disk_text(req: &EvalReq) -> Result<Option<String>, String> {
+    let Some(raw_fp) = req.file_path.as_deref().map(str::trim) else {
+        return Ok(None);
+    };
     if raw_fp.is_empty() {
-        return None;
+        return Ok(None);
     }
     let p = Path::new(raw_fp);
     let resolved = if p.is_absolute() {
@@ -368,28 +370,20 @@ fn read_existing_disk_text(req: &EvalReq) -> Option<String> {
     };
     let meta = match std::fs::metadata(&resolved) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
-            eprintln!(
-                "vestige-hook: metadata check failed for {}: {e}",
+            return Err(format!(
+                "metadata check failed for {}: {e}",
                 resolved.display()
-            );
-            return None;
+            ));
         }
     };
     if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
-        return None;
+        return Ok(None);
     }
-    match std::fs::read_to_string(&resolved) {
-        Ok(content) => Some(content),
-        Err(e) => {
-            eprintln!(
-                "vestige-hook: failed reading existing file {}: {e}",
-                resolved.display()
-            );
-            None
-        }
-    }
+    std::fs::read_to_string(&resolved)
+        .map(Some)
+        .map_err(|e| format!("failed reading existing file {}: {e}", resolved.display()))
 }
 
 pub(super) fn check_write_ironclad(
@@ -399,7 +393,17 @@ pub(super) fn check_write_ironclad(
     let new_text = req.new_text.as_deref().unwrap_or("");
     let raw_old = req.old_text.as_deref().unwrap_or("");
     let disk_old = if raw_old.is_empty() {
-        read_existing_disk_text(req)
+        match read_existing_disk_text(req) {
+            Ok(v) => v,
+            Err(err) => {
+                return Some((
+                    "OP-TEST-INTEGRITY",
+                    format!(
+                        "OP-TEST-INTEGRITY: cannot read existing file to verify test integrity ({err})"
+                    ),
+                ));
+            }
+        }
     } else {
         None
     };

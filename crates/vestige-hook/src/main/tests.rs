@@ -57,8 +57,7 @@ fn a_corrupt_store_registry_denies_writes_and_stops_but_not_reads() -> Result<()
     assert!(!allowed.deny, "{}", allowed.reason);
 
     let extra = resolve_extra_rule_dirs_from(data.path(), home.path());
-    let stop =
-        check_stop_compiled_rules_in(data.path(), "registry-gate", "All done.", extra, false);
+    let stop = check_stop_compiled_rules_in(data.path(), "registry-gate", "All done.", extra);
     assert_eq!(
         stop.and_then(|(_, verdict)| verdict.rule_id).as_deref(),
         Some("OP-RULES-CORRUPT")

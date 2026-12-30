@@ -22,7 +22,7 @@ pub(super) fn eval_with_permit_and_receipt(
             verdict.reason = "Authorized by single-use owner permit.".into();
             decision_override = Some("ALLOW");
         } else if mode == HookMode::Shadow {
-            decision_override = Some("SHADOW_STOP");
+            decision_override = Some("AUDIT_STOP");
             via_override = Some("shadow");
         }
     } else if mode == HookMode::Shadow {

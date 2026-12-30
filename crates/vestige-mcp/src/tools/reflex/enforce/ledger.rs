@@ -131,8 +131,12 @@ pub(in crate::tools::reflex) struct TurnLedger {
     pub completed_tools: Vec<String>,
     #[serde(skip)]
     pub pending_steer_halt: Option<String>,
-    #[serde(skip)]
-    pub pending_context_omit_warning: Option<String>,
+    #[serde(default)]
+    pub omitted_rule_ids: Vec<String>,
+    #[serde(default)]
+    pub storage_error_pending: Option<String>,
+    #[serde(default)]
+    pub labile_anchors: Vec<String>,
     #[serde(default)]
     pub quarantined_subagent_error: Option<String>,
     #[serde(default)]

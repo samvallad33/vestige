@@ -105,7 +105,7 @@ pub(super) fn append_receipt_with_decision_and_action(
         || match verdict.decision {
             GuardDecision::Allow => "PASS".to_string(),
             GuardDecision::Deny => "STOP".to_string(),
-            GuardDecision::Ask => "SHADOW_STOP".to_string(),
+            GuardDecision::Ask => "STOP".to_string(),
         },
         str::to_string,
     );

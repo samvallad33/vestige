@@ -59,6 +59,12 @@ impl RuleEngine {
             Ok(h) => h,
             Err(err) => return Ok(std::sync::Arc::new(Self::new_with_error(set, err))),
         };
+        if !set.rules.is_empty() && set.sha256.is_empty() {
+            return Ok(std::sync::Arc::new(Self::new_with_error(
+                set,
+                "compiled rule set sha256 is empty".to_string(),
+            )));
+        }
         if !set.sha256.is_empty() && set.sha256 != computed_sha {
             return Ok(std::sync::Arc::new(Self::new_with_error(
                 set,

@@ -39,6 +39,22 @@ pub(super) fn pre_tool_decision(
     let is_mutating_edit_or_write = is_edit_tool(&inp.tool)
         || (pairing::is_shell(&inp.tool) && is_shell_command_mutating_write(&inp.command));
     if !inp.no_enforce
+        && is_mutating_edit_or_write
+        && let Some(s) = g.sessions.get(&inp.session)
+    {
+        if !s.ledger.omitted_rule_ids.is_empty() {
+            d.deny_pre_tool(format!(
+                "Vestige Rule Budget Gate [OP-OMITTED-RULES]: recall omitted rule IDs before mutating: {}",
+                s.ledger.omitted_rule_ids.join(", ")
+            ));
+            return;
+        }
+        if let Some(ref err) = s.ledger.storage_error_pending {
+            d.deny_pre_tool(format!("Vestige Storage Gate [OP-STORAGE-ERR]: {err}"));
+            return;
+        }
+    }
+    if !inp.no_enforce
         && fence::strict_workflow_enabled(inp)
         && is_mutating_edit_or_write
         && g.sessions

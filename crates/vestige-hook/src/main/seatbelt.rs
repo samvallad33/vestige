@@ -8,7 +8,7 @@ pub(super) fn strict_env_enabled() -> bool {
     matches!(
         env_non_empty("VESTIGE_STRICT").as_deref(),
         Some("1" | "true" | "TRUE" | "yes" | "YES")
-    ) || env_non_empty("VESTIGE_STRICT_FAIL_CLOSED").as_deref() == Some("1")
+    )
 }
 
 pub(super) fn strict_policy_file_enabled(cwd: Option<&str>) -> bool {
@@ -104,10 +104,6 @@ pub(super) fn demote_non_seatbelt_verdict(verdict: EvalVerdict, strict: bool) ->
     if is_default_seatbelt_rule(rule_id) {
         return verdict;
     }
-    eprintln!(
-        "Vestige warning ({rule_id}; pass --strict or set VESTIGE_STRICT=1 to hard-block): {}",
-        verdict.reason
-    );
     EvalVerdict {
         deny: false,
         ..verdict

@@ -1,13 +1,12 @@
 use super::*;
 
-pub(super) fn check_stop_compiled_rules_with_profile(
+pub(super) fn check_stop_compiled_rules(
     data_dir: &Path,
     session_id: &str,
     assistant_msg: &str,
-    strict_profile: bool,
 ) -> Option<(String, EvalVerdict)> {
     let extra = resolve_extra_rule_dirs(data_dir);
-    check_stop_compiled_rules_in(data_dir, session_id, assistant_msg, extra, strict_profile)
+    check_stop_compiled_rules_in(data_dir, session_id, assistant_msg, extra)
 }
 
 /// [`check_stop_compiled_rules`] with the extra stores already looked up.
@@ -16,7 +15,6 @@ pub(super) fn check_stop_compiled_rules_in(
     session_id: &str,
     assistant_msg: &str,
     extra: Result<Vec<PathBuf>, UnreadableRegistry>,
-    strict_profile: bool,
 ) -> Option<(String, EvalVerdict)> {
     let started = Instant::now();
     if assistant_msg.trim().is_empty() {
@@ -78,22 +76,17 @@ pub(super) fn check_stop_compiled_rules_in(
     let waivers = match vestige_hook::rules::waivers::load_active_waivers(data_dir) {
         Ok(w) => w,
         Err(werr) => {
-            if strict_profile {
-                let reason = format!("Vestige Active Rule Gate [OP-WAIVER-CORRUPT]: {werr}");
-                return Some((
-                    reason.clone(),
-                    EvalVerdict {
-                        deny: true,
-                        rule_id: Some("OP-WAIVER-CORRUPT".into()),
-                        owasp_asi: Some("ASI01".into()),
-                        reason,
-                        latency_us: u64::try_from(started.elapsed().as_micros())
-                            .unwrap_or(u64::MAX),
-                    },
-                ));
-            }
-            eprintln!("Vestige warning (OP-WAIVER-CORRUPT; pass --strict to fail closed): {werr}");
-            Vec::new()
+            let reason = format!("Vestige Active Rule Gate [OP-WAIVER-CORRUPT]: {werr}");
+            return Some((
+                reason.clone(),
+                EvalVerdict {
+                    deny: true,
+                    rule_id: Some("OP-WAIVER-CORRUPT".into()),
+                    owasp_asi: Some("ASI01".into()),
+                    reason,
+                    latency_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                },
+            ));
         }
     };
     let violations: Vec<_> = raw_violations

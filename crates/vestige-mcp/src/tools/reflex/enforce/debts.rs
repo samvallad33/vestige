@@ -18,6 +18,19 @@ pub(super) fn debts(
             Vec::new()
         }
     };
+    if !inp.no_enforce
+        && let Some(s) = g.sessions.get(&inp.session)
+    {
+        if let Some(ref err) = s.ledger.storage_error_pending {
+            reasons.push(format!("Turn blocked [OP-STORAGE-ERR]: {err}"));
+        }
+        if !s.ledger.labile_anchors.is_empty() {
+            reasons.push(format!(
+                "Turn blocked [OP-ANCHOR-LABILE]: re-verify or supersede labile anchored memories before Stop: {}",
+                s.ledger.labile_anchors.join(", ")
+            ));
+        }
+    }
     if !inp.no_enforce && !inp.last_assistant_message.trim().is_empty() {
         ensure_compiled_rules_bootstrapped(storage.as_ref());
         match try_load_effective_rule_engine(storage.data_dir()) {

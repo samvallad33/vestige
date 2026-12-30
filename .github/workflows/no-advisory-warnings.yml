@@ -1,0 +1,93 @@
+name: Zero Advisory Warnings Gate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: no-advisory-warnings-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  no-advisory-warnings:
+    name: Ban Runtime Warnings & Soft-Fail Escapes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Block runtime advisory warnings in security/reflex paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          FAIL=0
+
+          TARGETS=(
+            "crates/vestige-hook/src"
+            "crates/vestige-mcp/src/tools/reflex"
+            "crates/vestige-mcp/src/native_gate"
+            "crates/vestige-mcp/src/seed_provider"
+            "crates/vestige-mcp/src/cognitive_kernel"
+          )
+
+          check_pattern() {
+            local label="$1"
+            local regex="$2"
+            local hits
+            hits=$(git grep -n -E -i "$regex" -- "${TARGETS[@]}" ':!*_test.rs' ':!*/tests/*' ':!*/tests.rs' || true)
+            if [ -n "$hits" ]; then
+              echo "::error::[$label] Runtime warning / soft-fail pattern found (must be a hard block or deleted):"
+              echo "$hits"
+              FAIL=1
+            fi
+          }
+
+          # 1. Explicit advisory warning stderr/stdout strings
+          check_pattern "AST-005a" 'Vestige warning'
+          check_pattern "AST-005b" 'muted.*(allowing|dispatch)'
+          check_pattern "AST-005c" 'daemon check skipped'
+          check_pattern "AST-005d" 'spool replay deferred'
+          check_pattern "AST-005e" 'warn-only|advisory-only|SHADOW_STOP'
+
+          # 2. Fail-open / shadow / muting env-var escape hatches
+          check_pattern "AST-005f" 'VESTIGE_ALLOW_TIMEOUT_FAIL_OPEN'
+          check_pattern "AST-005g" 'VESTIGE_RELAX_FAIL_CLOSED'
+          check_pattern "AST-005h" 'VESTIGE_RELAX_NOISY_RULES'
+
+          # 3. Block unpinned continue-on-error in workflows (allow only ALLOW-DEFENDER-EXCLUSION)
+          COE_HITS=$(git grep -n -E '^[[:space:]]*continue-on-error:[[:space:]]*true' -- '.github/workflows/*.yml' | grep -v 'ALLOW-DEFENDER-EXCLUSION' || true)
+          if [ -n "$COE_HITS" ]; then
+            echo "::error::[AST-005i] Unauthorized continue-on-error: true in workflow:"
+            echo "$COE_HITS"
+            FAIL=1
+          fi
+
+          # 4. Block advisory pending_context_omit_warning field
+          OMIT_HITS=$(git grep -n 'pending_context_omit_warning' -- crates/ || true)
+          if [ -n "$OMIT_HITS" ]; then
+            echo "::error::[AST-005j] Advisory pending_context_omit_warning must be replaced with omitted_rule_ids hard gate:"
+            echo "$OMIT_HITS"
+            FAIL=1
+          fi
+
+          if [ "$FAIL" -ne 0 ]; then
+            echo "FAIL: Advisory warnings or soft-fail escapes remain. Convert every hit to a hard block or delete it."
+            exit 1
+          fi
+
+          echo "PASS: Zero advisory warnings or soft-fail escapes in security/reflex paths."
+
+      - name: Run pure-Rust vestige-ast-audit (AST-001..AST-005)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+
+      - name: Execute AST audit binary
+        run: cargo run --locked -p vestige-ast-audit -- --workspace-root .

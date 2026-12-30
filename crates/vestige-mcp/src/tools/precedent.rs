@@ -129,6 +129,7 @@ fn parse_decision(v: Option<&str>) -> Result<Option<Vec<String>>, String> {
                 "STOP"
                     | "ALLOW"
                     | "SHADOW_STOP"
+                    | "AUDIT_STOP"
                     | "SHADOW_TASTE"
                     | "SHADOW_TASTE_MULTI"
                     | "PASS"

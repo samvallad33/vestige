@@ -136,23 +136,25 @@ pub(super) fn completed_tools_path(data_dir: &Path, session_id: &str) -> Option<
     )
 }
 
-pub(super) fn load_session_completed_tools(data_dir: &Path, session_id: &str) -> Vec<String> {
+pub(super) fn load_session_completed_tools(
+    data_dir: &Path,
+    session_id: &str,
+) -> Result<Vec<String>, String> {
     let Some(path) = completed_tools_path(data_dir, session_id) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let raw = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => {
-            eprintln!(
-                "vestige-hook: failed reading completed_tools {}: {err}",
+            return Err(format!(
+                "OP-ORDER-STATE-CORRUPT: failed reading completed_tools {}: {err}",
                 path.display()
-            );
-            return Vec::new();
+            ));
         }
     };
     match serde_json::from_str::<Vec<String>>(&raw) {
-        Ok(items) => items,
+        Ok(items) => Ok(items),
         Err(err) => {
             let corrupt = path.with_extension("json.corrupt");
             eprintln!(
@@ -166,7 +168,10 @@ pub(super) fn load_session_completed_tools(data_dir: &Path, session_id: &str) ->
                     path.display()
                 );
             }
-            Vec::new()
+            Err(format!(
+                "OP-ORDER-STATE-CORRUPT: corrupt completed_tools {} ({err})",
+                path.display()
+            ))
         }
     }
 }
@@ -179,7 +184,13 @@ pub(super) fn record_session_completed_tool(data_dir: &Path, session_id: &str, t
     if clean.is_empty() {
         return;
     }
-    let mut items = load_session_completed_tools(data_dir, session_id);
+    let mut items = match load_session_completed_tools(data_dir, session_id) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("vestige-hook: {err}");
+            return;
+        }
+    };
     let mut push_unique = |tok: &str| {
         let t = tok.trim();
         if !t.is_empty() && !items.iter().any(|existing| existing == t) {
@@ -247,15 +258,19 @@ pub(super) fn clear_session_completed_tools(data_dir: &Path, session_id: &str) {
     }
 }
 
-pub(super) fn merge_session_completed_tools(req: &mut EvalReq, data_dir: &Path) {
+pub(super) fn merge_session_completed_tools(
+    req: &mut EvalReq,
+    data_dir: &Path,
+) -> Result<(), String> {
     if req.session_id.trim().is_empty() {
-        return;
+        return Ok(());
     }
-    for done in load_session_completed_tools(data_dir, &req.session_id) {
+    for done in load_session_completed_tools(data_dir, &req.session_id)? {
         if !req.completed_tools.contains(&done) {
             req.completed_tools.push(done);
         }
     }
+    Ok(())
 }
 
 pub(super) fn run_gate_cmd(args: &[String]) {
@@ -349,7 +364,12 @@ pub(super) fn run_gate_cmd(args: &[String]) {
         req.data_dir = Some(cli_data_dir.unwrap_or_else(default_store_data_dir));
     }
     let gate_data_dir = req.data_dir.clone().unwrap_or_else(default_store_data_dir);
-    merge_session_completed_tools(&mut req, &gate_data_dir);
+    if let Err(err) = merge_session_completed_tools(&mut req, &gate_data_dir) {
+        if mode == HookMode::Enforce {
+            eprintln!("Vestige Gate [OP-ORDER-STATE-CORRUPT]: {err}");
+            std::process::exit(2);
+        }
+    }
     let hook_t0 = Instant::now();
     let (verdict, receipt) = eval_with_permit_and_receipt(&req, write_receipt, mode);
     let gate_latency_us = u32::try_from(hook_t0.elapsed().as_micros()).unwrap_or(u32::MAX);

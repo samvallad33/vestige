@@ -424,6 +424,7 @@ pub(super) fn note_stop_failure(g: &mut Global, inp: &Input) {
         "unknown".to_string()
     };
     let s = g.session(&inp.session);
+    s.ledger.amnesia_guard = true;
     s.ledger.stop_failure = Some(StopSnap {
         error,
         files: s.ledger.edited.clone(),

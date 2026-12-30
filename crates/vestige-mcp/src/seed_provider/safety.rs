@@ -201,7 +201,7 @@ pub(super) fn check_symlink_escape(cwd: Option<&str>, file_path: Option<&str>) -
         cwd_path.join(candidate)
     };
     let Ok(canonical_root) = fs::canonicalize(cwd_path) else {
-        return false;
+        return true;
     };
     let mut probe = joined.as_path();
     let mut saw_symlink = false;

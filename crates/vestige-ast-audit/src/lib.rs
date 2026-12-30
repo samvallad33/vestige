@@ -8,7 +8,9 @@
 //!   in `apps/dashboard/src/**` or `crates/vestige-observatory/src/**`.
 //! - **AST-004**: Zero sloppy, tautological, zero-assertion, mock-daemon (`"vestige-attached/1"`),
 //!   unauthorized `--control-plane`, or `|| true` exit-code-masked tests.
+//! - **AST-005**: Zero runtime advisory warnings or soft-fail escape hatches in enforcement crates.
 
+mod advisory_warning;
 pub mod fail_open;
 pub mod junit;
 pub mod lexer;
@@ -34,6 +36,7 @@ pub enum AstRule {
     Ast002Q16FloatDrift,
     Ast003SyntheticUiTelemetry,
     Ast004SloppyTest,
+    Ast005NoAdvisoryWarning,
 }
 
 impl AstRule {
@@ -43,6 +46,7 @@ impl AstRule {
             Self::Ast002Q16FloatDrift => "AST-002",
             Self::Ast003SyntheticUiTelemetry => "AST-003",
             Self::Ast004SloppyTest => "AST-004",
+            Self::Ast005NoAdvisoryWarning => "AST-005",
         }
     }
 }
@@ -307,6 +311,9 @@ fn audit_rust_file(rel_path: &str, src: &str, findings: &mut Vec<Finding>) {
 
     // Rule AST-004: Sloppy, tautological, zero-assertion, mock-daemon, & `--control-plane` tests
     tests_audit::audit_rust_tests(rel_path, is_integration_test, &tokens, findings);
+
+    // Rule AST-005: Ban runtime advisory warnings and soft-fail escape hatches
+    advisory_warning::scan_file(rel_path, src, findings);
 }
 
 fn is_crate_integration_test_path(rel_path: &str) -> bool {

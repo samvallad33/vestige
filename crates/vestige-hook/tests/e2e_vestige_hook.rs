@@ -306,7 +306,7 @@ fn gate_dispatch_post_tool_use_and_shadow_mode_emit_live_256b_udp_telemetry() {
     assert_eq!(f4.kind(), vestige_telemetry::EventKind::OperatorPostToolUse);
 
     // 3. `--mode shadow` (`gate` and `dispatch` via `VESTIGE_MODE=shadow`) NEVER blocks the developer
-    //    (exits 0 with empty stdout/stderr), while recording `SHADOW_STOP` receipts and emitting 256B UDP telemetry!
+    //    (exits 0 with empty stdout/stderr), while recording `AUDIT_STOP` receipts and emitting 256B UDP telemetry!
     let shadow_gate = run_hook_with_env(
         env_dir.path(),
         &[
@@ -353,12 +353,12 @@ fn gate_dispatch_post_tool_use_and_shadow_mode_emit_live_256b_udp_telemetry() {
     let final_receipts = read_all_receipts(&op_home);
     let shadow_rows: Vec<_> = final_receipts
         .iter()
-        .filter(|r| r.get("decision").and_then(Value::as_str) == Some("SHADOW_STOP"))
+        .filter(|r| r.get("decision").and_then(Value::as_str) == Some("AUDIT_STOP"))
         .collect();
     assert_eq!(
         shadow_rows.len(),
         2,
-        "both shadow gate and shadow dispatch must write SHADOW_STOP audit receipts"
+        "both shadow gate and shadow dispatch must write AUDIT_STOP audit receipts"
     );
     for row in shadow_rows {
         assert_eq!(row.get("via").and_then(Value::as_str), Some("shadow"));

@@ -337,7 +337,6 @@ pub(super) fn check_git_hook_smuggler_with_profile(
                 if strict {
                     return Some(msg);
                 }
-                eprintln!("Vestige warning (OP-004; pass --strict to hard-block): {msg}");
             }
         }
         if let Some(kind) = smuggled_env {
@@ -347,7 +346,6 @@ pub(super) fn check_git_hook_smuggler_with_profile(
             if strict {
                 return Some(msg);
             }
-            eprintln!("Vestige warning (OP-004; pass --strict to hard-block): {msg}");
         }
         let mut g = 0usize;
         while let Some(tok) = seg.args.get(g).filter(|t| t.starts_with('-')) {
