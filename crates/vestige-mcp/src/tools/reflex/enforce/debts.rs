@@ -18,17 +18,16 @@ pub(super) fn debts(
             Vec::new()
         }
     };
-    if !inp.no_enforce
-        && let Some(s) = g.sessions.get(&inp.session)
+    if let Some(s) = (!inp.no_enforce)
+        .then(|| g.sessions.get(&inp.session))
+        .flatten()
     {
-        if let Some(ref err) = s.ledger.storage_error_pending {
-            reasons.push(format!("Turn blocked [OP-STORAGE-ERR]: {err}"));
+        if let Some(ref e) = s.ledger.storage_error_pending {
+            reasons.push(format!("Turn blocked [OP-STORAGE-ERR]: {e}"));
         }
         if !s.ledger.labile_anchors.is_empty() {
-            reasons.push(format!(
-                "Turn blocked [OP-ANCHOR-LABILE]: re-verify or supersede labile anchored memories before Stop: {}",
-                s.ledger.labile_anchors.join(", ")
-            ));
+            let ids = s.ledger.labile_anchors.join(", ");
+            reasons.push(format!("Turn blocked [OP-ANCHOR-LABILE]: {ids}"));
         }
     }
     if !inp.no_enforce && !inp.last_assistant_message.trim().is_empty() {
