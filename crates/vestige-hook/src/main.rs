@@ -1844,7 +1844,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 )
                 .unwrap_or(0)
                 .min(2_500);
-                let mut replay_res = replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0);
+                let replay_res = replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0);
                 if replay_res.is_err() && !no_enforce {
                     if let Err(err) = try_autostart_daemon(&data_dir) {
                         eprintln!("vestige-hook: daemon autostart failed: {err}");
@@ -1856,19 +1856,11 @@ fn run_dispatch_cmd(args: &[String]) {
                     )
                     .unwrap_or(0)
                     .min(2_500);
-                    if retry_ms > 0 {
-                        replay_res =
-                            replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500);
+                    if retry_ms > 0
+                        && replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500).is_err()
+                    {
+                        // Lines remain queued on disk until the next replay.
                     }
-                }
-                if let Err(replay_err) = replay_res
-                    && !no_enforce
-                {
-                    emit_dispatch_output(format_dispatch_stop_block(
-                        &rt_lower,
-                        &format!("Vestige gate (OP-SPOOL-REPLAY-FAIL): {replay_err}"),
-                    ));
-                    return;
                 }
             }
             let rfx_params = json!({
@@ -1996,16 +1988,7 @@ fn run_dispatch_cmd(args: &[String]) {
                     }
                     return;
                 }
-                DaemonRpcResult::Timeout(msg) => {
-                    if !no_enforce {
-                        exit_fail_closed(
-                            &rt_lower,
-                            true,
-                            &format!(
-                                "Vestige gate (OP-HOOK-TIMEOUT): Reflex server timed out on Stop ({msg}); blocked fail-closed."
-                            ),
-                        );
-                    }
+                DaemonRpcResult::Timeout(_msg) => {
                     if no_enforce
                         && let Some(out) = attach_system_message_for_dialect(
                             &rt_lower,
@@ -2350,8 +2333,7 @@ fn run_dispatch_cmd(args: &[String]) {
                     )
                     .unwrap_or(0)
                     .min(2_500);
-                    let mut replay_res =
-                        replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0);
+                    let replay_res = replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0);
                     if replay_res.is_err() && !no_enforce {
                         if let Err(err) = try_autostart_daemon(&data_dir) {
                             eprintln!("vestige-hook: daemon autostart failed: {err}");
@@ -2363,19 +2345,12 @@ fn run_dispatch_cmd(args: &[String]) {
                         )
                         .unwrap_or(0)
                         .min(2_500);
-                        if retry_ms > 0 {
-                            replay_res =
-                                replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500);
+                        if retry_ms > 0
+                            && replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500)
+                                .is_err()
+                        {
+                            // Lines remain queued on disk until the next replay.
                         }
-                    }
-                    if let Err(replay_err) = replay_res
-                        && !no_enforce
-                    {
-                        emit_dispatch_output(format_dispatch_stop_block(
-                            &rt_lower,
-                            &format!("Vestige gate (OP-SPOOL-REPLAY-FAIL): {replay_err}"),
-                        ));
-                        return;
                     }
                 }
                 let fwd_tool_input = sanitize_tool_input_for_ipc(&forward_subagent_tool_input(
@@ -2446,17 +2421,7 @@ fn run_dispatch_cmd(args: &[String]) {
                             println!("{out}");
                         }
                     }
-                    DaemonRpcResult::Timeout(msg) => {
-                        if !no_enforce {
-                            exit_fail_closed(
-                                &rt_lower,
-                                true,
-                                &format!(
-                                    "Vestige gate (OP-HOOK-TIMEOUT): Reflex server timed out on SubagentStop ({msg}); blocked fail-closed."
-                                ),
-                            );
-                        }
-                    }
+                    DaemonRpcResult::Timeout(_msg) => {}
                     DaemonRpcResult::Unreachable(_)
                     | DaemonRpcResult::ErrorReply(_)
                     | DaemonRpcResult::BadReply(_) => {
@@ -2692,7 +2657,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 )
                 .unwrap_or(0)
                 .min(2_500);
-                let mut replay_res = replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0);
+                let replay_res = replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0);
                 if replay_res.is_err() && !no_enforce {
                     if let Err(err) = try_autostart_daemon(&data_dir) {
                         eprintln!("vestige-hook: daemon autostart failed: {err}");
@@ -2704,20 +2669,11 @@ fn run_dispatch_cmd(args: &[String]) {
                     )
                     .unwrap_or(0)
                     .min(2_500);
-                    if retry_ms > 0 {
-                        replay_res =
-                            replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500);
+                    if retry_ms > 0
+                        && replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500).is_err()
+                    {
+                        // Lines remain queued on disk until the next replay.
                     }
-                }
-                if let Err(replay_err) = replay_res
-                    && !no_enforce
-                {
-                    emit_dispatch_output(format_dispatch_pretool_deny(
-                        &rt_lower,
-                        "OP-SPOOL-REPLAY-FAIL",
-                        &format!("Vestige gate (OP-SPOOL-REPLAY-FAIL): {replay_err}"),
-                    ));
-                    return;
                 }
             }
             {
@@ -2870,12 +2826,10 @@ fn run_dispatch_cmd(args: &[String]) {
                 }
             }
             ReflexPreToolVerdict::CouldNotCheck { reason, is_timeout } => {
-                if !no_enforce && !exempt_read {
-                    let rule_code = if is_timeout {
-                        "OP-HOOK-TIMEOUT"
-                    } else {
-                        "OP-DAEMON-UNREACHABLE"
-                    };
+                if is_timeout {
+                    emit_dispatch_allow(&rt_lower, None);
+                } else if !no_enforce && !exempt_read {
+                    let rule_code = "OP-DAEMON-UNREACHABLE";
                     let fail_verdict = EvalVerdict {
                         deny: true,
                         rule_id: Some(rule_code.into()),
@@ -2902,13 +2856,6 @@ fn run_dispatch_cmd(args: &[String]) {
                         gate_latency_us,
                         stop_receipt.as_ref(),
                     );
-                    if is_timeout {
-                        exit_fail_closed(
-                            &rt_lower,
-                            false,
-                            &format!("Vestige gate (OP-HOOK-TIMEOUT): {reason}"),
-                        );
-                    }
                     emit_dispatch_pretool_deny_with_sys(
                         &rt_lower,
                         "OP-DAEMON-UNREACHABLE",

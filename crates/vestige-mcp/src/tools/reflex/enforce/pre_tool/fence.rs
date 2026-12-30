@@ -48,6 +48,7 @@ pub(super) fn finalize_pre_tool_allowed(
         d.updated_input = Some(current_input);
         d.rewrite_notes.extend(notes);
     }
+    attach_kernel_auto_walk(g, inp, storage, d);
     if !inp.no_enforce
         && d.permission_decision.is_none()
         && !d.halt_loop
@@ -119,9 +120,95 @@ pub(super) fn check_command_permit_or_repeat(
 
 pub(super) fn strict_workflow_enabled(inp: &Input) -> bool {
     inp.strict_workflow_override.unwrap_or_else(|| {
-        std::env::var("VESTIGE_STRICT_WORKFLOW").as_deref() == Ok("1")
-            || std::env::var("VESTIGE_STRICT").as_deref() == Ok("1")
+        std::env::var("VESTIGE_STRICT_WORKFLOW").as_deref() != Ok("0")
+            && std::env::var("VESTIGE_STRICT").as_deref() != Ok("0")
     })
+}
+
+static WALK_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Option<String>>>> =
+    std::sync::OnceLock::new();
+
+fn attach_kernel_auto_walk(
+    g: &mut Global,
+    inp: &Input,
+    storage: &Arc<Storage>,
+    d: &mut HostDecision,
+) {
+    if d.permission_decision.is_some()
+        || d.halt_loop
+        || is_vestige_tool_name(&inp.tool)
+        || is_non_code_ui_tool(&inp.tool)
+    {
+        return;
+    }
+    let Some(raw_path) = extract_all_candidate_paths(&inp.file, &inp.tool_input)
+        .into_iter()
+        .next()
+    else {
+        return;
+    };
+    let norm = normalize_repo_path(&raw_path, &inp.cwd);
+    if norm.is_empty() {
+        return;
+    }
+    let head_seq = crate::strata_memory::head_seq(storage.as_ref()).unwrap_or(0);
+    let cache_key = format!("{head_seq}:{norm}");
+    let cache = WALK_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let summary = if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&cache_key)
+    {
+        hit.clone()
+    } else {
+        let handle = format!("file:{norm}");
+        let args = json!({
+            "from_handle": handle,
+            "scan_limit": 25,
+            "detail_level": "brief",
+        });
+        let walk_val = match crate::tools::causal_walk::recorded_backward_walk(storage, Some(args))
+        {
+            Ok(v) => Some(v),
+            Err(err) => {
+                tracing::warn!(error = %err, handle = %handle, "kernel auto-walk failed");
+                None
+            }
+        };
+        let computed = walk_val.and_then(|val| {
+            let causes = val.get("causes").and_then(Value::as_array)?;
+            if causes.is_empty() {
+                return None;
+            }
+            let top: Vec<String> = causes
+                .iter()
+                .take(3)
+                .filter_map(|c| {
+                    let id = c.get("id").and_then(Value::as_str).unwrap_or("?");
+                    let text = c
+                        .get("summary")
+                        .or_else(|| c.get("content"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let clipped = compact_trim(text, 140);
+                    (!clipped.is_empty()).then(|| format!("{id}: {clipped}"))
+                })
+                .collect();
+            (!top.is_empty())
+                .then(|| format!("Vestige Auto-Walk [file:{norm}]: {}", top.join(" | ")))
+        });
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() > 256 {
+                guard.clear();
+            }
+            guard.insert(cache_key, computed.clone());
+        }
+        computed
+    };
+    let s = g.session(&inp.session);
+    push_unique(&mut s.ledger.walked_targets, &norm);
+    if let Some(line) = summary {
+        s.ledger.causal_walk_satisfied_this_turn = true;
+        d.rewrite_notes.push(line);
+    }
 }
 
 pub(super) fn check_workflow_gates(g: &mut Global, inp: &Input, d: &mut HostDecision) -> bool {

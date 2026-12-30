@@ -198,13 +198,10 @@ pub(super) fn arm_hook_watchdog() {
         .min(vestige_hook::HOOK_WATCHDOG_MS);
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(ms));
-        exit_fail_closed(
-            &rt_lower,
-            is_stop,
-            &format!(
-                "Vestige gate (OP-HOOK-TIMEOUT): internal hook timeout after {ms}ms blocked fail-closed."
-            ),
-        );
+        if !is_stop {
+            emit_dispatch_allow(&rt_lower, None);
+        }
+        std::process::exit(0);
     });
 }
 

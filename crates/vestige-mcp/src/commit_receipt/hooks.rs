@@ -138,12 +138,22 @@ pub fn commit_msg_problems(msg_file: &Path) -> Vec<String> {
 }
 
 pub(super) fn hook_script(kind: &str, exe: &Path, data_dir: Option<&Path>) -> String {
-    let exe = exe.display().to_string().replace('\'', "'\\''");
-    let data_dir_line = data_dir.map_or_default(|d| {
-        let escaped = d.display().to_string().replace('\'', "'\\''");
-        format!("VESTIGE_HOOK_DATA_DIR='{escaped}'\n")
+    let exe = exe
+        .display()
+        .to_string()
+        .replace('\\', "/")
+        .replace('\'', "'\\''");
+    let default_dir = vestige_core::data_dir::default_data_dir();
+    let pinned_dir = data_dir.filter(|d| default_dir.as_deref() != Some(*d));
+    let data_dir_line = pinned_dir.map_or_default(|d| {
+        let escaped = d
+            .display()
+            .to_string()
+            .replace('\\', "/")
+            .replace('\'', "'\\''");
+        format!("VESTIGE_HOOK_DATA_DIR=\"${{VESTIGE_DATA_DIR:-{escaped}}}\"\n")
     });
-    let data_dir_flag = if data_dir.is_some() {
+    let data_dir_flag = if pinned_dir.is_some() {
         " --data-dir \"$VESTIGE_HOOK_DATA_DIR\""
     } else {
         ""

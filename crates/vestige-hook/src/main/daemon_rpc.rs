@@ -278,7 +278,8 @@ pub(super) fn try_daemon_tool_call_once(
                         ) || (cfg!(windows) && err.raw_os_error() == Some(231)))
                             && Instant::now() < deadline =>
                     {
-                        let sleep_ms = (1 + attempt.saturating_mul(2)).min(25);
+                        let jitter = u64::from(std::process::id() % 7);
+                        let sleep_ms = (1 + attempt.saturating_mul(2) + jitter).min(30);
                         attempt = attempt.saturating_add(1);
                         let remaining = deadline.saturating_duration_since(Instant::now());
                         std::thread::sleep(Duration::from_millis(sleep_ms).min(remaining));

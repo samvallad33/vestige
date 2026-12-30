@@ -37,7 +37,7 @@ impl ProactiveInjection {
     }
 }
 
-fn compact_trim(raw: &str, max_chars: usize) -> String {
+pub(in crate::tools::reflex) fn compact_trim(raw: &str, max_chars: usize) -> String {
     let single = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = single.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
@@ -280,7 +280,9 @@ pub(super) fn proactive_handle_lines(
         }
     }
 
-    // Standing owner/hardware constraints: fire even when the prompt names no `file:` handle.
+    // Standing owner/hardware constraints: fire even when the prompt names no `file:` handle,
+    // scoped to the active git root while preserving global directives without a `git-root:` tag.
+    let active_git_root = find_git_root_for(&inp.cwd);
     let retired = match storage.superseded_node_ids() {
         Ok(set) => set,
         Err(err) => {
@@ -299,6 +301,26 @@ pub(super) fn proactive_handle_lines(
             if node.suppression_count > 0 || !node.is_currently_valid() {
                 continue;
             }
+            if let Some(ref root) = active_git_root {
+                let mut has_git_root_tag = false;
+                let mut matches_root = false;
+                for tag in &node.tags {
+                    if let Some(tr) = tag.strip_prefix("git-root:") {
+                        has_git_root_tag = true;
+                        let norm_tr = tr.replace('\\', "/");
+                        if norm_tr
+                            .trim_end_matches('/')
+                            .eq_ignore_ascii_case(root.trim_end_matches('/'))
+                        {
+                            matches_root = true;
+                            break;
+                        }
+                    }
+                }
+                if has_git_root_tag && !matches_root {
+                    continue;
+                }
+            }
             if let Some(entry) = classify_node(&node, standing_tag, false, now_ts) {
                 candidates.push(entry);
             }
@@ -316,7 +338,7 @@ pub(super) fn proactive_handle_lines(
     rsb_receipts.sort_by_key(|r| {
         std::cmp::Reverse(r.get("timestamp_ms").and_then(Value::as_i64).unwrap_or(0))
     });
-    for r in rsb_receipts {
+    for r in &rsb_receipts {
         let (Some(new_q), Some(old_q)) = (
             r.get("new_stability_q").and_then(Value::as_i64),
             r.get("old_stability_q").and_then(Value::as_i64),
@@ -378,7 +400,7 @@ pub(super) fn proactive_handle_lines(
         records.push(rec);
     }
     s.ledger.last_proactive_injections.extend(records);
-    lines.extend(rsb_receipt_lines(storage.as_ref(), &matched_ids, 2));
+    lines.extend(rsb_receipt_lines_from(&rsb_receipts, &matched_ids, 2));
     lines
 }
 
@@ -390,11 +412,27 @@ pub(super) fn rsb_receipt_lines(
     if memory_ids.is_empty() || max_lines == 0 {
         return Vec::new();
     }
+    let receipts = match storage.salience_receipts() {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(error = %err, "rsb_receipt_lines failed loading salience receipts");
+            return Vec::new();
+        }
+    };
+    rsb_receipt_lines_from(&receipts, memory_ids, max_lines)
+}
+
+fn rsb_receipt_lines_from(
+    receipts: &[Value],
+    memory_ids: &[String],
+    max_lines: usize,
+) -> Vec<String> {
+    if memory_ids.is_empty() || max_lines == 0 {
+        return Vec::new();
+    }
     let id_set: HashSet<&str> = memory_ids.iter().map(String::as_str).collect();
-    let mut matching: Vec<Value> = storage
-        .salience_receipts()
-        .unwrap_or_default()
-        .into_iter()
+    let mut matching: Vec<&Value> = receipts
+        .iter()
         .filter(|r| {
             r.get("memory_id")
                 .and_then(Value::as_str)

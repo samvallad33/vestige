@@ -119,6 +119,23 @@ pub(super) fn handle_flow(
                 explicit_scope,
             )));
         }
+        if handle.eq_ignore_ascii_case("vst:focusing") {
+            return Some(
+                crate::cognitive_kernel::build_focusing_inventory(
+                    storage.as_ref(),
+                    explicit_scope,
+                    5,
+                )
+                .map(|inv| {
+                    json!({
+                        "handle": "vst:focusing",
+                        "kind": "virtual_focusing",
+                        "status": "resolved",
+                        "focusing": inv,
+                    })
+                }),
+            );
+        }
         let mut resolved_handle = handle.to_string();
         let mut resolution = resolve_scoped(&resolved_handle);
         if resolution.ids.is_empty()

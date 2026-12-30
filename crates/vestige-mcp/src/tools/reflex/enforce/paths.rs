@@ -113,27 +113,44 @@ pub(super) fn canonicalize_deepest_path(p: &str) -> String {
     p.to_string()
 }
 
+static GIT_ROOT_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Option<String>>>> =
+    std::sync::OnceLock::new();
+
 pub(super) fn find_git_root_for(start: &str) -> Option<String> {
     if start.trim().is_empty() {
         return None;
+    }
+    let cache = GIT_ROOT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(start)
+    {
+        return hit.clone();
     }
     let canon = canonicalize_deepest_path(&lexical_collapse_slashes(start));
     let mut cur = Path::new(&canon);
     if cur.is_file() {
         cur = cur.parent()?;
     }
+    let mut found = None;
     for _ in 0..32 {
         if cur.join(".git").exists() {
-            return Some(strip_verbatim_win_prefix(
+            found = Some(strip_verbatim_win_prefix(
                 cur.to_string_lossy().replace('\\', "/"),
             ));
+            break;
         }
         let Some(parent) = cur.parent() else {
             break;
         };
         cur = parent;
     }
-    None
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(start.to_string(), found.clone());
+    }
+    found
 }
 
 pub(super) fn strip_dir_prefix_rel(full: &str, base: &str) -> Option<String> {
