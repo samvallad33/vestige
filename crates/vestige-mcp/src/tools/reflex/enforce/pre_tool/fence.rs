@@ -123,6 +123,7 @@ pub(super) fn check_command_permit_or_repeat(
     false
 }
 
+#[allow(dead_code)]
 pub(super) fn is_blind_file_read_tool(tool: &str) -> bool {
     !is_vestige_tool_name(tool)
         && matches!(
@@ -447,29 +448,18 @@ pub(super) fn cmd_rule_deny_reason(inp: &Input, storage: &Storage) -> Option<Str
                 && node.is_currently_valid()
                 && scope.matches(&node.tags)
             {
-                let is_authority = node.node_type == "rule"
-                    || node
-                        .tags
-                        .iter()
-                        .any(|t| matches!(t.as_str(), "owner-directive" | "pinned"));
-                let lower = node.content.to_ascii_lowercase();
-                let is_prohibition = [
-                    "never ",
-                    "do not ",
-                    "don't ",
-                    "avoid ",
-                    "forbid ",
-                    "ban ",
-                    "must not ",
-                ]
-                .iter()
-                .any(|p| lower.contains(p));
-                if is_authority || is_prohibition {
-                    let code = if is_authority {
-                        "OP-CMD-RULE"
-                    } else {
-                        "OP-CMD-MEMORY"
-                    };
+                let is_unapproved_proposal = node
+                    .tags
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case("rule-proposal"));
+                let is_authority = !is_unapproved_proposal
+                    && (node.node_type == "rule"
+                        || node
+                            .tags
+                            .iter()
+                            .any(|t| matches!(t.as_str(), "owner-directive" | "pinned")));
+                if is_authority {
+                    let code = "OP-CMD-RULE";
                     let summary = node
                         .content
                         .split_whitespace()

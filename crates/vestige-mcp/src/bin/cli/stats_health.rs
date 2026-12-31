@@ -294,8 +294,12 @@ pub(super) fn cli_data_dir() -> anyhow::Result<PathBuf> {
     if let Some(path) = CLI_DATA_DIR.get() {
         return Ok(path.clone());
     }
-    if let Some(value) = env::var_os("VESTIGE_DATA_DIR").filter(|v| !v.is_empty()) {
-        return Ok(expand_tilde(PathBuf::from(value)));
+    if let Some(value) = env::var_os("VESTIGE_DATA_DIR") {
+        let s = value.to_string_lossy();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Ok(expand_tilde(PathBuf::from(trimmed)));
+        }
     }
     vestige_core::data_dir::default_data_dir()
         .ok_or_else(|| anyhow::anyhow!("Could not determine project directories"))

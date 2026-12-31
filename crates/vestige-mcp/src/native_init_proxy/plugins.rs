@@ -155,8 +155,16 @@ pub(super) fn install_cline_hook_scripts(
         )?;
         if cfg!(windows) {
             let ps_path = hooks_dir.join(format!("{ev}.ps1"));
-            let hook_ps = hook_bin.display().to_string().replace('\'', "''");
-            let data_ps = data_dir.display().to_string().replace('\'', "''");
+            let hook_ps = hook_bin
+                .display()
+                .to_string()
+                .replace('\\', "/")
+                .replace('\'', "''");
+            let data_ps = data_dir
+                .display()
+                .to_string()
+                .replace('\\', "/")
+                .replace('\'', "''");
             let (ps_fallback, ps_fail_code) = if ev == "PreToolUse" {
                 (
                     r#"Write-Output '{"cancel":true,"errorMessage":"Vestige PreToolUse hook failed (fail-closed)."}'"#,

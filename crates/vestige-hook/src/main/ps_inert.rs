@@ -99,9 +99,33 @@ fn read_ps(text: &str) -> Option<PsText> {
 }
 
 /// The inner `$(...)` bodies of `raw` when the whole statement is a value, else `None`.
+fn is_ps_safe_escape(b: u8) -> bool {
+    matches!(
+        b.to_ascii_lowercase(),
+        b'n' | b'r' | b't' | b'0' | b'a' | b'b' | b'f' | b'v' | b'"' | b'\'' | b'$' | b'`'
+    )
+}
+
+fn has_unrecognized_ps_backtick(shell: &str) -> bool {
+    let bytes = shell.as_bytes();
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'`' {
+            if let Some(&nx) = bytes.get(i + 1)
+                && is_ps_safe_escape(nx)
+            {
+                i += 2;
+                continue;
+            }
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn value_bodies(raw: &str) -> Option<Vec<&str>> {
     let text = read_ps(raw)?;
-    // Closing braces left over from the enclosing block are not arguments.
     let end = raw
         .trim_end_matches(|c: char| c == '}' || c.is_whitespace())
         .len();
@@ -109,11 +133,21 @@ fn value_bodies(raw: &str) -> Option<Vec<&str>> {
     let assigned = raw
         .strip_prefix('$')
         .and_then(|rest| rest.split_once('='))
-        .filter(|(name, _)| {
-            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        .and_then(|(name, rhs)| {
+            let trimmed_name = name.trim_end();
+            let valid = !trimmed_name.is_empty()
+                && trimmed_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !valid {
+                return None;
+            }
+            let rhs_trim = rhs.trim_start();
+            let rhs_offset = 1 + name.len() + 1 + (rhs.len() - rhs_trim.len());
+            Some((rhs_trim, rhs_offset))
         });
     let is_value = match assigned {
-        Some((name, rhs)) => rhs.starts_with("$(") || is_literal(name.len() + 2),
+        Some((rhs_trim, rhs_offset)) => rhs_trim.starts_with("$(") || is_literal(rhs_offset),
         None => is_literal(0),
     };
     is_value.then(|| {
@@ -130,7 +164,7 @@ pub(super) fn ps_inert_values(is_ps: bool, shell: &str, segs: &mut Vec<ParsedSeg
     let mut inert = PsInert::default();
     // Backticks, here-strings, block comments and typographic quotes change where PowerShell
     // ends a string. A POSIX shell in the command runs a quoted string as a command name.
-    let unreadable = shell.contains('`')
+    let unreadable = has_unrecognized_ps_backtick(shell)
         || shell.contains("<#")
         || shell.contains("@'")
         || shell.contains("@\"")

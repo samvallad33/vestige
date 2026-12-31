@@ -47,15 +47,44 @@ pub(super) fn read_merge_policy_file(data_dir: &Path) -> Result<Option<MergePoli
     )))
 }
 
+pub(super) fn rename_with_windows_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let backoffs = [5u64, 10, 20, 40, 80, 160];
+    let mut last_err = None;
+    for attempt in 0..=backoffs.len() {
+        match std::fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if attempt < backoffs.len()
+                    && (err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32 | 33))) =>
+            {
+                last_err = Some(err);
+                if let Some(&ms) = backoffs.get(attempt) {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
+}
+
 pub(super) fn write_merge_policy_file(
     data_dir: &Path,
     policy: &MergePolicy,
 ) -> Result<(), StorageError> {
     let bytes = serde_json::to_vec(policy)
         .map_err(|err| StorageError::Init(format!("merge policy encode failed: {err}")))?;
-    let tmp = data_dir.join(format!("{MERGE_POLICY_FILE}.tmp"));
+    let tmp = data_dir.join(format!("{MERGE_POLICY_FILE}.{}.tmp", std::process::id()));
     std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, merge_policy_path(data_dir))?;
+    let dst = merge_policy_path(data_dir);
+    if let Err(err) = rename_with_windows_retry(&tmp, &dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(StorageError::Io(err));
+    }
     Ok(())
 }
 

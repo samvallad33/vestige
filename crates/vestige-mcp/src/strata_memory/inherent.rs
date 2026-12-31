@@ -181,9 +181,13 @@ impl StrataMemory {
         if let Some(obj) = stamps.as_object_mut() {
             obj.insert(key.to_string(), json!(at_ms));
         }
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         std::fs::write(&tmp, serde_json::to_vec(&stamps)?)?;
-        std::fs::rename(&tmp, &path)
+        let res = super::merge::rename_with_windows_retry(&tmp, &path);
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
     }
 
     pub(super) fn lock(&self) -> StoreGuard<'_> {

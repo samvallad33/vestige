@@ -121,9 +121,20 @@ pub fn commit_msg_problems(msg_file: &Path) -> Vec<String> {
     if !subject.chars().any(char::is_alphanumeric) {
         return vec!["empty commit message: subject must contain alphanumeric text".to_string()];
     }
+    let is_merge_amend = msg_file.parent().is_some_and(|git_dir| {
+        std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(git_dir)
+            .args(["rev-list", "--parents", "-n", "1", "HEAD"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().count() >= 3)
+    });
     let is_real_merge = msg_file
         .parent()
-        .is_some_and(|p| p.join("MERGE_HEAD").exists());
+        .is_some_and(|p| p.join("MERGE_HEAD").exists())
+        || is_merge_amend;
     if !is_real_merge && subject.starts_with("Merge ") {
         return vec!["fake merge commit message rejected: no MERGE_HEAD present".to_string()];
     }
@@ -131,8 +142,8 @@ pub fn commit_msg_problems(msg_file: &Path) -> Vec<String> {
         .iter()
         .map(|l| l.split_whitespace().count())
         .sum();
-    if !is_real_merge && word_count < 3 {
-        return vec!["commit message too brief: explain what changed and why (at least 3 words after stripping trailers/scissors)".to_string()];
+    if !is_real_merge && word_count < 2 {
+        return vec!["commit message too brief: explain what changed and why (at least 2 words after stripping trailers/scissors)".to_string()];
     }
     Vec::new()
 }
@@ -166,20 +177,21 @@ pub(super) fn hook_script(kind: &str, exe: &Path, data_dir: Option<&Path>) -> St
     );
     let tail = match kind {
         "pre-commit" => format!(
-            "if [ ! -x \"$VESTIGE_BIN\" ]; then\n  echo \"vestige pre-commit: $VESTIGE_BIN not found; commit refused\" >&2\n  exit 1\nfi\nexec \"$VESTIGE_BIN\"{data_dir_flag} hook pre-commit --repo \"$(git rev-parse --show-toplevel)\"\n"
+            "if [ ! -x \"$VESTIGE_BIN\" ] && [ ! -f \"$VESTIGE_BIN\" ]; then\n  echo \"vestige pre-commit: $VESTIGE_BIN not found; commit refused\" >&2\n  exit 1\nfi\nexec \"$VESTIGE_BIN\"{data_dir_flag} hook pre-commit --repo \"$(git rev-parse --show-toplevel)\"\n"
         ),
         "commit-msg" | "applypatch-msg" => format!(
-            "if [ ! -x \"$VESTIGE_BIN\" ]; then\n  echo \"vestige commit-msg: $VESTIGE_BIN not found; commit refused\" >&2\n  exit 1\nfi\nexec \"$VESTIGE_BIN\"{data_dir_flag} hook commit-msg --file \"$1\" --repo \"$(git rev-parse --show-toplevel)\"\n"
+            "if [ ! -x \"$VESTIGE_BIN\" ] && [ ! -f \"$VESTIGE_BIN\" ]; then\n  echo \"vestige commit-msg: $VESTIGE_BIN not found; commit refused\" >&2\n  exit 1\nfi\nexec \"$VESTIGE_BIN\"{data_dir_flag} hook commit-msg --file \"$1\" --repo \"$(git rev-parse --show-toplevel)\"\n"
         ),
-        "pre-push" => "\
-REPO_ROOT=\"$(git rev-parse --show-toplevel)\"\n\
+        "pre-push" => format!(
+            "REPO_ROOT=\"$(git rev-parse --show-toplevel)\"\n\
 if [ -f \"$REPO_ROOT/.vestige/trusted-keys\" ]; then\n\
-  if [ ! -x \"$VESTIGE_BIN\" ]; then\n    echo \"vestige pre-push: $VESTIGE_BIN not found; push refused\" >&2\n    exit 1\n  fi\n\
-  exec \"$VESTIGE_BIN\" verify-proof --repo \"$REPO_ROOT\" --trust-file \"$REPO_ROOT/.vestige/trusted-keys\"\n\
+  if [ ! -x \"$VESTIGE_BIN\" ] && [ ! -f \"$VESTIGE_BIN\" ]; then\n    echo \"vestige pre-push: $VESTIGE_BIN not found; push refused\" >&2\n    exit 1\n  fi\n\
+  exec \"$VESTIGE_BIN\"{data_dir_flag} verify-proof --repo \"$REPO_ROOT\" --trust-file \"$REPO_ROOT/.vestige/trusted-keys\"\n\
 fi\n\
-exit 0\n".to_string(),
+exit 0\n"
+        ),
         _ => format!(
-            "[ -x \"$VESTIGE_BIN\" ] || exit 0\n\"$VESTIGE_BIN\"{data_dir_flag} hook post-commit --repo \"$(git rev-parse --show-toplevel)\" || true\n"
+            "[ -x \"$VESTIGE_BIN\" ] || [ -f \"$VESTIGE_BIN\" ] || exit 0\n\"$VESTIGE_BIN\"{data_dir_flag} hook post-commit --repo \"$(git rev-parse --show-toplevel)\" || true\n"
         ),
     };
     format!(

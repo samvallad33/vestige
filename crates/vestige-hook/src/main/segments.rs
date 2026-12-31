@@ -83,7 +83,11 @@ pub(super) fn split_top_level_segments_with_ops(cmd: &str) -> Vec<(String, Optio
         // cannot hide post-breakout commands inside quotes.
         let (alt, _) = split_top_level_segments_inner(cmd, false);
         if alt.len() > out.len() {
-            out.extend(alt);
+            for (seg, op) in alt {
+                if !out.iter().any(|(existing, _)| existing == &seg) {
+                    out.push((seg, op));
+                }
+            }
         }
     }
     out

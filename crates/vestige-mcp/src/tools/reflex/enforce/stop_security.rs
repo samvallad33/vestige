@@ -61,21 +61,7 @@ pub(super) fn stop_decision(
             push_unique(&mut s.ledger.subagent_stopped_with_debt, &inp.agent);
         }
     }
-    let has_hard_security_debt = reasons.iter().any(|r| {
-        r.contains("[COGNITIVE-KERNEL]")
-            || r.contains("[OP-STORAGE-DEGRADED]")
-            || r.contains("[MEM-RULE]")
-    });
-    if !reasons.is_empty() && (inp.stop_hook_active || blocks >= 2) && !has_hard_security_debt {
-        let advisory = format!(
-            "[VESTIGE-STOP-ADVISORY] Allowing stop after {} block(s) to prevent an infinite loop. Remaining open debt(s): {}",
-            blocks,
-            reasons.join(" | ")
-        );
-        d.system_message = Some(match d.system_message.take() {
-            Some(prev) => format!("{prev}\n{advisory}"),
-            None => advisory,
-        });
+    if !reasons.is_empty() && (inp.stop_hook_active || blocks >= 2) {
         return;
     }
     let (mut reason, next, overdue) = apply_valve(blocks, &reasons);
@@ -294,13 +280,13 @@ pub(super) fn build_ready_remember_call_json(
         "tags": tags,
         "content": content,
         "decision_why": {
-            "root_cause": "Describe the bug or requirement that prompted this change",
-            "invariant": "Describe the condition future edits must preserve",
+            "root_cause": "<FILL IN: describe the bug or requirement that prompted this change>",
+            "invariant": "<FILL IN: describe the condition future edits must preserve>",
             "rejected_alternatives": [{
-                "alternative": "Leaving previous unguarded implementation unchanged",
-                "why_rejected": "Failed to satisfy the required invariant for this change"
+                "alternative": "<FILL IN: rejected approach or code token>",
+                "why_rejected": "<FILL IN: why that alternative fails the invariant>"
             }],
-            "verification": "Describe the test command and observed pass output"
+            "verification": "<FILL IN: exact test command and observed pass output>"
         },
         "links": links,
     })

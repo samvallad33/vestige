@@ -46,6 +46,7 @@ pub(super) async fn finalize_fossilize(
     }
 
     let mut captured_any_anchors = false;
+    let mut warnings: Vec<String> = Vec::new();
     if let Some(repo_root) = ctx.repo_dir_opt
         && Path::new(repo_root).is_dir()
         && !ctx.anchor_drafts.is_empty()
@@ -74,6 +75,7 @@ pub(super) async fn finalize_fossilize(
                 }
                 Err(err) => {
                     tracing::error!(error = %err, "record_code_anchors failed");
+                    warnings.push(format!("record_code_anchors failed: {err}"));
                 }
             }
         }
@@ -100,6 +102,7 @@ pub(super) async fn finalize_fossilize(
                         .collect();
                     if let Err(err) = storage.record_code_anchors(&migrated) {
                         tracing::error!(old_id = %old_id, error = %err, "migrating code anchors failed");
+                        warnings.push(format!("migrating code anchors from {old_id} failed: {err}"));
                     }
                 }
             }
@@ -113,11 +116,13 @@ pub(super) async fn finalize_fossilize(
                     Ok(_) => true,
                     Err(err) => {
                         tracing::error!(old_id = %old_id, error = %err, "suppress_memory fallback failed");
+                        warnings.push(format!("suppress_memory fallback for {old_id} failed: {err}"));
                         false
                     }
                 },
                 Err(err) => {
                     tracing::error!(old_id = %old_id, error = %err, "supersede_with_successor failed");
+                    warnings.push(format!("supersede_with_successor for {old_id} failed: {err}"));
                     false
                 }
             };
@@ -126,6 +131,7 @@ pub(super) async fn finalize_fossilize(
                     vestige_hook::rules::remove_memory_rules(storage.data_dir(), old_id)
                 {
                     tracing::error!(old_id = %old_id, error = %err, "remove_memory_rules failed");
+                    warnings.push(format!("remove_memory_rules for {old_id} failed: {err}"));
                 }
                 crate::cognitive_kernel::on_node_suppressed(storage.as_ref(), old_id);
                 explicitly_superseded_ids.push(old_id.clone());
@@ -203,7 +209,10 @@ pub(super) async fn finalize_fossilize(
                     source_data: node.source.clone(),
                     scope: Some(ctx.scope.to_string()),
                 };
-                let _ = storage.save_intention(&intent_rec);
+                if let Err(err) = storage.save_intention(&intent_rec) {
+                    tracing::error!(node_id = %node.id, error = %err, "save_intention failed");
+                    warnings.push(format!("save_intention for {} failed: {err}", node.id));
+                }
             }
             if !ctx.machine_receipt && !ctx.is_subagent_quarantined && prov_admitted {
                 if !bootstrapped_rules {
@@ -489,6 +498,9 @@ pub(super) async fn finalize_fossilize(
         }
         if !standing_policies.is_empty() {
             obj.insert("standing_policies".to_string(), json!(standing_policies));
+        }
+        if !warnings.is_empty() {
+            obj.insert("warnings".to_string(), json!(warnings));
         }
         if let Some(dw) = ctx.validated_decision_why {
             obj.insert("decision_why".to_string(), json!(dw));

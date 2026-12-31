@@ -1,8 +1,9 @@
 use super::{
     DECISION_WHY_HEADER, DecisionWhy, HAS_DECISION_WHY_TAG, REJECTED_ALT_TAG_PREFIX, Value,
     canonicalize_code_spacing, canonicalize_code_untyped, collapse_single_line,
-    contains_ident_bounded, extract_backticked_tokens, is_ident_only, parse_rejected_entry_str,
-    parse_rejected_value, split_all_outside_backticks, strip_executable_code_only,
+    contains_ident_bounded, contains_token_bounded, extract_backticked_tokens, is_ident_only,
+    parse_rejected_entry_str, parse_rejected_value, split_all_outside_backticks,
+    strip_executable_code_only,
 };
 
 impl DecisionWhy {
@@ -135,12 +136,29 @@ impl DecisionWhy {
         })
     }
 
+    pub(super) fn is_unfilled_template_placeholder(s: &str) -> bool {
+        let lower = s.trim().to_ascii_lowercase();
+        lower.contains("<fill in")
+            || lower.contains("fill in:")
+            || matches!(
+                lower.as_str(),
+                "describe the bug or requirement that prompted this change"
+                    | "describe the condition future edits must preserve"
+                    | "leaving previous unguarded implementation unchanged"
+                    | "failed to satisfy the required invariant for this change"
+                    | "describe the test command and observed pass output"
+            )
+    }
+
     pub(super) fn is_substantive_clause(
         s: &str,
         min_alnum_chars: usize,
         min_alnum_words: usize,
     ) -> bool {
         let trimmed = s.trim();
+        if Self::is_unfilled_template_placeholder(trimmed) {
+            return false;
+        }
         trimmed.chars().filter(|c| c.is_alphanumeric()).count() >= min_alnum_chars
             && trimmed
                 .split_whitespace()
@@ -151,6 +169,9 @@ impl DecisionWhy {
 
     pub(super) fn is_substantive_verification(s: &str) -> bool {
         let trimmed = s.trim();
+        if Self::is_unfilled_template_placeholder(trimmed) {
+            return false;
+        }
         let alnum_chars = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
         if alnum_chars < 6 {
             return false;
@@ -196,12 +217,13 @@ impl DecisionWhy {
         };
         let valid_rejected = !candidate.rejected_alternatives.is_empty()
             && candidate.rejected_alternatives.iter().all(|r| {
-                r.alternative
-                    .trim()
-                    .chars()
-                    .filter(|c| c.is_alphanumeric())
-                    .count()
-                    >= 2
+                !Self::is_unfilled_template_placeholder(&r.alternative)
+                    && r.alternative
+                        .trim()
+                        .chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .count()
+                        >= 2
                     && Self::is_substantive_clause(&r.why_rejected, 8, 2)
                     && !r
                         .alternative
@@ -333,11 +355,11 @@ impl DecisionWhy {
             } else {
                 let canon_tok = canonicalize_code_spacing(tok);
                 let untyped_tok = canonicalize_code_untyped(tok);
-                raw_code.contains(tok)
-                    || (!canon_tok.is_empty() && canon_code.contains(&canon_tok))
+                contains_token_bounded(raw_code, tok)
+                    || (!canon_tok.is_empty() && contains_token_bounded(canon_code, &canon_tok))
                     || (!untyped_tok.is_empty()
                         && untyped_tok.contains('=')
-                        && untyped_code.contains(&untyped_tok))
+                        && contains_token_bounded(untyped_code, &untyped_tok))
             }
         };
 
@@ -363,7 +385,7 @@ impl DecisionWhy {
         old_file_text: Option<&str>,
         shell_cmd: &str,
     ) -> Option<(String, String)> {
-        if shell_cmd.trim().is_empty() {
+        if shell_cmd.trim().is_empty() || is_non_code_write_shell_cmd(shell_cmd) {
             return None;
         }
         let canon_new = canonicalize_code_spacing(shell_cmd);
@@ -378,11 +400,11 @@ impl DecisionWhy {
             } else {
                 let canon_tok = canonicalize_code_spacing(tok);
                 let untyped_tok = canonicalize_code_untyped(tok);
-                raw_text.contains(tok)
-                    || (!canon_tok.is_empty() && canon_text.contains(&canon_tok))
+                contains_token_bounded(raw_text, tok)
+                    || (!canon_tok.is_empty() && contains_token_bounded(canon_text, &canon_tok))
                     || (!untyped_tok.is_empty()
                         && untyped_tok.contains('=')
-                        && untyped_text.contains(&untyped_tok))
+                        && contains_token_bounded(untyped_text, &untyped_tok))
             }
         };
 
@@ -418,10 +440,24 @@ pub(super) fn is_plain_code_like_token(tok: &str) -> bool {
     {
         return true;
     }
-    // camelCase or PascalCase code identifier
-    let has_upper = t.bytes().any(|b| b.is_ascii_uppercase());
-    let has_lower = t.bytes().any(|b| b.is_ascii_lowercase());
-    has_upper && has_lower && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    // camelCase (fooBar) or multi-hump PascalCase (HttpClient / Sha256),
+    // excluding plain single-word TitleCase English words (Timeout, Fallback, Cache, Retry, Default).
+    if !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    let bytes = t.as_bytes();
+    let starts_upper = bytes[0].is_ascii_uppercase();
+    let has_lower = bytes.iter().any(|b| b.is_ascii_lowercase());
+    let has_upper_after_first = bytes[1..].iter().any(|b| b.is_ascii_uppercase());
+    let has_lower_to_upper = bytes
+        .windows(2)
+        .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase());
+    let has_digit = bytes.iter().any(|b| b.is_ascii_digit());
+    if starts_upper {
+        has_lower && (has_lower_to_upper || has_digit)
+    } else {
+        has_lower && has_upper_after_first
+    }
 }
 
 pub(super) fn extract_plain_code_alternative(alt: &str) -> Option<String> {
@@ -449,4 +485,178 @@ pub(super) fn extract_plain_code_alternative(alt: &str) -> Option<String> {
         return Some(trimmed.to_string());
     }
     None
+}
+
+fn is_non_code_write_shell_cmd(shell_cmd: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut segments: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = shell_cmd.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            cur.push(ch);
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if ch == '>' {
+                return false;
+            }
+            if matches!(ch, ';' | '|' | '\n')
+                || (ch == '&' && chars.get(i + 1) == Some(&'&'))
+            {
+                let trimmed = cur.trim();
+                if !trimmed.is_empty() {
+                    segments.push(trimmed.to_string());
+                }
+                cur.clear();
+                i += if ch == '&' || (ch == '|' && chars.get(i + 1) == Some(&'|')) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+        }
+        cur.push(ch);
+        i += 1;
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        segments.push(tail.to_string());
+    }
+    !segments.is_empty() && segments.iter().all(|seg| is_safe_shell_segment(seg))
+}
+
+fn is_safe_shell_segment(seg: &str) -> bool {
+    let mut words = seg.split_whitespace();
+    let Some(first) = words.next() else {
+        return true;
+    };
+    let exe = first.rsplit(['/', '\\']).next().unwrap_or(first);
+    match exe {
+        "git" => matches!(
+            words.next(),
+            Some("commit" | "add" | "status" | "diff" | "log" | "show" | "blame" | "branch" | "rev-parse")
+        ),
+        "cat" | "head" | "tail" | "grep" | "rg" | "ag" | "find" | "ls" | "wc" | "stat"
+        | "file" | "echo" | "printf" | "pwd" | "which" | "test" | "[" => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod v731_regression_tests {
+    use super::super::RejectedAlternative;
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rejects_unfilled_stop_template_placeholders() {
+        let blank_old = json!({
+            "decision_why": {
+                "root_cause": "Describe the bug or requirement that prompted this change",
+                "invariant": "Describe the condition future edits must preserve",
+                "rejected_alternatives": [{
+                    "alternative": "Leaving previous unguarded implementation unchanged",
+                    "why_rejected": "Failed to satisfy the required invariant for this change"
+                }],
+                "verification": "Describe the test command and observed pass output"
+            }
+        });
+        let err_old = DecisionWhy::validate_required(&blank_old, "edited src/app.rs")
+            .expect_err("old unfilled template must be rejected");
+        assert!(err_old.contains(&"MISSING_DECISION_WHY_ROOT_CAUSE"));
+        assert!(err_old.contains(&"MISSING_DECISION_WHY_VERIFICATION"));
+
+        let blank_new = json!({
+            "decision_why": {
+                "root_cause": "<FILL IN: describe the bug or requirement that prompted this change>",
+                "invariant": "<FILL IN: describe the condition future edits must preserve>",
+                "rejected_alternatives": [{
+                    "alternative": "<FILL IN: rejected approach or code token>",
+                    "why_rejected": "<FILL IN: why that alternative fails the invariant>"
+                }],
+                "verification": "<FILL IN: exact test command and observed pass output>"
+            }
+        });
+        assert!(
+            DecisionWhy::validate_required(&blank_new, "edited src/app.rs").is_err(),
+            "new <FILL IN> template must be rejected"
+        );
+    }
+
+    #[test]
+    fn rejected_tokens_skip_file_paths_instead_of_and_titlecase() {
+        let dw = DecisionWhy {
+            root_cause: "Checkout double-charged on retry".into(),
+            invariant: "Use `idempotency_key` for every charge".into(),
+            rejected_alternatives: vec![RejectedAlternative {
+                alternative: "Use `idempotency_key` instead of `retry_without_key` in `src/checkout.js` with Timeout Cache".into(),
+                why_rejected: "Causes duplicate Stripe charges on retry".into(),
+            }],
+            verification: "cargo test checkout_idempotency passed".into(),
+        };
+        let toks: Vec<String> = dw.rejected_tokens().into_iter().map(|(t, _)| t).collect();
+        assert!(
+            toks.iter().any(|t| t == "retry_without_key"),
+            "expected rejected token `retry_without_key`, got {toks:?}"
+        );
+        assert!(
+            !toks.iter().any(|t| t.contains("src/checkout.js")),
+            "file path must not be banned: {toks:?}"
+        );
+        assert!(
+            !toks.iter().any(|t| t == "idempotency_key"),
+            "approved token before `instead of` must not be banned: {toks:?}"
+        );
+        assert!(
+            !toks.iter().any(|t| t == "Timeout" || t == "Cache"),
+            "TitleCase prose words must not be banned: {toks:?}"
+        );
+    }
+
+    #[test]
+    fn counterfactual_respects_token_boundaries() {
+        let dw = DecisionWhy {
+            root_cause: "Too few retries".into(),
+            invariant: "Use MAX_RETRIES = 20".into(),
+            rejected_alternatives: vec![RejectedAlternative {
+                alternative: "`MAX_RETRIES=2`".into(),
+                why_rejected: "Drops transient failures".into(),
+            }],
+            verification: "cargo test retries passed".into(),
+        };
+        assert!(
+            dw.check_counterfactual_violation(None, "const MAX_RETRIES = 20;").is_none(),
+            "MAX_RETRIES=2 must not collide with MAX_RETRIES = 20"
+        );
+        assert!(
+            dw.check_counterfactual_violation(None, "const MAX_RETRIES = 2;").is_some(),
+            "exact MAX_RETRIES = 2 must still be caught"
+        );
+    }
 }

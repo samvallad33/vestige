@@ -111,7 +111,59 @@ pub(super) fn canonicalize_code_untyped(s: &str) -> String {
     canonicalize_code_spacing(&strip_type_annotations_before_eq(s))
 }
 
+fn is_file_path_or_ext(token: &str) -> bool {
+    if token.contains(char::is_whitespace) {
+        return false;
+    }
+    if token.contains('/') || token.contains('\\') {
+        return true;
+    }
+    let lower = token.to_ascii_lowercase();
+    lower.rsplit_once('.').is_some_and(|(_, ext)| {
+        matches!(
+            ext,
+            "js" | "ts" | "tsx" | "jsx" | "rs" | "py" | "go" | "json" | "md" | "toml" | "yml" | "yaml" | "sh" | "ps1"
+        )
+    })
+}
+
+fn slice_rejected_clause(text: &str) -> &str {
+    let lower = text.to_ascii_lowercase();
+    let best = [" instead of ", " rather than "]
+        .into_iter()
+        .filter_map(|kw| lower.rfind(kw).map(|idx| idx + kw.len()))
+        .max();
+    best.and_then(|start| text.get(start..)).unwrap_or(text)
+}
+
+pub(super) fn contains_token_bounded(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let is_id = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    let check_before = needle.chars().next().is_some_and(is_id);
+    let check_after = needle.chars().next_back().is_some_and(is_id);
+    haystack.match_indices(needle).any(|(at, _)| {
+        let before_ok = !check_before
+            || haystack
+                .get(..at)
+                .unwrap_or("")
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_id(c));
+        let after_ok = !check_after
+            || haystack
+                .get(at + needle.len()..)
+                .unwrap_or("")
+                .chars()
+                .next()
+                .is_none_or(|c| !is_id(c));
+        before_ok && after_ok
+    })
+}
+
 pub(super) fn extract_backticked_tokens(text: &str) -> Vec<String> {
+    let text = slice_rejected_clause(text);
     let mut out = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -150,6 +202,7 @@ pub(super) fn extract_backticked_tokens(text: &str) -> Vec<String> {
             let candidate = stripped.trim();
             if (3..=96).contains(&candidate.len())
                 && !candidate.chars().any(char::is_control)
+                && !is_file_path_or_ext(candidate)
                 && !out.iter().any(|existing| existing == candidate)
             {
                 out.push(candidate.to_string());

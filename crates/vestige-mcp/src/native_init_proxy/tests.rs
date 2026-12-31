@@ -124,7 +124,7 @@ fn every_hook_timeout_clears_the_watchdog() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn events_that_can_block_do_so_when_the_hook_fails() -> Result<(), Box<dyn Error>> {
-    let expected = ["PreCompact", "PreToolUse", "UserPromptSubmit"];
+    let expected = ["PreToolUse"];
     let catalog = build_catalog(Path::new("home"), true);
     let claude = catalog
         .iter()

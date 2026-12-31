@@ -163,15 +163,18 @@ pub(super) fn handle_flow(
             Ok(list) => list,
             Err(err) => return Some(Err(err.to_string())),
         };
+        let scan_capped = nodes.len() >= 200;
+        let check_ts = opts.valid_at.unwrap_or_else(Utc::now);
         let mut live: Vec<KnowledgeNode> = nodes
             .into_iter()
-            .filter(|n| n.suppression_count == 0 && n.is_currently_valid())
+            .filter(|n| n.suppression_count == 0 && n.is_valid_at(check_ts))
             .collect();
         live.sort_by(|a, b| {
             b.stability
                 .total_cmp(&a.stability)
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
         });
+        let truncated = scan_capped || live.len() > cap;
         live.truncate(cap);
         let detail = opts.detail_level.unwrap_or("summary");
         let items: Vec<Value> = live
@@ -182,6 +185,7 @@ pub(super) fn handle_flow(
             "mode": "recent",
             "scope": sc,
             "count": items.len(),
+            "truncated": truncated,
             "results": items,
         })));
     }
@@ -200,11 +204,13 @@ pub(super) fn handle_flow(
             Ok(list) => list,
             Err(err) => return Some(Err(err.to_string())),
         };
+        let scan_capped = nodes.len() >= 400;
+        let check_ts = opts.valid_at.unwrap_or_else(Utc::now);
         let mut matched: Vec<KnowledgeNode> = nodes
             .into_iter()
             .filter(|n| {
                 n.suppression_count == 0
-                    && n.is_currently_valid()
+                    && n.is_valid_at(check_ts)
                     && n.tags
                         .iter()
                         .any(|t| t.to_ascii_lowercase().starts_with(&prefix_lower))
@@ -215,6 +221,7 @@ pub(super) fn handle_flow(
                 .total_cmp(&a.stability)
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
         });
+        let truncated = scan_capped || matched.len() > cap;
         matched.truncate(cap);
         let detail = opts.detail_level.unwrap_or("summary");
         let items: Vec<Value> = matched
@@ -226,6 +233,7 @@ pub(super) fn handle_flow(
             "tag_prefix": prefix,
             "scope": sc,
             "count": items.len(),
+            "truncated": truncated,
             "results": items,
         })));
     }
@@ -447,12 +455,26 @@ pub(super) fn handle_resolution_payload(
             "discovered_handles": cands,
         });
     }
-    let detail = resolution
-        .handle_required
-        .unwrap_or_else(|| HANDLE_REQUIRED_DETAIL.to_string());
+    if let Some(detail) = resolution.handle_required {
+        return json!({
+            "error": "handle_required",
+            "detail": detail,
+            "candidates": [],
+            "discovered_handles": [],
+        });
+    }
+    if !handle.trim().is_empty() {
+        return json!({
+            "error": "not_found",
+            "detail": format!("no memory matched handle '{handle}'"),
+            "handle": handle,
+            "candidates": [],
+            "discovered_handles": [],
+        });
+    }
     json!({
         "error": "handle_required",
-        "detail": detail,
+        "detail": HANDLE_REQUIRED_DETAIL.to_string(),
         "candidates": [],
         "discovered_handles": [],
     })

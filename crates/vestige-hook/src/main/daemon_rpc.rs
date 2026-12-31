@@ -15,7 +15,7 @@ pub(super) enum DaemonRpcResult {
 #[derive(Debug, Clone)]
 pub(super) enum ReflexPreToolVerdict {
     Allow { context: Option<String> },
-    Deny { reason: String },
+    Deny { reason: String, owner_policy: bool },
     CouldNotCheck { reason: String, is_timeout: bool },
 }
 
@@ -278,10 +278,13 @@ pub(super) fn try_daemon_tool_call_once(
                         ) || (cfg!(windows) && err.raw_os_error() == Some(231)))
                             && Instant::now() < deadline =>
                     {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
                         let jitter = u64::from(std::process::id() % 7);
                         let sleep_ms = (1 + attempt.saturating_mul(2) + jitter).min(30);
                         attempt = attempt.saturating_add(1);
-                        let remaining = deadline.saturating_duration_since(Instant::now());
                         std::thread::sleep(Duration::from_millis(sleep_ms).min(remaining));
                     }
                     Err(err) => {
@@ -343,17 +346,33 @@ pub(super) fn try_daemon_tool_call_detailed(
     timeout_ms: u64,
     startup_retry_ms: u64,
 ) -> DaemonRpcResult {
+    let total_deadline = Instant::now() + Duration::from_millis(timeout_ms.max(startup_retry_ms));
     let retry_deadline = Instant::now() + Duration::from_millis(startup_retry_ms);
     let mut attempt = 0u64;
     loop {
-        let res = try_daemon_tool_call_once(data_dir, opcode, tool_name, arguments, timeout_ms);
+        let remaining_call_ms = u64::try_from(
+            total_deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        if remaining_call_ms == 0 {
+            return DaemonRpcResult::Timeout(format!(
+                "daemon RPC budget exhausted after {timeout_ms}ms"
+            ));
+        }
+        let call_timeout = timeout_ms.min(remaining_call_ms);
+        let res = try_daemon_tool_call_once(data_dir, opcode, tool_name, arguments, call_timeout);
         match res {
             DaemonRpcResult::Unreachable(_)
                 if startup_retry_ms > 0 && Instant::now() < retry_deadline =>
             {
+                let remaining = retry_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return res;
+                }
                 let sleep_ms = (35 + attempt.saturating_mul(25)).min(120);
                 attempt = attempt.saturating_add(1);
-                let remaining = retry_deadline.saturating_duration_since(Instant::now());
                 std::thread::sleep(Duration::from_millis(sleep_ms).min(remaining));
             }
             other => return other,
@@ -377,10 +396,10 @@ pub(super) fn try_daemon_tool_call(
 /// How long a check that can block waits for the server's answer. A server reading a large store for the
 /// first time takes seconds, and giving up on it refuses a call no rule is about. It stays inside the
 /// 12 seconds the hook itself has (`arm_hook_watchdog`).
-pub(super) const BLOCKING_ANSWER_MS: u64 = 8_000;
+pub(super) const BLOCKING_ANSWER_MS: u64 = 4_500;
 
 /// How long a hook that starts the server has for all of it: the start and the first answer.
-pub(super) const COLD_START_MS: u64 = 10_500;
+pub(super) const COLD_START_MS: u64 = 9_500;
 
 pub(super) fn try_daemon_reflex_detailed(
     data_dir: &Path,
@@ -420,14 +439,19 @@ pub(super) fn try_daemon_reflex_detailed_with_reload(
             match crate::daemon_start::reload_stale_daemon(data_dir, reply_sha) {
                 Ok(true) => {
                     let spent = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-                    let remaining_ms = timeout_ms.saturating_sub(spent).max(1_500);
+                    let remaining_ms = timeout_ms.saturating_sub(spent);
+                    if remaining_ms < 250 {
+                        return DaemonRpcResult::Timeout(
+                            "insufficient RPC budget remaining after daemon reload".into(),
+                        );
+                    }
                     return try_daemon_tool_call_detailed(
                         data_dir,
                         1,
                         "session",
                         &args,
                         remaining_ms,
-                        2_000,
+                        remaining_ms.min(1_500),
                     );
                 }
                 Ok(false) => {

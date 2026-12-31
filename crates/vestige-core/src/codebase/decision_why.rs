@@ -13,7 +13,7 @@ mod record;
 mod strip;
 use canon::{
     canonicalize_code_spacing, canonicalize_code_untyped, contains_ident_bounded,
-    extract_backticked_tokens, is_ident_only,
+    contains_token_bounded, extract_backticked_tokens, is_ident_only,
 };
 use parse::{
     collapse_single_line, is_ascii_ident_byte, parse_rejected_entry_str, parse_rejected_value,

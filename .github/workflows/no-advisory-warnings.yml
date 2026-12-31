@@ -51,6 +51,7 @@ jobs:
 
           # 1. Explicit advisory warning stderr/stdout strings
           check_pattern "AST-005a" 'Vestige warning'
+          check_pattern "AST-005a2" 'Vestige advisory|VESTIGE-STOP-.*ADVISORY|demoted_ctx'
           check_pattern "AST-005b" 'muted.*(allowing|dispatch)'
           check_pattern "AST-005c" 'daemon check skipped'
           check_pattern "AST-005d" 'spool replay deferred'
@@ -91,3 +92,8 @@ jobs:
 
       - name: Execute AST audit binary
         run: cargo run --locked -p vestige-ast-audit -- --workspace-root .
+
+      - name: Zero Rust compiler warnings (--workspace --all-targets -D warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --locked --workspace --all-targets

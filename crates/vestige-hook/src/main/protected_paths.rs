@@ -210,18 +210,23 @@ pub(super) fn is_protected_kernel_path_with_context(
         .iter()
         .any(|bin_path| p == bin_path.as_str());
 
+    let is_tmp_fixture = p.starts_with("/tmp/")
+        || p.starts_with("/private/tmp/")
+        || p.starts_with("/var/tmp/")
+        || p.contains("/appdata/local/temp/");
     // 2. Always-protected kernel, state, agent hook configs, and Referee Lock paths.
     let always_protected = hits_default_data_dir
         || hits_custom_data_dir
         || hits_hook_binary
-        || [
-            ".operator",
-            ".vestige",
-            ".codex",
-            ".gemini/config/plugins/vestige",
-        ]
-        .iter()
-        .any(|d| has_path_component(&p, d) || has_path_component(rel, d))
+        || has_path_component(&p, ".gemini/config/plugins/vestige")
+        || has_path_component(rel, ".gemini/config/plugins/vestige")
+        || (!is_tmp_fixture
+            && [".operator", ".vestige", ".codex"]
+                .iter()
+                .any(|d| has_path_component(&p, d) || has_path_component(rel, d)))
+        || [".vestige/policy.toml", ".codex/hooks.json", ".codex/config.toml"]
+            .iter()
+            .any(|f| p.ends_with(&format!("/{f}")) || rel == *f)
         || [".git/hooks/", ".claude/hooks/", ".gemini/hooks/"]
             .iter()
             .any(|d| p.contains(&format!("/{d}")) || rel.starts_with(d))
@@ -317,12 +322,43 @@ pub(super) fn is_protected_attach_token_path(path: &str) -> bool {
 
 pub(super) fn check_protected_attach_token_shell(segs: &[ParsedSeg]) -> Option<String> {
     for seg in segs {
-        let lower = seg.raw.to_ascii_lowercase();
-        for tok in ATTACH_TOKENS {
-            if lower.contains(tok) {
-                return Some(format!(
-                    "Agent shell access to Vestige internal attach/auth token `{tok}` is blocked (OP-005)."
-                ));
+        let exe = seg.exe.as_str();
+        let candidates: Vec<String> = if matches!(
+            exe,
+            "rg" | "ripgrep" | "grep" | "egrep" | "fgrep" | "findstr" | "select-string"
+        ) {
+            super::extract_search_tool_file_operands(exe, &seg.args)
+                .into_iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect()
+        } else if exe == "git"
+            && seg.args.first().is_some_and(|sub| {
+                matches!(
+                    sub.to_ascii_lowercase().as_str(),
+                    "log" | "diff" | "show" | "status" | "blame" | "commit"
+                )
+            })
+        {
+            continue;
+        } else if exe == "cargo"
+            && seg.args.first().is_some_and(|sub| {
+                matches!(
+                    sub.to_ascii_lowercase().as_str(),
+                    "test" | "nextest" | "check" | "clippy" | "build"
+                )
+            })
+        {
+            continue;
+        } else {
+            vec![seg.raw.to_ascii_lowercase()]
+        };
+        for cand in candidates {
+            for tok in ATTACH_TOKENS {
+                if cand.contains(tok) {
+                    return Some(format!(
+                        "Agent shell access to Vestige internal attach/auth token `{tok}` is blocked (OP-005)."
+                    ));
+                }
             }
         }
     }

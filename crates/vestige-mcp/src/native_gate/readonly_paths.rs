@@ -1,4 +1,56 @@
-use super::{Path, contains_invisible_smuggling_char};
+use super::{
+    Path, contains_invisible_smuggling_char, split_native_shell_segments,
+    tokenize_native_shell_segment,
+};
+
+fn has_unsafe_native_readonly_meta(cmd: &str) -> bool {
+    let chars: Vec<char> = cmd.chars().collect();
+    let (mut sq, mut dq, mut i) = (false, false, 0usize);
+    while let Some(&c) = chars.get(i) {
+        if c == '\\' && !sq && let Some(&next) = chars.get(i + 1) {
+            if !dq || matches!(next, '"' | '\\' | '$' | '`') {
+                i += 2;
+                continue;
+            }
+        }
+        if c == '\'' && !dq {
+            sq = !sq;
+            i += 1;
+            continue;
+        }
+        if c == '"' && !sq {
+            dq = !dq;
+            i += 1;
+            continue;
+        }
+        if dq && (c == '`' || (c == '$' && chars.get(i + 1) == Some(&'('))) {
+            return true;
+        }
+        if !sq && !dq {
+            if matches!(c, '\n' | '\r' | '`' | '<' | '(' | ')' | '{' | '}' | '@' | '$') {
+                return true;
+            }
+            if c == '&' {
+                let prev = i.checked_sub(1).and_then(|p| chars.get(p)).copied();
+                let next = chars.get(i + 1).copied();
+                if next == Some('&') {
+                    i += 2;
+                    continue;
+                }
+                if prev == Some('>') && next.is_some_and(|d| matches!(d, '1' | '2')) {
+                    i += 1;
+                    continue;
+                }
+                return true;
+            }
+            if c == '>' && has_native_file_redirect_target(&cmd.get(i..).unwrap_or("").to_ascii_lowercase()) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    sq || dq
+}
 
 pub(super) fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
     if cmd.chars().any(contains_invisible_smuggling_char) {
@@ -8,16 +60,35 @@ pub(super) fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) ->
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed.chars().any(|c| {
-        matches!(
-            c,
-            '\n' | '\r' | ';' | '&' | '|' | '`' | '>' | '<' | '\\' | '\'' | '"'
-        )
-    }) || trimmed.contains("$(")
-    {
+    if trimmed.contains("\\\"") || has_unsafe_native_readonly_meta(trimmed) {
         return false;
     }
-    for tok in trimmed.split_whitespace().skip(1) {
+    let segs = split_native_shell_segments(trimmed);
+    if segs.is_empty() {
+        return true;
+    }
+    segs.iter()
+        .all(|seg| is_strictly_readonly_native_single_segment(seg, cwd))
+}
+
+fn is_strictly_readonly_native_single_segment(trimmed: &str, cwd: Option<&str>) -> bool {
+    let raw_toks = tokenize_native_shell_segment(trimmed);
+    let Some(first_raw) = raw_toks.first() else {
+        return true;
+    };
+    if first_raw.contains(['/', '\\']) {
+        return false;
+    }
+    let first_owned = first_raw.to_ascii_lowercase();
+    let args = raw_toks.get(1..).unwrap_or(&[]);
+    let is_search_tool = matches!(first_owned.as_str(), "rg" | "ripgrep" | "grep" | "egrep" | "fgrep");
+    let has_pattern_flag = args.iter().any(|t| {
+        matches!(t.as_str(), "-e" | "--regexp" | "-f" | "--file")
+            || t.starts_with("--regexp=")
+            || t.starts_with("--file=")
+    });
+    let mut seen_positional = 0usize;
+    for tok in args {
         let unquoted = tok.trim_matches(|c: char| matches!(c, '"' | '\''));
         if unquoted.is_empty() {
             continue;
@@ -29,6 +100,11 @@ pub(super) fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) ->
         } else if unquoted.starts_with('-') {
             continue;
         } else {
+            if is_search_tool && !has_pattern_flag && seen_positional == 0 {
+                seen_positional += 1;
+                continue;
+            }
+            seen_positional += 1;
             unquoted
         };
         if !candidate.is_empty() {
@@ -39,7 +115,7 @@ pub(super) fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) ->
         }
     }
     let lower = trimmed.to_ascii_lowercase();
-    let first = lower.split_whitespace().next().unwrap_or("");
+    let first = first_owned.as_str();
     if first == "tail"
         && trimmed
             .split_whitespace()
@@ -204,9 +280,25 @@ pub(super) fn strip_native_ntfs_ads_and_trailing_dots(norm: &str) -> String {
 
 pub(super) fn has_native_file_redirect_target(lower: &str) -> bool {
     let bytes = lower.as_bytes();
-    let mut i = 0;
+    let (mut sq, mut dq, mut i) = (false, false, 0usize);
     while let Some(&b) = bytes.get(i) {
-        if b == b'>' {
+        if b == b'\\' && !sq && let Some(&next) = bytes.get(i + 1) {
+            if !dq || matches!(next, b'"' | b'\\' | b'$' | b'`') {
+                i += 2;
+                continue;
+            }
+        }
+        if b == b'\'' && !dq {
+            sq = !sq;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !sq {
+            dq = !dq;
+            i += 1;
+            continue;
+        }
+        if !sq && !dq && b == b'>' {
             if i > 0 && matches!(bytes.get(i - 1), Some(b'=' | b'-')) {
                 i += 1;
                 continue;

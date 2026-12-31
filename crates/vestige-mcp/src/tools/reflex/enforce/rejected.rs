@@ -413,8 +413,33 @@ pub(super) fn gix_file_matches_head(_base: &str, _rel: &str, _abs: &Path) -> Opt
 
 /// True when the file is exactly what git has checked out and this session has not committed:
 /// the value came from a branch switch, pull or the repo itself, not from the agent.
+fn session_commit_touched_file(base: &str, shas: &[String], rel: &str) -> bool {
+    let rel_norm = rel.trim().trim_start_matches("./").replace('\\', "/");
+    for sha in shas {
+        let out = std::process::Command::new("git")
+            .args(["-C", base, "show", "--name-only", "--pretty=format:", sha])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                if String::from_utf8_lossy(&o.stdout).lines().any(|l| {
+                    l.trim().trim_start_matches("./").replace('\\', "/") == rel_norm
+                }) {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
 pub(super) fn came_from_git(ledger: &TurnLedger, base: &str, rel: &str) -> bool {
-    if !ledger.commits.is_empty() || !ledger.unreceipted.is_empty() {
+    let commit_shas: Vec<String> = ledger.commits.iter().map(|c| c.sha.clone()).collect();
+    if session_commit_touched_file(base, &commit_shas, rel)
+        || session_commit_touched_file(base, &ledger.unreceipted, rel)
+    {
         return false;
     }
     let abs = Path::new(base).join(rel);

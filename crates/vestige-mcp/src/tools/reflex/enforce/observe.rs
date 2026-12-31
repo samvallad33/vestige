@@ -359,8 +359,7 @@ pub(super) fn observe_post_tool_use(
     if is_edit_tool(&inp.tool)
         || (pairing::is_shell(&inp.tool)
             && (is_git_commit(&inp.command)
-                || inp.command.contains("git checkout")
-                || inp.command.contains("git merge")))
+                || super::super::shell_ast::is_git_checkout_or_merge_ast(&inp.command)))
     {
         let touched = (!inp.file.is_empty()).then_some(inp.file.as_str());
         let drifted = crate::cognitive_kernel::sweep_anchor_watch(storage.as_ref(), touched);

@@ -1,5 +1,5 @@
 use super::{
-    Arc, BTreeMap, BlamedCommit, ConnectionRecord, DECISION_WHY_HEADER, DecisionWhy,
+    Arc, BTreeMap, BlamedCommit, ConnectionRecord, DecisionWhy,
     FENCE_MAX_DEPTH, FenceTarget, HAS_DECISION_WHY_TAG, HashMap, HashSet, KnowledgeNode, Path,
     Storage, Value, VecDeque, actor_provenance, blame_target, git_native_zombie_matches,
     git_patch_id_stable, git_stdout, json, node_scoped_to_other_files, parse_fence_target_in_repo,
@@ -224,12 +224,10 @@ pub(super) fn classify_guard_node(
 ) -> (bool, bool, Option<DecisionWhy>, &'static str, bool) {
     let is_pinned = node.tags.iter().any(|t| t == "pinned");
     let parsed_why = DecisionWhy::parse_from_content(&node.content);
-    let has_dw = parsed_why.is_some()
-        || node.tags.iter().any(|t| t == HAS_DECISION_WHY_TAG)
-        || node.content.contains(DECISION_WHY_HEADER);
-    let is_fix_or_revert = matches!(via, "closes" | "closed_by" | "corrects");
+    let has_dw = parsed_why.is_some() || node.tags.iter().any(|t| t == HAS_DECISION_WHY_TAG);
+    let is_revert_or_correction = via == "corrects";
     let actor = actor_provenance(node);
-    let is_critical = is_pinned || has_dw || is_fix_or_revert || actor == "human-git";
+    let is_critical = is_pinned || has_dw || is_revert_or_correction;
     (is_pinned, has_dw, parsed_why, actor, is_critical)
 }
 

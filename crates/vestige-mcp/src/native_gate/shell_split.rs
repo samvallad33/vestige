@@ -55,6 +55,7 @@ pub(super) fn split_native_shell_segments_depth(cmd: &str, depth: u8) -> Vec<Str
     let mut cur = String::new();
     let (mut in_single, mut in_double) = (false, false);
     let (mut paren_depth, mut brace_depth) = (0_usize, 0_usize);
+    let mut saw_escaped_dquote = false;
     let chars: Vec<char> = cmd.chars().collect();
     let mut i = 0;
     while let Some(&c) = chars.get(i) {
@@ -62,6 +63,9 @@ pub(super) fn split_native_shell_segments_depth(cmd: &str, depth: u8) -> Vec<Str
             && !in_single
             && let Some(&next_ch) = chars.get(i + 1)
         {
+            if in_double && next_ch == '"' {
+                saw_escaped_dquote = true;
+            }
             cur.push(c);
             cur.push(next_ch);
             i += 2;
@@ -124,7 +128,7 @@ pub(super) fn split_native_shell_segments_depth(cmd: &str, depth: u8) -> Vec<Str
     if !cur.trim().is_empty() {
         out.push(cur.trim().to_string());
     }
-    if depth == 0 && (in_single || in_double || cmd.contains("\\\"") || cmd.contains("\\'")) {
+    if depth == 0 && (in_single || in_double || saw_escaped_dquote) {
         let mut alt_cur = String::new();
         let (mut alt_single, mut alt_double) = (false, false);
         let push_uniq = |vec: &mut Vec<String>, s: &str| {

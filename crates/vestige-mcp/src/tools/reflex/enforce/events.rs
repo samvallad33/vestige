@@ -189,7 +189,7 @@ pub(super) fn extract_all_candidate_paths(primary: &str, tool_input: &Value) -> 
                 }
             }
         }
-        for patch_key in ["patch", "diff", "input", "command"] {
+        for patch_key in ["patch", "diff", "input"] {
             if let Some(text) = obj.get(patch_key).and_then(Value::as_str)
                 && (text.contains("*** ") || text.contains("diff --git ") || text.contains("+++ "))
             {
@@ -209,7 +209,7 @@ pub(super) fn extract_added_lines_from_patch(diff_text: &str) -> String {
         || diff_text.contains("*** Update File:")
         || diff_text.contains("*** Add File:");
     if !is_diff_shaped {
-        return diff_text.to_string();
+        return String::new();
     }
     let mut added = Vec::new();
     for line in diff_text.lines() {
@@ -246,7 +246,7 @@ pub(super) fn extract_added_write_payload_text(tool_input: &Value) -> Option<Str
             parts.push(s.to_string());
         }
     }
-    for diff_key in ["patch", "diff", "input", "command"] {
+    for diff_key in ["patch", "diff", "input"] {
         if let Some(s) = obj
             .get(diff_key)
             .and_then(Value::as_str)

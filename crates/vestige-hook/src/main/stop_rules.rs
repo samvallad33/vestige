@@ -1,24 +1,46 @@
 use super::*;
 
+#[allow(dead_code)]
+#[allow(dead_code)]
 pub(super) fn check_stop_compiled_rules(
     data_dir: &Path,
     session_id: &str,
     assistant_msg: &str,
 ) -> Option<(String, EvalVerdict)> {
+    check_stop_compiled_rules_for(data_dir, session_id, None, assistant_msg)
+}
+
+pub(super) fn check_stop_compiled_rules_for(
+    data_dir: &Path,
+    session_id: &str,
+    agent_id: Option<&str>,
+    assistant_msg: &str,
+) -> Option<(String, EvalVerdict)> {
     let extra = resolve_extra_rule_dirs(data_dir);
-    check_stop_compiled_rules_in(data_dir, session_id, assistant_msg, extra)
+    check_stop_compiled_rules_in_for(data_dir, session_id, agent_id, assistant_msg, extra)
 }
 
 /// [`check_stop_compiled_rules`] with the extra stores already looked up.
+#[cfg(test)]
 pub(super) fn check_stop_compiled_rules_in(
     data_dir: &Path,
     session_id: &str,
     assistant_msg: &str,
     extra: Result<Vec<PathBuf>, UnreadableRegistry>,
 ) -> Option<(String, EvalVerdict)> {
+    check_stop_compiled_rules_in_for(data_dir, session_id, None, assistant_msg, extra)
+}
+
+pub(super) fn check_stop_compiled_rules_in_for(
+    data_dir: &Path,
+    session_id: &str,
+    agent_id: Option<&str>,
+    assistant_msg: &str,
+    extra: Result<Vec<PathBuf>, UnreadableRegistry>,
+) -> Option<(String, EvalVerdict)> {
     let started = Instant::now();
     if assistant_msg.trim().is_empty() {
-        reset_stop_rule_blocks(data_dir, session_id);
+        reset_stop_rule_blocks(data_dir, session_id, agent_id);
         return None;
     }
     let loaded = extra
@@ -70,7 +92,7 @@ pub(super) fn check_stop_compiled_rules_in(
     }
     let raw_violations = engine.evaluate_stop_message(assistant_msg);
     if raw_violations.is_empty() {
-        reset_stop_rule_blocks(data_dir, session_id);
+        reset_stop_rule_blocks(data_dir, session_id, agent_id);
         return None;
     }
     let waivers = match vestige_hook::rules::waivers::load_active_waivers(data_dir) {
@@ -96,10 +118,10 @@ pub(super) fn check_stop_compiled_rules_in(
         })
         .collect();
     if violations.is_empty() {
-        reset_stop_rule_blocks(data_dir, session_id);
+        reset_stop_rule_blocks(data_dir, session_id, agent_id);
         return None;
     }
-    let counter_path = stop_block_counter_path(data_dir, session_id);
+    let counter_path = stop_block_counter_path(data_dir, session_id, agent_id);
     let prev_blocks = fs::read_to_string(&counter_path)
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
@@ -108,6 +130,7 @@ pub(super) fn check_stop_compiled_rules_in(
         eprintln!(
             "vestige-hook: allowing stop after {prev_blocks} consecutive compiled-rule blocks to prevent infinite loop"
         );
+        reset_stop_rule_blocks(data_dir, session_id, agent_id);
         return None;
     }
     let next_blocks = prev_blocks.saturating_add(1);
@@ -436,8 +459,32 @@ pub(super) fn has_pending_post_spool(data_dir: &Path) -> bool {
 }
 
 pub(super) fn extract_reflex_rule_code(reason: &str) -> String {
+    if reason.contains("[CORRUPT-STATE]") {
+        return "OP-LEASE-CORRUPT".to_string();
+    }
+    if reason.contains("[HALT ") || reason.contains("[HALT]") || reason.contains("[STEER-HALT") {
+        return "OP-LEASE-HALT".to_string();
+    }
+    if reason.contains("[SCOPE ") || reason.contains("[SCOPE]") {
+        return "OP-LEASE-SCOPE".to_string();
+    }
+    if reason.contains("[CMD-DENY ") || reason.contains("[CMD-DENY]") {
+        return "OP-LEASE-CMD".to_string();
+    }
+    if reason.contains("[BUDGET ") || reason.contains("[BUDGET]") {
+        return "OP-LEASE-BUDGET".to_string();
+    }
+    if reason.contains("[CIRCUIT-BREAKER ") || reason.contains("[CIRCUIT-BREAKER]") {
+        return "OP-LEASE-CIRCUIT".to_string();
+    }
+    if reason.contains("[MUTEX ") || reason.contains("[MUTEX]") {
+        return "OP-LEASE-MUTEX".to_string();
+    }
     const KNOWN: &[&str] = &[
         "OP-REJECTED-ALT",
+        "OP-TEST-LOCK",
+        "OP-INCIDENT-LOCK",
+        "OP-CMD-RULE",
         "ANTI-SPIRAL",
         "OP-CAUSAL-FIRST",
         "OP-WALK-REQUIRED",
@@ -457,7 +504,8 @@ pub(super) fn extract_reflex_rule_code(reason: &str) -> String {
     if let Some(start) = reason.find('[')
         && let Some(end_rel) = reason.get(start + 1..).and_then(|s| s.find(']'))
     {
-        let cand = reason.get(start + 1..start + 1 + end_rel).unwrap_or("");
+        let raw_bracket = reason.get(start + 1..start + 1 + end_rel).unwrap_or("");
+        let cand = raw_bracket.split_whitespace().next().unwrap_or("");
         if !cand.is_empty()
             && cand.len() <= 32
             && cand
@@ -542,6 +590,18 @@ pub(super) fn format_dispatch_deny(
         "copilot" => (
             0,
             Some(json!({ "permissionDecision": "deny", "permissionDecisionReason": msg })),
+            None,
+        ),
+        "opencode" if is_stop => (0, Some(json!({ "decision": "block", "reason": msg })), None),
+        "opencode" => (
+            0,
+            Some(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": msg
+                }
+            })),
             None,
         ),
         "cline" => (

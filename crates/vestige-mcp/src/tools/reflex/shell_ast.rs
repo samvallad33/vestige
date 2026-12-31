@@ -135,6 +135,19 @@ pub fn is_git_commit_ast(command: &str) -> bool {
     })
 }
 
+/// True when any parsed command in `command` invokes `git checkout`, `git switch`, or `git merge`.
+pub fn is_git_checkout_or_merge_ast(command: &str) -> bool {
+    let analysis = analyze_shell(command);
+    analysis.simple_commands.iter().any(|cmd| {
+        git_subcommand(&cmd.words).is_some_and(|(sub, _)| {
+            matches!(
+                sub.to_ascii_lowercase().as_str(),
+                "checkout" | "switch" | "merge"
+            )
+        })
+    })
+}
+
 /// True when any parsed command in `command` mutates git commit history.
 pub fn is_git_history_write_ast(command: &str) -> bool {
     let analysis = analyze_shell(command);

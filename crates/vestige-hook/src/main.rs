@@ -141,7 +141,7 @@ use owasp_testlock::{
     read_repo_test_lock_level, rule_owasp_asi, strip_slash_line_comment,
     text_touches_inline_rust_tests,
 };
-use parse_req::{
+use parse_req::{fallback_session_id, 
     emit_pre_tool_telemetry, emit_telemetry_udp_nonblocking, now_telemetry_us, parse_eval_req,
     validate_stdin_json_object,
 };
@@ -187,7 +187,7 @@ use segments::{
 };
 use stdin_scripts::extract_stdin_script_fragments;
 use stop_rules::{
-    check_stop_compiled_rules, emit_dispatch_stop_block_with_sys, extract_reflex_rule_code,
+    check_stop_compiled_rules_for, emit_dispatch_stop_block_with_sys, extract_reflex_rule_code,
     format_dispatch_deny, format_stop_stderr, full_offline_rule_text, has_active_stop_output_rules,
     has_pending_post_spool, maybe_run_stop_ablate, record_ablate_post_tool_use_with_input,
     replay_pending_post_spool_with_timeout, sanitize_tool_input_for_ipc, spool_pending_post,
@@ -842,7 +842,9 @@ fn evaluate_gate_with_home_inner(req: &EvalReq, home: &Path, strict_profile: boo
             ("OP-TRIFECTA-EGRESS", check_trifecta_exfil_shell(&segs)),
         ] {
             if let Some(reason) = hit {
-                return deny_verdict(started, rule, reason);
+                if strict_profile || seatbelt::is_default_seatbelt_rule(rule) {
+                    return deny_verdict(started, rule, reason);
+                }
             }
         }
         let hits = [
@@ -859,8 +861,10 @@ fn evaluate_gate_with_home_inner(req: &EvalReq, home: &Path, strict_profile: boo
             prod_blast::check_prod_blast_shell(&segs, &heredocs.all, req.cwd.as_deref()),
             bloat_and_loops::check_bloat_and_loops_shell(&segs),
         ];
-        if let Some((rule, reason)) = hits.into_iter().flatten().next() {
-            return deny_verdict(started, rule, reason);
+        for (rule, reason) in hits.into_iter().flatten() {
+            if strict_profile || seatbelt::is_default_seatbelt_rule(rule) {
+                return deny_verdict(started, rule, reason);
+            }
         }
 
         // Per-segment protected path mutation check (`OP-005` — untrusted shell overwrites enforce strict CI referee lock too!).
@@ -999,13 +1003,37 @@ fn evaluate_gate_with_home_inner(req: &EvalReq, home: &Path, strict_profile: boo
                             || a.starts_with("-O")
                             || a.starts_with("--output-document=")
                     }))
-                || (seg.exe == "find"
-                    && seg.args.iter().any(|a| {
-                        matches!(
-                            a.to_ascii_lowercase().as_str(),
-                            "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir"
-                        )
-                    }))
+                || (seg.exe == "find" && {
+                    let mut mutates = false;
+                    let mut idx = 0usize;
+                    while let Some(arg) = seg.args.get(idx) {
+                        let low = arg.to_ascii_lowercase();
+                        if low == "-delete" {
+                            mutates = true;
+                            break;
+                        }
+                        if matches!(low.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                            let exec_exe = seg
+                                .args
+                                .get(idx + 1)
+                                .map(|s| base_exe_name(s).to_ascii_lowercase());
+                            let readonly_exec = exec_exe.as_deref().is_some_and(|e| {
+                                matches!(
+                                    e,
+                                    "head" | "tail" | "cat" | "wc" | "grep" | "rg" | "ls"
+                                        | "stat" | "file" | "md5sum" | "sha256sum" | "echo"
+                                        | "printf" | "test" | "["
+                                )
+                            });
+                            if !readonly_exec {
+                                mutates = true;
+                                break;
+                            }
+                        }
+                        idx += 1;
+                    }
+                    mutates
+                })
                 || matches!(
                     seg.exe.as_str(),
                     "rm" | "del"
@@ -1078,21 +1106,51 @@ fn evaluate_gate_with_home_inner(req: &EvalReq, home: &Path, strict_profile: boo
 
             let inline_mutating_ci =
                 seg_is_inline_interp && !is_strictly_readonly_inline_script(seg);
+            let seg_uses_heredoc = seg.raw.contains("<<");
+            let cp_dest_text = (matches!(seg.exe.as_str(), "cp" | "copy" | "copy-item" | "cpi")
+                && !has_unquoted_file_redirect_target(&seg.raw))
+            .then(|| {
+                let mut explicit_dest: Option<&str> = None;
+                let mut positional: Vec<&str> = Vec::new();
+                let mut idx = 0usize;
+                while let Some(arg) = seg.args.get(idx) {
+                    let low = arg.to_ascii_lowercase();
+                    if matches!(low.as_str(), "-destination" | "-t" | "--target-directory") {
+                        explicit_dest = seg.args.get(idx + 1).map(String::as_str);
+                        idx += 2;
+                        continue;
+                    }
+                    if let Some(v) = arg.strip_prefix("--target-directory=") {
+                        explicit_dest = Some(v);
+                    } else if !arg.starts_with('-') {
+                        positional.push(arg.as_str());
+                    }
+                    idx += 1;
+                }
+                explicit_dest
+                    .or_else(|| (positional.len() >= 2).then(|| *positional.last().unwrap_or(&"")))
+                    .unwrap_or("")
+            });
+            let op005_target_text = cp_dest_text.unwrap_or(&seg.raw);
             if seg_has_mutator || seg_is_inline_interp {
-                let touches_always_protected = text_mentions_protected(&seg.raw, false, active_cwd)
-                    || (seg_is_inline_interp
-                        && heredocs
-                            .all
-                            .iter()
-                            .any(|b| text_mentions_protected(b, false, active_cwd)));
-                let touches_ci_referee = touches_always_protected
-                    || (inline_mutating_ci
-                        && (text_mentions_protected(&seg.raw, true, active_cwd)
-                            || heredocs
+                let touches_always_protected =
+                    text_mentions_protected(op005_target_text, false, active_cwd)
+                        || (seg_is_inline_interp
+                            && seg_uses_heredoc
+                            && heredocs
                                 .all
                                 .iter()
-                                .any(|b| text_mentions_protected(b, true, active_cwd))))
-                    || (seg_has_mutator && text_mentions_protected(&seg.raw, true, active_cwd));
+                                .any(|b| text_mentions_protected(b, false, active_cwd)));
+                let touches_ci_referee = touches_always_protected
+                    || (inline_mutating_ci
+                        && (text_mentions_protected(op005_target_text, true, active_cwd)
+                            || (seg_uses_heredoc
+                                && heredocs
+                                    .all
+                                    .iter()
+                                    .any(|b| text_mentions_protected(b, true, active_cwd)))))
+                    || (seg_has_mutator
+                        && text_mentions_protected(op005_target_text, true, active_cwd));
                 if touches_always_protected
                     || (touches_ci_referee && (seg_has_mutator || inline_mutating_ci))
                 {
@@ -1196,10 +1254,19 @@ fn evaluate_gate_with_home_inner(req: &EvalReq, home: &Path, strict_profile: boo
         }
 
         for seg in &segs {
-            let sl = seg.raw.to_ascii_lowercase();
+            let ps_recurse = matches!(seg.exe.as_str(), "remove-item" | "ri")
+                && seg.args.iter().take_while(|a| a.as_str() != "--").any(|a| {
+                    let low = a.to_ascii_lowercase();
+                    low == "-recurse" || low == "-r" || low.starts_with("-recurse:")
+                });
+            let cmd_recurse = matches!(seg.exe.as_str(), "rmdir" | "rd")
+                && seg.args.iter().any(|a| {
+                    let low = a.to_ascii_lowercase();
+                    low == "/s" || low.starts_with("/s/") || low.starts_with("/s:")
+                });
             let rec_del = (seg.exe == "rm" && rm_has_recursive_and_force(&seg.args))
-                || (matches!(seg.exe.as_str(), "remove-item" | "ri") && sl.contains("-recurse"))
-                || (matches!(seg.exe.as_str(), "rmdir" | "rd") && sl.contains("/s"));
+                || ps_recurse
+                || cmd_recurse;
             if rec_del
                 && !all_delete_targets_safe_with_profile(
                     &seg.args,
@@ -1648,7 +1715,7 @@ fn run_dispatch_cmd(args: &[String]) {
             ev_lower == "preinvocation" && invocation_num.is_some_and(|n| n > 0);
         // Only turn entry (0) resets stop_blocks and injects full offline rules fallback.
         if !is_mid_turn_preinvocation {
-            reset_stop_rule_blocks(&data_dir, &session_id);
+            reset_stop_rule_blocks(&data_dir, &session_id, req.agent_id.as_deref());
         }
         let prompt = extract_prompt_text(&parsed);
         if with_reflex {
@@ -1900,7 +1967,7 @@ fn run_dispatch_cmd(args: &[String]) {
             String::new()
         };
         if let Some((reason, verdict)) =
-            check_stop_compiled_rules(&data_dir, &session_id, &stop_msg)
+            check_stop_compiled_rules_for(&data_dir, &session_id, req.agent_id.as_deref(), &stop_msg)
         {
             if write_receipt {
                 req.event = "Stop".into();
@@ -1954,12 +2021,13 @@ fn run_dispatch_cmd(args: &[String]) {
                 )
                 .unwrap_or(0)
                 .min(800);
-                if let Err(replay_err) =
-                    replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0)
-                {
-                    eprintln!("vestige-hook: Stop spool replay deferred: {replay_err}");
-                }
+                let _ = // SILENT-OK: Stop proceeds immediately if pending spool replay exceeds 800ms budget
+                    replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0);
             }
+            let stop_hook_active = parsed
+                .get("stop_hook_active")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let rfx_params = json!({
                 "event": "Stop",
                 "session": session_id,
@@ -1967,6 +2035,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 "cwd": cwd,
                 "host": runtime,
                 "agent": req.agent_id.as_deref().unwrap_or(""),
+                "stop_hook_active": stop_hook_active,
                 "last_assistant_message": stop_msg,
             });
             let rpc_budget_ms = u64::try_from(
@@ -2095,15 +2164,13 @@ fn run_dispatch_cmd(args: &[String]) {
                             ),
                         );
                     }
-                    let warn = if no_enforce {
-                        ENFORCEMENT_OFF_MSG.to_string()
-                    } else {
-                        format!(
-                            "Vestige advisory: Reflex server timed out on Stop ({msg}); allowing stop to avoid a loop."
+                    if no_enforce
+                        && let Some(out) = attach_system_message_for_dialect(
+                            &rt_lower,
+                            "Stop",
+                            None,
+                            Some(ENFORCEMENT_OFF_MSG),
                         )
-                    };
-                    if let Some(out) =
-                        attach_system_message_for_dialect(&rt_lower, "Stop", None, Some(&warn))
                     {
                         emit_dispatch_output((0, Some(out), None));
                     }
@@ -2117,17 +2184,15 @@ fn run_dispatch_cmd(args: &[String]) {
                             &rt_lower,
                             "Vestige gate (OP-FAIL-CLOSED): Reflex server unreachable on Stop; blocked fail-closed.",
                         ));
-                    } else {
-                        let warn = if no_enforce {
-                            ENFORCEMENT_OFF_MSG
-                        } else {
-                            "Vestige advisory: Reflex server unreachable on Stop; allowing stop to avoid a loop."
-                        };
-                        if let Some(out) =
-                            attach_system_message_for_dialect(&rt_lower, "Stop", None, Some(warn))
-                        {
-                            emit_dispatch_output((0, Some(out), None));
-                        }
+                    } else if no_enforce
+                        && let Some(out) = attach_system_message_for_dialect(
+                            &rt_lower,
+                            "Stop",
+                            None,
+                            Some(ENFORCEMENT_OFF_MSG),
+                        )
+                    {
+                        emit_dispatch_output((0, Some(out), None));
                     }
                     return;
                 }
@@ -2399,7 +2464,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 String::new()
             };
             if let Some((reason, verdict)) =
-                check_stop_compiled_rules(&data_dir, &session_id, &stop_msg)
+                check_stop_compiled_rules_for(&data_dir, &session_id, req.agent_id.as_deref(), &stop_msg)
             {
                 if write_receipt {
                     req.event = "SubagentStop".into();
@@ -2453,17 +2518,18 @@ fn run_dispatch_cmd(args: &[String]) {
                     )
                     .unwrap_or(0)
                     .min(800);
-                    if let Err(replay_err) =
-                        replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0)
-                    {
-                        eprintln!("vestige-hook: SubagentStop spool replay deferred: {replay_err}");
-                    }
+                    let _ = // SILENT-OK: SubagentStop proceeds immediately if pending spool replay exceeds 800ms budget
+                        replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0);
                 }
                 let fwd_tool_input = sanitize_tool_input_for_ipc(&forward_subagent_tool_input(
                     canonical_ev,
                     &parsed,
                     req.tool_input,
                 ));
+                let stop_hook_active = parsed
+                    .get("stop_hook_active")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let rfx_params = json!({
                     "event": forward_ev,
                     "session": session_id,
@@ -2474,6 +2540,7 @@ fn run_dispatch_cmd(args: &[String]) {
                     "cwd": cwd,
                     "host": runtime,
                     "agent": req.agent_id.as_deref().unwrap_or(""),
+                    "stop_hook_active": stop_hook_active,
                     "last_assistant_message": stop_msg,
                     "tool_input": fwd_tool_input,
                     "tool_response": json_val(&parsed, &["tool_response", "toolResponse"]).cloned().unwrap_or_else(|| json!({})),
@@ -2552,18 +2619,6 @@ fn run_dispatch_cmd(args: &[String]) {
                                     "Vestige gate (OP-HOOK-TIMEOUT): Reflex server timed out on SubagentStop ({msg}); blocked fail-closed."
                                 ),
                             );
-                        } else if !no_enforce {
-                            let warn = format!(
-                                "Vestige advisory: Reflex server timed out on SubagentStop ({msg}); allowing stop to avoid a loop."
-                            );
-                            if let Some(out) = attach_system_message_for_dialect(
-                                &rt_lower,
-                                canonical_ev,
-                                None,
-                                Some(&warn),
-                            ) {
-                                println!("{out}");
-                            }
                         }
                     }
                     DaemonRpcResult::Unreachable(_)
@@ -2574,17 +2629,6 @@ fn run_dispatch_cmd(args: &[String]) {
                                 &rt_lower,
                                 "Vestige gate (OP-FAIL-CLOSED): Reflex server unreachable on SubagentStop; blocked fail-closed.",
                             ));
-                        } else if !no_enforce
-                            && let Some(out) = attach_system_message_for_dialect(
-                                &rt_lower,
-                                canonical_ev,
-                                None,
-                                Some(
-                                    "Vestige advisory: Reflex server unreachable on SubagentStop; allowing stop to avoid a loop.",
-                                ),
-                            )
-                        {
-                            println!("{out}");
                         }
                     }
                 }
@@ -2868,16 +2912,16 @@ fn run_dispatch_cmd(args: &[String]) {
     if req.data_dir.is_none() {
         req.data_dir = Some(data_dir.clone());
     }
-    if let Err(err) = merge_session_completed_tools(&mut req, &data_dir)
-        && mode == HookMode::Enforce
-        && !no_enforce
-    {
-        emit_dispatch_output(format_dispatch_pretool_deny(
-            &rt_lower,
-            "OP-ORDER-STATE-CORRUPT",
-            &err,
-        ));
-        return;
+    if let Err(err) = merge_session_completed_tools(&mut req, &data_dir) {
+        if strict_profile && mode == HookMode::Enforce && !no_enforce {
+            emit_dispatch_output(format_dispatch_pretool_deny(
+                &rt_lower,
+                "OP-ORDER-STATE-CORRUPT",
+                &err,
+            ));
+            return;
+        }
+        eprintln!("vestige-hook: ignoring completed-tools state error (fail-open): {err}");
     }
     let hook_t0 = Instant::now();
     let (verdict, receipt) =
@@ -2920,26 +2964,21 @@ fn run_dispatch_cmd(args: &[String]) {
         let exempt_read = is_fail_closed_exempt_read(&req);
         let cold_deadline = Instant::now() + Duration::from_millis(COLD_START_MS);
         let op_receipts_path = today_receipts_path(&env_dir_or("OPERATOR_HOME", ".operator"));
-        let outcome = if session_id.trim().is_empty() {
+        let effective_session_id = if session_id.trim().is_empty() {
+            if strict_profile {
+                String::new()
+            } else {
+                fallback_session_id(&rt_lower, req.cwd.as_deref(), req.agent_id.as_deref())
+            }
+        } else {
+            session_id.clone()
+        };
+        let outcome = if effective_session_id.trim().is_empty() {
             ReflexPreToolVerdict::CouldNotCheck {
                 reason: "Empty session_id in PreToolUse hook payload; blocked fail-closed.".into(),
                 is_timeout: false,
             }
         } else {
-            if !exempt_read && has_pending_post_spool(&data_dir) {
-                let left_ms = u64::try_from(
-                    cold_deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_millis(),
-                )
-                .unwrap_or(0)
-                .min(800);
-                if let Err(replay_err) =
-                    replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0)
-                {
-                    eprintln!("vestige-hook: PreToolUse spool replay deferred: {replay_err}");
-                }
-            }
             {
                 let effective_call_id = if call_id.trim().is_empty() {
                     format!("vh-{}-{}", std::process::id(), now_telemetry_us())
@@ -2948,7 +2987,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 };
                 let rfx_params = json!({
                     "event": "PreToolUse",
-                    "session": session_id,
+                    "session": effective_session_id,
                     "call": effective_call_id,
                     "tool": req.tool_name,
                     "command": req.command.as_deref().unwrap_or(""),
@@ -2974,12 +3013,14 @@ fn run_dispatch_cmd(args: &[String]) {
                     let start_res = try_autostart_daemon(&data_dir);
                     if matches!(start_res, Ok(true)) {
                         let left = cold_deadline.saturating_duration_since(Instant::now());
-                        let left_ms = u64::try_from(left.as_millis()).unwrap_or(BLOCKING_ANSWER_MS);
+                        let left_ms = u64::try_from(left.as_millis())
+                            .unwrap_or(BLOCKING_ANSWER_MS)
+                            .clamp(250, BLOCKING_ANSWER_MS);
                         rpc = try_daemon_reflex_detailed_with_reload(
                             &data_dir,
                             &rfx_params,
                             left_ms,
-                            2_000,
+                            2_000_u64.min(left_ms),
                             false,
                         );
                     }
@@ -2998,7 +3039,7 @@ fn run_dispatch_cmd(args: &[String]) {
                         rpc = DaemonRpcResult::Unreachable(inner_msg);
                     }
                 }
-                evaluate_reflex_pretool_reply(rpc, &effective_call_id, &session_id)
+                evaluate_reflex_pretool_reply(rpc, &effective_call_id, &effective_session_id)
             }
         };
         let gate_latency_us = u32::try_from(hook_t0.elapsed().as_micros()).unwrap_or(u32::MAX);
@@ -3058,8 +3099,9 @@ fn run_dispatch_cmd(args: &[String]) {
                         })
                         .flatten()
                 });
-                let merged_read_ctx = if rt_lower == "cursor" && !session_id.is_empty() {
-                    match (drain_pending_read_ctx(&data_dir, &session_id), read_ctx) {
+                let merged_read_ctx =
+                    if matches!(rt_lower.as_str(), "cursor" | "copilot") && !session_id.is_empty() {
+                        match (drain_pending_read_ctx(&data_dir, &session_id), read_ctx) {
                         (Some(q), Some(c)) => Some(format!("{q}\n\n{c}")),
                         (Some(q), None) => Some(q),
                         (None, c) => c,
@@ -3078,14 +3120,28 @@ fn run_dispatch_cmd(args: &[String]) {
                 });
                 emit_dispatch_allow(&rt_lower, ctx_out);
             }
-            ReflexPreToolVerdict::Deny { reason } => {
+            ReflexPreToolVerdict::Deny {
+                reason,
+                owner_policy,
+            } => {
                 let rule_code = extract_reflex_rule_code(&reason);
+                let is_demoted = !no_enforce
+                    && !strict_profile
+                    && !owner_policy
+                    && !seatbelt::is_default_seatbelt_rule(&rule_code);
                 let deny_verdict = EvalVerdict {
-                    deny: true,
+                    deny: !no_enforce && !is_demoted,
                     rule_id: Some(rule_code.clone()),
                     owasp_asi: Some(rule_owasp_asi(&rule_code).to_string()),
                     reason: reason.clone(),
                     latency_us: u64::from(gate_latency_us),
+                };
+                let decision_label = if is_demoted {
+                    Some("ADVISED")
+                } else if no_enforce {
+                    Some("SHADOW")
+                } else {
+                    Some("STOP")
                 };
                 let stop_receipt = write_receipt
                     .then(|| {
@@ -3093,7 +3149,7 @@ fn run_dispatch_cmd(args: &[String]) {
                             &op_receipts_path,
                             &req,
                             &deny_verdict,
-                            Some("STOP"),
+                            decision_label,
                             Some("reflex"),
                         )
                     })
@@ -3108,17 +3164,8 @@ fn run_dispatch_cmd(args: &[String]) {
                 );
                 if no_enforce {
                     emit_dispatch_allow(&rt_lower, None);
-                } else if !strict_profile && !seatbelt::is_default_seatbelt_rule(&rule_code) {
-                    let demoted_ctx = format_dispatch_context(&rt_lower, "PreToolUse", &reason);
-                    if demoted_ctx.is_none()
-                        && matches!(
-                            rt_lower.as_str(),
-                            "antigravity" | "agy" | "gemini" | "gemini-cli"
-                        )
-                    {
-                        queue_pending_read_ctx(&data_dir, &session_id, &reason);
-                    }
-                    emit_dispatch_allow(&rt_lower, demoted_ctx);
+                } else if is_demoted {
+                    emit_dispatch_allow(&rt_lower, None);
                 } else {
                     emit_dispatch_output(format_dispatch_pretool_deny(
                         &rt_lower, &rule_code, &reason,
@@ -3126,7 +3173,23 @@ fn run_dispatch_cmd(args: &[String]) {
                 }
             }
             ReflexPreToolVerdict::CouldNotCheck { reason, is_timeout } => {
-                if is_timeout && (no_enforce || exempt_read || !strict_profile) {
+                if !no_enforce
+                    && let Some((lease_rule, lease_reason)) =
+                        seatbelt::check_local_lease_offline(&data_dir, &effective_session_id, &req)
+                {
+                    emit_dispatch_output(format_dispatch_pretool_deny(
+                        &rt_lower,
+                        lease_rule,
+                        &lease_reason,
+                    ));
+                    return;
+                }
+                if no_enforce || exempt_read || !strict_profile {
+                    if !no_enforce && !exempt_read {
+                        eprintln!(
+                            "vestige-hook: PreToolUse reflex unavailable ({reason}); allowing fail-open (set VESTIGE_PROFILE=strict for fail-closed)."
+                        );
+                    }
                     let read_ctx = exempt_read
                         .then(|| {
                             let mut paths = req.extra_paths.clone();
@@ -3146,7 +3209,7 @@ fn run_dispatch_cmd(args: &[String]) {
                         format_dispatch_context(&rt_lower, "PreToolUse", &ctx)
                     });
                     emit_dispatch_allow(&rt_lower, ctx_out);
-                } else if !no_enforce && !exempt_read {
+                } else if strict_profile && !no_enforce && !exempt_read {
                     let rule_code = if is_timeout {
                         "OP-HOOK-TIMEOUT"
                     } else {

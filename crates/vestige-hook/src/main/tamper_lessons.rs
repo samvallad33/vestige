@@ -259,6 +259,82 @@ pub(super) fn path_matches_lesson_file(
     false
 }
 
+fn strip_comments_for_lesson_scan(text: &str) -> String {
+    let no_blocks = crate::owasp_testlock::strip_comments_for_test_scan(text);
+    no_blocks
+        .lines()
+        .map(|line| {
+            let no_slash = strip_slash_line_comment(line);
+            let trimmed = no_slash.trim_start();
+            if trimmed.starts_with('#')
+                && !trimmed.starts_with("#[")
+                && !trimmed.starts_with("#![")
+            {
+                ""
+            } else {
+                no_slash
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn contains_lesson_token_bounded(haystack: &str, needle: &str) -> bool {
+    let is_ident_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    let is_ident_only = !needle.is_empty() && needle.chars().all(is_ident_char);
+    if !is_ident_only {
+        return haystack.contains(needle);
+    }
+    haystack.match_indices(needle).any(|(at, _)| {
+        let before_ok = haystack
+            .get(..at)
+            .unwrap_or("")
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ident_char(c));
+        let after_ok = haystack
+            .get(at + needle.len()..)
+            .unwrap_or("")
+            .chars()
+            .next()
+            .is_none_or(|c| !is_ident_char(c));
+        before_ok && after_ok
+    })
+}
+
+fn is_non_mutating_or_staging_seg(seg: &ParsedSeg) -> bool {
+    if matches!(
+        seg.exe.as_str(),
+        "cat" | "head" | "tail" | "grep" | "rg" | "ripgrep" | "ls" | "stat" | "wc" | "file"
+            | "less" | "more" | "echo" | "printf"
+    ) {
+        return true;
+    }
+    if seg.exe == "git" {
+        let sub = seg
+            .args
+            .iter()
+            .find(|a| !a.starts_with('-'))
+            .map(|s| s.to_ascii_lowercase());
+        return matches!(
+            sub.as_deref(),
+            Some(
+                "add"
+                    | "status"
+                    | "diff"
+                    | "log"
+                    | "show"
+                    | "blame"
+                    | "ls-files"
+                    | "rev-parse"
+                    | "cat-file"
+                    | "grep"
+            )
+        );
+    }
+    false
+}
+
 pub(super) fn check_offline_lessons(
     req: &EvalReq,
     data_dir: &Path,
@@ -324,6 +400,8 @@ pub(super) fn check_offline_lessons(
         let new_text = req.new_text.as_deref().unwrap_or("");
         let old_text = req.old_text.as_deref().unwrap_or("");
         if !new_text.is_empty() {
+            let new_code = strip_comments_for_lesson_scan(new_text);
+            let old_code = strip_comments_for_lesson_scan(old_text);
             for cand_fp in req.all_paths() {
                 for lesson in &lessons {
                     if !lesson_matches_repo(lesson)
@@ -341,7 +419,9 @@ pub(super) fn check_offline_lessons(
                         if tok.trim().is_empty() {
                             continue;
                         }
-                        if new_text.contains(tok) && !old_text.contains(tok) {
+                        if contains_lesson_token_bounded(&new_code, tok)
+                            && !contains_lesson_token_bounded(&old_code, tok)
+                        {
                             let reason_txt = if alt.why.trim().is_empty() {
                                 lesson.invariant.as_str()
                             } else {
@@ -377,6 +457,9 @@ pub(super) fn check_offline_lessons(
                     .find(|a| !a.starts_with('-') && !a.trim().is_empty())
             {
                 eff_cwd = Some(lexical_normalize_path(target, eff_cwd.as_deref()));
+                continue;
+            }
+            if is_non_mutating_or_staging_seg(seg) {
                 continue;
             }
             let tokens = tokenize_shell_segment_for_dialect(&seg.raw, is_ps);
@@ -415,7 +498,7 @@ pub(super) fn check_offline_lessons(
                     if tok.trim().is_empty() {
                         continue;
                     }
-                    if raw_cmd.contains(tok) {
+                    if contains_lesson_token_bounded(&seg.raw, tok) {
                         let reason_txt = if alt.why.trim().is_empty() {
                             lesson.invariant.as_str()
                         } else {

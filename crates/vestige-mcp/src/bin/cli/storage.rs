@@ -36,6 +36,31 @@ pub(super) fn open_storage() -> anyhow::Result<Arc<Storage>> {
     )?)
 }
 
+fn copy_file_with_windows_retry(src: &Path, dst: &Path) -> std::io::Result<u64> {
+    let backoffs = [5u64, 10, 20, 40, 80, 160];
+    let mut last_err = None;
+    for attempt in 0..=backoffs.len() {
+        match fs::copy(src, dst) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err)
+                if attempt < backoffs.len()
+                    && (err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32 | 33))) =>
+            {
+                last_err = Some(err);
+                if let Some(&ms) = backoffs.get(attempt) {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("snapshot copy failed")))
+}
+
 pub(super) fn copy_dir_for_readonly_snapshot(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
@@ -45,6 +70,7 @@ pub(super) fn copy_dir_for_readonly_snapshot(src: &Path, dst: &Path) -> std::io:
         if name_str == ".serve.lock"
             || name_str.ends_with(".lock")
             || name_str.ends_with(".sock")
+            || name_str.ends_with(".tmp")
             || name_str == "backups"
         {
             continue;
@@ -55,7 +81,7 @@ pub(super) fn copy_dir_for_readonly_snapshot(src: &Path, dst: &Path) -> std::io:
         if ft.is_dir() {
             copy_dir_for_readonly_snapshot(&src_path, &dst_path)?;
         } else if ft.is_file() {
-            let _ = fs::copy(&src_path, &dst_path);
+            copy_file_with_windows_retry(&src_path, &dst_path)?;
         }
     }
     Ok(())

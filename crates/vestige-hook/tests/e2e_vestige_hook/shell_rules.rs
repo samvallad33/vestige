@@ -68,7 +68,7 @@ fn op_rules_and_readonly_exemptions_write_chained_sha256_receipts() {
             "expected {expected_rule} in {stderr}"
         );
         assert!(
-            stderr.contains("Proof: recall(handle=\"op-receipt-"),
+            (stderr.contains("Proof: exhume(handle=\"op-receipt-") || stderr.contains("Proof: recall(handle=\"op-receipt-")),
             "{stderr}"
         );
         assert!(stderr.contains("ALLOW ONCE"), "{stderr}");

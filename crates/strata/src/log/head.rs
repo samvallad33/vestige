@@ -177,13 +177,37 @@ pub(super) fn read_borsh_opt<T: BorshDeserialize>(
     dir: &Path,
     name: &str,
 ) -> Result<Option<T>, StrataError> {
-    match fs::read(dir.join(name)) {
-        Ok(b) => borsh::from_slice(&b)
-            .map(Some)
-            .map_err(|e| StrataError::Corrupt(format!("{name}: {e}"))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
+    let path = dir.join(name);
+    #[cfg(windows)]
+    let bytes = {
+        let mut delay_ms = 2u64;
+        let mut attempt = 0u8;
+        loop {
+            match fs::read(&path) {
+                Ok(b) => break b,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e)
+                    if attempt < 23
+                        && (e.kind() == io::ErrorKind::PermissionDenied
+                            || matches!(e.raw_os_error(), Some(5 | 32 | 33))) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    delay_ms = (delay_ms * 2).min(50);
+                    attempt += 1;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    };
+    #[cfg(not(windows))]
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    borsh::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| StrataError::Corrupt(format!("{name}: {e}")))
 }
 
 pub(super) fn stage_borsh<T: BorshSerialize>(

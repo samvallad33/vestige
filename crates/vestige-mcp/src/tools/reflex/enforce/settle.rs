@@ -52,16 +52,21 @@ pub(super) fn settle_from_store(g: &mut Global, session: &str, cwd: &str, storag
     // A debt is judged in the repo it was recorded in. The cwd stands in only when none was:
     // it may be a scratch folder that matches no repo's memories.
     let cwd_repo = RepoScope::new(cwd);
+    let node_settles_with_receipts =
+        |node: &vestige_core::KnowledgeNode, repo: &RepoScope, allow_receipt_tags: bool| -> bool {
+            !retired.contains(&node.id)
+                && node.suppression_count == 0
+                && node.is_currently_valid()
+                && repo.matches(&node.tags)
+                && !node.tags.iter().any(|t| {
+                    t == "operator-stop"
+                        || (!allow_receipt_tags
+                            && (t == crate::commit_receipt::AUTO_TAG
+                                || t == crate::commit_receipt::RECEIPT_TAG))
+                })
+        };
     let node_settles = |node: &vestige_core::KnowledgeNode, repo: &RepoScope| -> bool {
-        !retired.contains(&node.id)
-            && node.suppression_count == 0
-            && node.is_currently_valid()
-            && repo.matches(&node.tags)
-            && !node.tags.iter().any(|t| {
-                t == crate::commit_receipt::AUTO_TAG
-                    || t == crate::commit_receipt::RECEIPT_TAG
-                    || t == "operator-stop"
-            })
+        node_settles_with_receipts(node, repo, false)
     };
     for sha in g.session(session).ledger.unreceipted.clone() {
         let commit_repo = g
@@ -80,7 +85,7 @@ pub(super) fn settle_from_store(g: &mut Global, session: &str, cwd: &str, storag
             .take(16)
         {
             if let Some(node) = storage.get_node(id).ok().flatten()
-                && node_settles(&node, repo)
+                && node_settles_with_receipts(&node, repo, true)
             {
                 texts.push(node.content);
             }

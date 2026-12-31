@@ -306,10 +306,21 @@ pub(super) fn debts(
         && !inp.cwd.is_empty()
         && matches!(inp.event.as_str(), "Stop" | "SubagentStop")
     {
-        let (reverted, disk_debts) = {
+        let (reverted, disk_debts, baseline_map) = {
             let s = g.session(&inp.session);
             let rev = verify_effect_snapshots(&mut s.ledger, storage.as_ref(), &inp.cwd, false);
-            (rev, s.ledger.rejected_disk_debts.clone())
+            let baselines: std::collections::BTreeMap<String, String> = s
+                .ledger
+                .rejected_disk_debts
+                .iter()
+                .filter_map(|(abs_key, _)| {
+                    s.ledger
+                        .effect_snapshots
+                        .get(abs_key)
+                        .map(|snap| (abs_key.clone(), String::from_utf8_lossy(&snap.bytes).into_owned()))
+                })
+                .collect();
+            (rev, s.ledger.rejected_disk_debts.clone(), baselines)
         };
         reasons.extend(reverted);
         let mut remaining_disk_debts = Vec::new();
@@ -334,11 +345,12 @@ pub(super) fn debts(
             });
             if let Some(disk_bytes) = disk_read {
                 let disk_s = String::from_utf8_lossy(&disk_bytes);
+                let old_baseline = baseline_map.get(&abs_key).map(String::as_str);
                 if let Some(deny) = check_counterfactual_rejected_alternatives(
                     storage.as_ref(),
                     &rel,
                     &rel,
-                    None,
+                    old_baseline,
                     Some(&disk_s),
                     &inp.cwd,
                 ) {

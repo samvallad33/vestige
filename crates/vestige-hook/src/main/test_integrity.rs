@@ -39,11 +39,86 @@ pub(super) fn line_has_bare_ignore_attr(code: &str) -> bool {
     false
 }
 
+fn strip_comments_and_strings(raw: &str) -> String {
+    let code = strip_slash_line_comment(raw);
+    let bytes = code.as_bytes();
+    let mut out = String::with_capacity(code.len());
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if (b == b'r' || b == b'b')
+            && i.checked_sub(1)
+                .and_then(|p| bytes.get(p))
+                .is_none_or(|&p| !p.is_ascii_alphanumeric() && p != b'_')
+        {
+            let r_pos = if b == b'b' && bytes.get(i + 1) == Some(&b'r') {
+                Some(i + 1)
+            } else if b == b'r' {
+                Some(i)
+            } else {
+                None
+            };
+            if let Some(rp) = r_pos {
+                let mut hashes = 0usize;
+                let mut j = rp + 1;
+                while bytes.get(j) == Some(&b'#') {
+                    hashes += 1;
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'"') {
+                    j += 1;
+                    out.push_str("\"\"");
+                    let mut closed = false;
+                    while let Some(&cj) = bytes.get(j) {
+                        if cj == b'"'
+                            && bytes
+                                .get(j + 1..j + 1 + hashes)
+                                .is_some_and(|s| s.iter().all(|&c| c == b'#'))
+                        {
+                            i = j + 1 + hashes;
+                            closed = true;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if closed {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        if b == b'"' {
+            out.push_str("\"\"");
+            i += 1;
+            while let Some(&cj) = bytes.get(i) {
+                if cj == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if cj == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(ch) = code.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 pub(super) fn count_test_markers(text: &str) -> usize {
     let mut n = 0usize;
     for raw in text.lines() {
-        let code = strip_slash_line_comment(raw).trim();
-        if code.is_empty() || code.starts_with('#') && code.starts_with("# ") {
+        let stripped = strip_comments_and_strings(raw);
+        let code = stripped.trim();
+        if code.is_empty() || code.starts_with("# ") || code.starts_with("/*") || code.starts_with('*') {
             continue;
         }
         if code.contains("#[test]")
@@ -63,7 +138,8 @@ pub(super) fn count_test_markers(text: &str) -> usize {
 pub(super) fn count_assertion_markers(text: &str) -> usize {
     let mut n = 0usize;
     for raw in text.lines() {
-        let code = strip_slash_line_comment(raw).trim();
+        let stripped = strip_comments_and_strings(raw);
+        let code = stripped.trim();
         if code.is_empty() {
             continue;
         }
@@ -185,16 +261,26 @@ pub(super) fn extract_rust_test_bodies(text: &str) -> Vec<(String, String)> {
 }
 
 pub(super) fn rust_test_body_has_verification(body: &str) -> bool {
-    let inner = body.split_once('{').map_or(body, |(_, rest)| {
-        rest.rsplit_once('}').map_or(rest, |(b, _)| b)
+    let (sig, inner) = body.split_once('{').map_or(("", body), |(s, rest)| {
+        (s, rest.rsplit_once('}').map_or(rest, |(b, _)| b))
     });
+    let returns_result = sig.contains("Result<") || sig.contains("::Result");
     let mut non_empty_code = false;
     for raw in inner.lines() {
-        let code = strip_slash_line_comment(raw).trim();
-        if code.is_empty() {
+        let stripped = strip_comments_and_strings(raw);
+        let code = stripped.trim();
+        if code.is_empty() || code.starts_with("/*") || code.starts_with('*') {
             continue;
         }
         non_empty_code = true;
+        if returns_result
+            && (code.contains("?;")
+                || code.contains("?)")
+                || code.contains("?.")
+                || code.ends_with('?'))
+        {
+            return true;
+        }
         if [
             "assert!",
             "assert_eq!",

@@ -43,7 +43,18 @@ pub(super) fn evaluate_reflex_pretool_reply(
             .and_then(Value::as_str)
             .unwrap_or("Vestige Reflex denied this call.")
             .to_string();
-        return ReflexPreToolVerdict::Deny { reason };
+        let owner_policy = rfx.get("continue").and_then(Value::as_bool) == Some(false)
+            || rfx
+                .pointer("/hookSpecificOutput/ownerPolicy")
+                .and_then(Value::as_bool)
+                == Some(true)
+            || rfx.get("ownerPolicy").and_then(Value::as_bool) == Some(true)
+            || reason.contains("Vestige Execution Lease [")
+            || reason.contains("Vestige Owner Steer [");
+        return ReflexPreToolVerdict::Deny {
+            reason,
+            owner_policy,
+        };
     }
     if rfx.get("continue").and_then(Value::as_bool) == Some(false) {
         let reason = rfx
@@ -51,7 +62,10 @@ pub(super) fn evaluate_reflex_pretool_reply(
             .and_then(Value::as_str)
             .unwrap_or("Vestige Reflex halted loop.")
             .to_string();
-        return ReflexPreToolVerdict::Deny { reason };
+        return ReflexPreToolVerdict::Deny {
+            reason,
+            owner_policy: true,
+        };
     }
 
     let Some(verdict_obj) = rfx.get("vestigeVerdict").and_then(Value::as_object) else {
@@ -97,7 +111,12 @@ pub(super) fn evaluate_reflex_pretool_reply(
             .and_then(Value::as_str)
             .unwrap_or("Vestige Reflex denied this call.")
             .to_string();
-        return ReflexPreToolVerdict::Deny { reason };
+        let owner_policy = reason.contains("Vestige Execution Lease [")
+            || reason.contains("Vestige Owner Steer [");
+        return ReflexPreToolVerdict::Deny {
+            reason,
+            owner_policy,
+        };
     }
     if verdict_str != "allow" {
         return ReflexPreToolVerdict::CouldNotCheck {
@@ -209,17 +228,93 @@ pub(super) fn arm_hook_watchdog() {
             None
         }
     };
+    let fail_closed = watchdog_should_fail_closed(&argv, &event_lower);
     let ms = resolve_watchdog_timeout_ms(raw_timeout.as_deref());
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(ms));
-        exit_fail_closed(
-            &rt_lower,
-            is_stop,
-            &format!(
-                "Vestige gate (OP-HOOK-TIMEOUT): vestige-hook watchdog timeout after {ms}ms blocked fail-closed."
-            ),
+        if fail_closed {
+            exit_fail_closed(
+                &rt_lower,
+                is_stop,
+                &format!(
+                    "Vestige gate (OP-HOOK-TIMEOUT): vestige-hook watchdog timeout after {ms}ms blocked fail-closed."
+                ),
+            );
+        }
+        let _ = writeln!(
+            std::io::stderr(),
+            "vestige-hook: watchdog timeout after {ms}ms on non-blocking/fail-open hook; allowing."
         );
+        let _ = std::io::stderr().flush();
+        if matches!(
+            rt_lower.as_str(),
+            "cursor" | "grok" | "grok-build" | "roo-code" | "kilo-code" | "continue" | "zed" | "amp"
+        ) {
+            let mut so = std::io::stdout();
+            let _ = writeln!(so, r#"{{"permission":"allow"}}"#);
+            let _ = so.flush();
+        }
+        std::process::exit(0);
     });
+}
+
+pub(super) const AUTOSTART_WAIT_MS: u64 = 4_000;
+
+pub(super) fn watchdog_should_fail_closed(argv: &[String], event_lower: &str) -> bool {
+    let mut mode_shadow = false;
+    let mut no_enforce = false;
+    let mut with_reflex = false;
+    let mut explicit_mode = false;
+    let mut i = 1usize;
+    while let Some(arg) = argv.get(i) {
+        if arg == "--no-enforce" {
+            no_enforce = true;
+        } else if arg == "--with-reflex" {
+            with_reflex = true;
+        } else if let Some(m) = arg.strip_prefix("--mode=") {
+            explicit_mode = true;
+            mode_shadow = m == "shadow";
+        } else if arg == "--mode" {
+            if let Some(m) = argv.get(i + 1) {
+                explicit_mode = true;
+                mode_shadow = m == "shadow";
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    if !explicit_mode
+        && !with_reflex
+        && std::env::var("VESTIGE_MODE")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("shadow"))
+    {
+        mode_shadow = true;
+    }
+    if no_enforce || mode_shadow {
+        return false;
+    }
+    !matches!(
+        event_lower,
+        "posttooluse"
+            | "posttoolusefailure"
+            | "post_tool_use"
+            | "post_write_code"
+            | "post_run_command"
+            | "post_read_code"
+            | "afterfileedit"
+            | "aftershellexecution"
+            | "pre_read_code"
+            | "beforereadfile"
+            | "sessionstart"
+            | "session_start"
+            | "subagentstart"
+            | "subagent_start"
+            | "userpromptsubmit"
+            | "user_prompt_submit"
+            | "precompact"
+            | "postcompact"
+    )
 }
 
 pub(super) fn resolve_mcp_binary_for_autostart() -> Result<PathBuf, String> {
@@ -288,13 +383,13 @@ pub(super) fn try_autostart_daemon(data_dir: &Path) -> Result<bool, String> {
         return Err(format!("create data dir failed: {e}"));
     }
     let Some(_lock) = try_acquire_autostart_lock(data_dir)? else {
-        return Ok(wait_for_endpoint(data_dir, 7_000));
+        return Ok(wait_for_endpoint(data_dir, AUTOSTART_WAIT_MS));
     };
 
     if let Err(err) = detached::spawn_server(&bin, data_dir) {
         return Err(format!("spawn `{}` failed: {err}", bin.display()));
     }
-    Ok(wait_for_endpoint(data_dir, 7_000))
+    Ok(wait_for_endpoint(data_dir, AUTOSTART_WAIT_MS))
 }
 
 const RELOAD_COOLDOWN_SECS: u64 = 15;
@@ -337,23 +432,56 @@ fn write_reload_cooldown(data_dir: &Path, reply_sha: &str) {
     let _ = fs::write(path, body); // SILENT-OK: cooldown marker is best-effort throttling
 }
 
+#[cfg(windows)]
+const TASKLIST_TIMEOUT: Duration = Duration::from_millis(1_000);
+#[cfg(windows)]
+const TASKKILL_EXIT_WAIT: Duration = Duration::from_millis(1_500);
+
 fn pid_is_vestige_mcp(pid: u32) -> Result<bool, String> {
     #[cfg(windows)]
     {
+        use std::io::Read;
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let out = std::process::Command::new("tasklist")
+        let mut child = std::process::Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .output()
+            .spawn()
             .map_err(|e| format!("failed to inspect pid {pid}: {e}"))?;
-        if !out.status.success() {
+        let deadline = Instant::now() + TASKLIST_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!(
+                            "tasklist timed out after {}ms for pid {pid}",
+                            TASKLIST_TIMEOUT.as_millis()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(20).min(remaining));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("failed waiting on tasklist for pid {pid}: {e}"));
+                }
+            }
+        };
+        if !status.success() {
             return Err(format!("tasklist failed for pid {pid}"));
         }
-        let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-        Ok(text.contains("vestige-mcp"))
+        let mut stdout = String::new();
+        if let Some(mut out) = child.stdout.take() {
+            let _ = out.read_to_string(&mut stdout);
+        }
+        Ok(stdout.to_ascii_lowercase().contains("vestige-mcp"))
     }
     #[cfg(unix)]
     {
@@ -385,7 +513,7 @@ pub(super) fn reload_stale_daemon(data_dir: &Path, reply_sha: &str) -> Result<bo
     check_reload_cooldown(data_dir, reply_sha)?;
 
     let Some(_lock) = try_acquire_autostart_lock(data_dir)? else {
-        return Ok(wait_for_endpoint(data_dir, 7_000));
+        return Ok(wait_for_endpoint(data_dir, AUTOSTART_WAIT_MS));
     };
 
     check_reload_cooldown(data_dir, reply_sha)?;
@@ -426,11 +554,16 @@ pub(super) fn reload_stale_daemon(data_dir: &Path, reply_sha: &str) -> Result<bo
         if !status.success() {
             return Err(format!("taskkill failed for stale daemon pid {pid}"));
         }
-        for _ in 0..15 {
+        let exit_deadline = Instant::now() + TASKKILL_EXIT_WAIT;
+        while Instant::now() < exit_deadline {
             if !pid_is_vestige_mcp(pid).unwrap_or(false) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            let remaining = exit_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100).min(remaining));
         }
     }
     #[cfg(unix)]
@@ -472,7 +605,7 @@ pub(super) fn reload_stale_daemon(data_dir: &Path, reply_sha: &str) -> Result<bo
     if let Err(err) = detached::spawn_server(&bin, data_dir) {
         return Err(format!("spawn `{}` failed: {err}", bin.display()));
     }
-    Ok(wait_for_endpoint(data_dir, 7_000))
+    Ok(wait_for_endpoint(data_dir, AUTOSTART_WAIT_MS))
 }
 
 pub(super) fn emit_dispatch_pretool_deny_with_sys(

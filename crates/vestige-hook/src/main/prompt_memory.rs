@@ -531,11 +531,19 @@ fn last_assistant_text(buf: &str) -> Option<String> {
     None
 }
 
-pub(super) fn stop_block_counter_path(data_dir: &Path, session_id: &str) -> PathBuf {
-    let key = if session_id.trim().is_empty() {
+pub(super) fn stop_block_counter_path(
+    data_dir: &Path,
+    session_id: &str,
+    agent_id: Option<&str>,
+) -> PathBuf {
+    let sess = if session_id.trim().is_empty() {
         "default"
     } else {
         session_id.trim()
+    };
+    let key = match agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(aid) => format!("{sess}\0{aid}"),
+        None => sess.to_string(),
     };
     let hash = sha256_hex(key.as_bytes());
     data_dir.join("rules").join(format!(
@@ -544,8 +552,8 @@ pub(super) fn stop_block_counter_path(data_dir: &Path, session_id: &str) -> Path
     ))
 }
 
-pub(super) fn reset_stop_rule_blocks(data_dir: &Path, session_id: &str) {
-    let p = stop_block_counter_path(data_dir, session_id);
+pub(super) fn reset_stop_rule_blocks(data_dir: &Path, session_id: &str, agent_id: Option<&str>) {
+    let p = stop_block_counter_path(data_dir, session_id, agent_id);
     if p.exists() {
         let _ = fs::remove_file(p);
     }

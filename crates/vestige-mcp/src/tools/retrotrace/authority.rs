@@ -96,7 +96,7 @@ pub async fn execute_with_authority(
     }
 
     if let Some(raw) = args.as_ref() {
-        for field in ["repo", "repoPath", "commit", "out"] {
+        for field in ["repo", "commit", "out"] {
             if raw.get(field).is_some() {
                 return Err(format!(
                     "retrotrace argument '{field}' is not valid for walk"
@@ -361,7 +361,11 @@ pub(crate) fn recorded_backward_walk(
                 structural_rank: false,
             },
         );
-        if used_shorthand && let Some(obj) = payload.as_object_mut() {
+        if used_shorthand
+            && let Some(obj) = payload.as_object_mut()
+            && obj.get("status").and_then(Value::as_str) != Some("needs_report")
+            && obj.get("needs_report").is_none_or(Value::is_null)
+        {
             obj.insert("status".to_string(), json!("clean_slate"));
         }
         return Ok(payload);

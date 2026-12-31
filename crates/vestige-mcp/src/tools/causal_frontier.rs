@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use vestige_core::codebase::{DECISION_WHY_HEADER, DecisionWhy, HAS_DECISION_WHY_TAG};
+use vestige_core::codebase::{DecisionWhy, HAS_DECISION_WHY_TAG};
 use vestige_core::{
     ConnectionRecord, GuardAuthority, GuardDecision, GuardEvalRequest, KnowledgeNode, Storage,
 };

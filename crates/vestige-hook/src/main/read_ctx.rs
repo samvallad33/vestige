@@ -24,38 +24,61 @@ fn agy_steps_path(data_dir: &Path, session_id: &str) -> PathBuf {
     data_dir.join("reflex").join("agy_steps").join(name)
 }
 
-fn with_state_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
+const STATE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+const STATE_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
+fn with_state_lock<T>(path: &Path, f: impl FnOnce() -> T) -> Option<T> {
     if let Some(parent) = path.parent()
         && let Err(err) = fs::create_dir_all(parent)
     {
         eprintln!("vestige-hook: failed creating reflex state dir: {err}");
-        return f();
+        return None;
     }
     let lock_path = path.with_extension("lock");
-    let _guard = match fs::OpenOptions::new()
+    let file = match fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
         .open(&lock_path)
     {
-        Ok(file) => {
-            if let Err(err) = file.lock() {
-                eprintln!(
-                    "vestige-hook: failed locking {}: {err}",
-                    lock_path.display()
-                );
-            }
-            Some(file)
-        }
+        Ok(file) => file,
         Err(err) => {
             eprintln!(
                 "vestige-hook: failed opening {}: {err}",
                 lock_path.display()
             );
-            None
+            return None;
         }
     };
-    f()
+    let deadline = std::time::Instant::now() + STATE_LOCK_TIMEOUT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => {
+                let out = f();
+                drop(file);
+                return Some(out);
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    eprintln!(
+                        "vestige-hook: timed out locking {} after {}ms",
+                        lock_path.display(),
+                        STATE_LOCK_TIMEOUT.as_millis()
+                    );
+                    return None;
+                }
+                std::thread::sleep(STATE_LOCK_POLL.min(remaining));
+            }
+            Err(fs::TryLockError::Error(err)) => {
+                eprintln!(
+                    "vestige-hook: failed locking {}: {err}",
+                    lock_path.display()
+                );
+                return None;
+            }
+        }
+    }
 }
 
 /// Detects Antigravity context compaction when `initialNumSteps` shrinks compared
@@ -88,7 +111,7 @@ pub(super) fn detect_agy_compaction_reset(
             eprintln!("vestige-hook: failed writing agy_steps: {err}");
         }
         prev.is_some_and(|p| p > 0 && initial_num_steps < p)
-    })
+    }).unwrap_or(false)
 }
 
 fn pending_read_ctx_path(data_dir: &Path, session_id: &str) -> PathBuf {
@@ -125,7 +148,7 @@ pub(super) fn queue_pending_read_ctx(data_dir: &Path, session_id: &str, ctx: &st
         return;
     }
     let path = pending_read_ctx_path(data_dir, session_id);
-    with_state_lock(&path, || {
+    let _ = with_state_lock(&path, || {
         let existing = match fs::read_to_string(&path) {
             Ok(s) => s,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -173,7 +196,7 @@ pub(super) fn drain_pending_read_ctx(data_dir: &Path, session_id: &str) -> Optio
         }
         let trimmed = raw.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
-    })
+    }).flatten()
 }
 
 fn load_offline_lessons_cached(data_dir: &Path) -> Vec<OfflineLesson> {

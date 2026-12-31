@@ -355,18 +355,63 @@ pub(super) fn extract_shell_write_candidates_fast(
     let mut hidden_var = false;
     if has_shell_writer {
         // Detect redirection or sed/perl/PowerShell/tee target hidden in a variable (`> "$f"`, `>$f`, `-Path $f`, `sed -i ... $f`).
-        let toks: Vec<&str> = cmd.split_whitespace().collect();
         let is_var_ref = |raw: &str| -> bool {
             let c = raw.trim_matches(['"', '\'', ';', ')', '(', ',']);
             c.starts_with('$') || c.starts_with("${")
         };
+        let is_temp_or_log_var = |raw: &str| -> bool {
+            let name = raw
+                .trim_matches(['"', '\'', ';', ')', '(', ','])
+                .trim_start_matches('$')
+                .trim_matches(['{', '}'])
+                .to_ascii_uppercase();
+            matches!(
+                name.as_str(),
+                "TMP" | "TEMP" | "TMPDIR" | "TMPFILE" | "TEMPFILE" | "LOG" | "LOGFILE"
+            ) || name.ends_with("_TMP")
+                || name.ends_with("_TMPFILE")
+                || name.ends_with("_LOG")
+                || name.ends_with("_LOGFILE")
+        };
+        let is_suspicious_var = |raw: &str| is_var_ref(raw) && !is_temp_or_log_var(raw);
+        let mut unquoted = String::with_capacity(cmd.len());
+        let (mut in_s, mut in_d, mut esc) = (false, false, false);
+        for ch in cmd.chars() {
+            if esc {
+                esc = false;
+                if !in_s && !in_d {
+                    unquoted.push(ch);
+                }
+                continue;
+            }
+            if ch == '\\' && !in_s {
+                esc = true;
+                if !in_d {
+                    unquoted.push(ch);
+                }
+                continue;
+            }
+            if ch == '\'' && !in_d {
+                in_s = !in_s;
+                unquoted.push(' ');
+                continue;
+            }
+            if ch == '"' && !in_s {
+                in_d = !in_d;
+                continue;
+            }
+            if !in_s {
+                unquoted.push(ch);
+            }
+        }
+        let toks: Vec<&str> = unquoted.split_whitespace().collect();
         for tok in &toks {
             if let Some(pos) = tok.find('>') {
                 let rhs = tok
                     .get(pos + 1..)
                     .unwrap_or("")
                     .trim_start_matches(['>', '|', '&']);
-                if !rhs.is_empty() && is_var_ref(rhs) {
+                if !rhs.is_empty() && is_suspicious_var(rhs) {
                     hidden_var = true;
                 }
             }
@@ -377,10 +422,8 @@ pub(super) fn extract_shell_write_candidates_fast(
                 if (matches!(
                     op_low.as_str(),
                     ">" | ">>" | ">|" | "1>" | "tee" | "-path" | "-literalpath" | "-filepath"
-                ) || op.ends_with('>')
-                    || op_low == "-i"
-                    || op_low == "-pi")
-                    && is_var_ref(arg)
+                ) || op.ends_with('>'))
+                    && is_suspicious_var(arg)
                 {
                     hidden_var = true;
                 }

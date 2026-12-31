@@ -10,17 +10,19 @@ use super::{
 };
 
 pub(super) fn quote_hook_path(path: &str, runtime_id: &str, is_windows: bool) -> String {
-    if is_windows
-        && matches!(
-            runtime_id,
-            "claude-code" | "cursor" | "codex" | "gemini-cli" | "antigravity"
-        )
-    {
+    if is_windows {
         let normalized = path.replace('\\', "/").replace('"', "");
-        if runtime_id == "codex" && !normalized.contains(' ') {
-            normalized
+        if matches!(
+            runtime_id,
+            "claude-code" | "cursor" | "codex" | "gemini-cli" | "antigravity" | "cline"
+        ) {
+            if runtime_id == "codex" && !normalized.contains(' ') {
+                normalized
+            } else {
+                format!("\"{normalized}\"")
+            }
         } else {
-            format!("\"{normalized}\"")
+            shell_quote(&normalized)
         }
     } else {
         shell_quote(path)
@@ -73,11 +75,7 @@ pub(super) fn merge_hooks_into_json(
         | HookShape::OpenCodePlugin => {}
         HookShape::Claude | HookShape::GeminiMs => {
             let is_ms = rt.hook_shape == HookShape::GeminiMs;
-            if rt.id == "claude-code"
-                && let Some(env_obj) = ensure_obj_field(doc, "env")
-            {
-                env_obj.insert("CLAUDE_CODE_STOP_HOOK_BLOCK_CAP".into(), json!("0"));
-            }
+            // Preserve Claude Code's built-in stop-hook safety cap (do not force CLAUDE_CODE_STOP_HOOK_BLOCK_CAP=0).
             let Some(hooks_obj) = ensure_obj_field(doc, "hooks") else {
                 return;
             };
@@ -125,7 +123,7 @@ pub(super) fn merge_hooks_into_json(
                 handler.insert("timeout".into(), json!(timeout));
                 // Events where a failed hook can still stop the action. Stop
                 // events are left out: blocking there keeps the agent running.
-                let can_block = is_pre || matches!(ev, "UserPromptSubmit" | "PreCompact");
+                let can_block = is_pre;
                 if rt.id == "codex"
                     && matches!(
                         ev,

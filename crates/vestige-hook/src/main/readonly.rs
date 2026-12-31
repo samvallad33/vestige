@@ -1,7 +1,55 @@
 use super::{
-    Path, base_exe_name, is_protected_kernel_path_with_context, is_sensitive_secret_path,
-    lexical_normalize_path, looks_like_secret_dotfile_glob, tokenize_shell_segment,
+    Path, SepOp, base_exe_name, has_unquoted_file_redirect_target,
+    is_protected_kernel_path_with_context, is_sensitive_secret_path, lexical_normalize_path,
+    looks_like_secret_dotfile_glob, split_top_level_segments_with_ops, tokenize_shell_segment,
 };
+
+fn has_unsafe_readonly_meta(cmd: &str) -> bool {
+    let chars: Vec<char> = cmd.chars().collect();
+    let (mut sq, mut dq, mut i) = (false, false, 0usize);
+    while let Some(&c) = chars.get(i) {
+        if c == '\\' && !sq && let Some(&next) = chars.get(i + 1) {
+            if !dq || matches!(next, '"' | '\\' | '$' | '`') {
+                i += 2;
+                continue;
+            }
+        }
+        if c == '\'' && !dq {
+            sq = !sq;
+            i += 1;
+            continue;
+        }
+        if c == '"' && !sq {
+            dq = !dq;
+            i += 1;
+            continue;
+        }
+        if dq && (c == '`' || (c == '$' && chars.get(i + 1) == Some(&'('))) {
+            return true;
+        }
+        if !sq && !dq {
+            if matches!(c, '\n' | '\r' | '`' | '<' | '(' | ')' | '{' | '}' | '@' | '$') {
+                return true;
+            }
+            if c == '>' {
+                if i > 0 && chars.get(i - 1) == Some(&'&') {
+                    return true;
+                }
+                if chars.get(i + 1) == Some(&'&')
+                    && chars.get(i + 2).is_some_and(|d| d.is_ascii_digit() || *d == '-')
+                {
+                    i += 3;
+                    continue;
+                }
+                if has_unquoted_file_redirect_target(cmd.get(i..).unwrap_or("")) {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    sq || dq
+}
 
 pub(super) fn contains_invisible_smuggling_char(c: char) -> bool {
     let code = u32::from(c);
@@ -230,11 +278,28 @@ pub(super) fn is_strictly_readonly_shell_in_cwd(
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed.contains([
-        '\n', '\r', ';', '&', '|', '`', '>', '<', '(', ')', '{', '}', '@', '$',
-    ]) {
+    if has_unsafe_readonly_meta(trimmed) {
         return false;
     }
+    let segs = split_top_level_segments_with_ops(trimmed);
+    if segs.is_empty() {
+        return true;
+    }
+    if segs
+        .iter()
+        .any(|(_, op)| matches!(op, Some(SepOp::Background | SepOp::Newline)))
+    {
+        return false;
+    }
+    segs.iter()
+        .all(|(seg, _)| is_strictly_readonly_single_segment(seg, cwd, data_dir))
+}
+
+fn is_strictly_readonly_single_segment(
+    trimmed: &str,
+    cwd: Option<&str>,
+    data_dir: Option<&Path>,
+) -> bool {
     let toks = tokenize_shell_segment(trimmed);
     let Some(first_raw) = toks.first() else {
         return true;

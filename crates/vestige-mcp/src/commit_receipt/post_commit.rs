@@ -210,8 +210,26 @@ pub(super) fn parse_item_ts_secs(item: &serde_json::Value) -> Option<i64> {
         .map(|dt| dt.timestamp())
 }
 
+pub(super) fn normalize_repo_cwd(repo: &Path) -> String {
+    let raw = repo.display().to_string().replace('\\', "/");
+    let stripped = raw.strip_prefix("//?/").unwrap_or(&raw);
+    stripped.trim_end_matches('/').to_string()
+}
+
 pub fn open_stops(repo: &Path, window: &str) -> Vec<String> {
-    let cwd = repo.display().to_string();
+    let session = std::env::var("VESTIGE_SESSION_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    open_stops_for_session(repo, window, session.as_deref())
+}
+
+pub fn open_stops_for_session(
+    repo: &Path,
+    window: &str,
+    target_session: Option<&str>,
+) -> Vec<String> {
+    let cwd = normalize_repo_cwd(repo);
     let out = match crate::tools::precedent::execute_wide(
         Some(serde_json::json!({"since": window, "cwd": cwd, "decision": "all", "limit": 500})),
         500,
@@ -245,6 +263,13 @@ pub fn open_stops(repo: &Path, window: &str) -> Vec<String> {
             .unwrap_or("")
             .trim()
             .to_string();
+
+        if let Some(target) = target_session
+            && !session.is_empty()
+            && session != target
+        {
+            continue;
+        }
 
         if matches!(decision, "ALLOW" | "PASS") {
             let preview = item

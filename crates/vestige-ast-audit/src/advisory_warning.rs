@@ -13,6 +13,22 @@ const BANNED_SUBSTRINGS: &[(&str, &str)] = &[
         concat!("vestige ", "warning"),
         "advisory runtime warning string",
     ),
+    (
+        concat!("vestige ", "advisory"),
+        "advisory runtime warning string",
+    ),
+    (
+        concat!("vestige-stop-", "advisory"),
+        "advisory stop warning string",
+    ),
+    (
+        concat!("vestige-stop-security-", "advisory"),
+        "advisory stop security warning string",
+    ),
+    (
+        concat!("demoted_", "ctx"),
+        "demoted advisory context injection",
+    ),
     (concat!("daemon check ", "skipped"), "skipped daemon gate"),
     (
         concat!("spool replay ", "deferred"),

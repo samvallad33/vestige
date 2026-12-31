@@ -15,7 +15,8 @@ impl Inner {
     }
 
     pub(super) fn has_outer_tx_lock(&self) -> bool {
-        self.lock_tx().depth > 0
+        let held = self.lock_tx();
+        held.depth > 0 && held.owner == Some(std::thread::current().id())
     }
 
     pub(super) fn release_tx_lock(&self) {
@@ -24,6 +25,7 @@ impl Inner {
             held.depth -= 1;
             if held.depth == 0 {
                 held.guard = None;
+                held.owner = None;
             }
         }
     }

@@ -235,15 +235,13 @@ fn handle_required_payload(storage: &Arc<Storage>, free_text: &str, scope: Optio
     let text = free_text.trim();
     if !text.is_empty() {
         let mut queries: Vec<&str> = vec![text];
-        if !crate::strata_memory::is_strata_backend(storage.as_ref()) {
-            queries.extend(
-                text.split(|c: char| {
-                    !(c.is_alphanumeric() || c == '_' || c == '.' || c == '/' || c == '-')
-                })
-                .filter(|t| t.len() >= 3)
-                .take(8),
-            );
-        }
+        queries.extend(
+            text.split(|c: char| {
+                !(c.is_alphanumeric() || c == '_' || c == '.' || c == '/' || c == '-')
+            })
+            .filter(|t| t.len() >= 3)
+            .take(8),
+        );
         for q in queries {
             let r = filter_resolution_scope(storage.as_ref(), storage.resolve_handle(q), scope);
             for (id, kind) in r.ids.into_iter().map(|id| (id, r.kind)).chain(r.candidates) {

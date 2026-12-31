@@ -1498,8 +1498,17 @@ fn main() -> anyhow::Result<()> {
             halt,
             session,
         } => {
+            let data_dir = cli_data_dir()?;
+            if halt {
+                let _ = vestige_mcp::tools::reflex::lease::set_emergency_halt(
+                    &data_dir,
+                    &message,
+                    session.clone(),
+                )
+                .map_err(|e| anyhow::anyhow!(e))?;
+            }
             let item = vestige_mcp::tools::reflex::lease::push_steer(
-                &cli_data_dir()?,
+                &data_dir,
                 &message,
                 halt,
                 session,

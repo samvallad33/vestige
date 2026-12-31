@@ -35,6 +35,18 @@ pub(crate) fn execute_forward_blast(storage: &Arc<Storage>, args: Option<&Value>
                 .filter(|s| !s.is_empty())
             {
                 seed_handles.push(s.to_string());
+                if matches!(key, "from_handle" | "fromHandle" | "target")
+                    && !s.contains(':')
+                    && !s.chars().any(char::is_whitespace)
+                    && (s.contains('/') || s.contains('\\') || s.contains('.'))
+                {
+                    let stripped = s.split('#').next().unwrap_or(s);
+                    let no_line = strip_trailing_line(stripped);
+                    let norm = normalize_path(no_line);
+                    if !norm.is_empty() {
+                        seed_handles.push(format!("file:{norm}"));
+                    }
+                }
             }
         }
         if let Some(f) = obj
@@ -184,6 +196,28 @@ pub(crate) fn execute_forward_blast(storage: &Arc<Storage>, args: Option<&Value>
         downstream_nodes.push(entry);
     }
 
+    if seed_ids.is_empty() {
+        return json!({
+            "action": "blast",
+            "direction": "forward",
+            "status": "unresolved",
+            "scope": scope,
+            "seed_handles": seed_handles,
+            "risk_tier": "unknown",
+            "counts": {
+                "total_affected": 0,
+                "incidents": 0,
+                "owner_directives": 0,
+                "contracts": 0,
+            },
+            "incidents": [],
+            "owner_directives": [],
+            "contracts": [],
+            "downstream": [],
+            "edges": [],
+        });
+    }
+
     let risk_tier = if !incidents.is_empty() || !directives.is_empty() {
         "high"
     } else if !contracts.is_empty() || downstream_nodes.len() >= 5 {
@@ -195,6 +229,7 @@ pub(crate) fn execute_forward_blast(storage: &Arc<Storage>, args: Option<&Value>
     json!({
         "action": "blast",
         "direction": "forward",
+        "status": "ok",
         "scope": scope,
         "seed_handles": seed_handles,
         "risk_tier": risk_tier,

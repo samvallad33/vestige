@@ -68,6 +68,7 @@ impl std::fmt::Debug for StrataLog {
 #[derive(Default)]
 struct HeldDirLock {
     guard: Option<DirLock>,
+    owner: Option<std::thread::ThreadId>,
     depth: usize,
 }
 
@@ -217,10 +218,17 @@ impl StrataLog {
 
     /// Acquire a re-entrant exclusive directory lock across a multi-step store transaction.
     pub(crate) fn acquire_exclusive(&self) -> Result<LogExclusiveGuard, StrataError> {
+        let me = std::thread::current().id();
         let mut held = self.inner.lock_tx();
         if held.depth == 0 {
             let dl = DirLock::acquire(&self.inner.dir)?;
             held.guard = Some(dl);
+            held.owner = Some(me);
+        } else if held.owner != Some(me) {
+            return Err(StrataError::Io(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "strata: outer tx lock is held by another thread",
+            )));
         }
         held.depth += 1;
         drop(held);

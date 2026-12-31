@@ -86,8 +86,12 @@ fn main() -> ExitCode {
 }
 
 fn default_data_dir() -> PathBuf {
-    if let Some(v) = env::var_os("VESTIGE_DATA_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(v);
+    if let Some(v) = env::var_os("VESTIGE_DATA_DIR") {
+        let s = v.to_string_lossy();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
     }
     vestige_core::data_dir::default_data_dir().unwrap_or_else(|| PathBuf::from("."))
 }

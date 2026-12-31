@@ -91,7 +91,12 @@ pub fn schema() -> Value {
             },
             "rev": {"type": "string", "description": "ingest_repo: git revision or range to read (default HEAD), e.g. 'v1.2..v1.3' or '<sha>~1' to page further back."},
             "since": {"type": "string", "description": "ingest_repo: only commits after this date (git date syntax)."},
-            "until": {"type": "string", "description": "ingest_repo: only commits before this date (git date syntax)."}
+            "until": {"type": "string", "description": "ingest_repo: only commits before this date (git date syntax)."},
+            "decision_why": {"type": "object", "description": "Required for remember_pattern / remember_decision: root_cause, invariant, rejected_alternatives ([{alternative, why_rejected}]), verification."},
+            "root_cause": {"type": "string", "description": "Triggering failure or constraint."},
+            "invariant": {"type": "string", "description": "Non-negotiable condition future edits must preserve."},
+            "rejected_alternatives": {"type": "array", "description": "Counterfactual options and concrete failure reasons."},
+            "verification": {"type": "string", "description": "Test, command, or receipt proving the invariant."}
         },
         "required": ["action"]
     })
@@ -258,6 +263,9 @@ fn ingest_code_memory(
     }
 
     let anchors = capture_and_record(storage, &node_id, args);
+    if let Some(err) = anchors.get("error").and_then(Value::as_str) {
+        return Err(format!("record_code_anchors failed: {err}"));
+    }
     Ok((node_id, anchors))
 }
 

@@ -120,9 +120,32 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
         ReflexPostVerdict::Valid | ReflexPostVerdict::FalseAbstentionRejected => {}
         ReflexPostVerdict::OverruledCitationRejected(id) => {
             if contains_token_bounded(draft_answer, &id) {
-                reasons.push(format!(
-                    "Output Operator blocked: cited overruled/labile memory {id} as active truth."
-                ));
+                let low_draft = draft_answer.to_ascii_lowercase();
+                let low_id = id.to_ascii_lowercase();
+                let marked_outdated = low_draft.match_indices(&low_id).all(|(pos, _)| {
+                    let start = low_draft.floor_char_boundary(pos.saturating_sub(48));
+                    let end = low_draft.ceil_char_boundary((pos + low_id.len() + 72).min(low_draft.len()));
+                    let window = low_draft.get(start..end).unwrap_or("");
+                    [
+                        "replaced",
+                        "superseded",
+                        "outdated",
+                        "obsolete",
+                        "no longer valid",
+                        "deprecated",
+                        "retired",
+                        "overruled",
+                        "stale",
+                        "invalidated",
+                    ]
+                    .iter()
+                    .any(|kw| window.contains(kw))
+                });
+                if !marked_outdated {
+                    reasons.push(format!(
+                        "Output Operator blocked: cited overruled/labile memory {id} as active truth."
+                    ));
+                }
             }
         }
     }

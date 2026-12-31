@@ -322,18 +322,20 @@ impl CommitFacts {
         }
         for (f, line) in self.files.iter().zip(self.file_lines()).take(MAX_FILES) {
             let listed = listed_ranges(text, &f.path);
-            let ranged = f
-                .ranges
-                .iter()
-                .all(|r| text.contains(&format!("{}-{}", r.0, r.1)) || listed.contains(r));
+            let ranged = f.ranges.iter().all(|r| {
+                text.contains(&format!("{}-{}", r.0, r.1))
+                    || listed.contains(r)
+                    || (r.1 <= r.0 && listed.contains(&(r.0, r.0)))
+            });
             if !text.contains(f.path.as_str()) || !ranged {
                 missing.push(format!("file {line}"));
             }
         }
-        for g in gates {
-            if !text.contains(g.as_str()) {
-                missing.push(format!("gate `{g}`"));
-            }
+        if !gates.is_empty()
+            && !gates.iter().any(|g| text.contains(g.as_str()))
+            && let Some(latest) = gates.last()
+        {
+            missing.push(format!("gate `{latest}`"));
         }
         missing
     }

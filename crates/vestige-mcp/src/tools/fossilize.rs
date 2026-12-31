@@ -67,7 +67,7 @@ const ALLOWED_NODE_TYPES: &[&str] = &[
 
 const CODE_EXTS: &[&str] = &[
     ".rs", ".ts", ".tsx", ".js", ".mjs", ".jsx", ".svelte", ".py", ".go", ".c", ".h", ".cpp",
-    ".java", ".toml", ".json", ".sql", ".sh", ".md", ".yaml", ".yml",
+    ".java", ".sql", ".sh",
 ];
 
 const RESEARCH_WHY_HEADER: &str = "[RESEARCH-WHY]";
@@ -106,7 +106,7 @@ pub fn schema() -> Value {
                 "description": "Batch save of up to 20 memories (each validated individually; per-item files auto-mint file:/symbol: tags)."
             },
             "node_type": { "type": "string", "default": "note", "description": "Kind of knowledge record (e.g. fact, pattern, decision, note, preference, rule, lesson, correction, event, intention)." },
-            "tags": { "type": "array", "items": { "type": "string" }, "description": "Exact tag handles for retrieval (e.g. ['pinned', 'auth']). Auto-derived when files/symbols are passed." },
+            "tags": { "type": "array", "items": { "type": "string" }, "description": "Exact tag handles for retrieval (e.g. ['auth', 'session-cache']). Auto-derived when files/symbols are passed." },
             "repo_path": { "type": "string", "description": "Git repository path to anchor codebase memory." },
             "files": { "type": "array", "items": { "type": "string" }, "description": "Source file anchors (e.g. ['src/auth.rs#verify_token'])." },
             "symbols": { "type": "array", "items": { "type": "string" }, "description": "Optional symbol handles (e.g. ['src/auth.rs::verify_token'])." },

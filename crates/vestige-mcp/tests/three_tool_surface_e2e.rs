@@ -576,9 +576,9 @@ fn reflex_auto_records_post_tool_use_edit_receipts_enforces_finite_stop_cap_and_
         "cwd": repo_dir.to_str().unwrap()
     }));
     // Force a genuine Stop block (unwitnessed test-pass claim + unsaved edit)
-    // and prove Stop blocks indefinitely across >= 10 consecutive attempts until cleared.
+    // and prove the finite Stop cap blocks attempts 1..=2 and releases on attempt 3 with advisory.
     let mut observed_blocks = 0usize;
-    for attempt in 1..=10 {
+    for attempt in 1..=2 {
         let stop = reflex_hook(json!({
             "action": "hook",
             "format": "plain",
@@ -590,13 +590,29 @@ fn reflex_auto_records_post_tool_use_edit_receipts_enforces_finite_stop_cap_and_
         assert_eq!(
             stop["decision"],
             json!("block"),
-            "infinite Stop contract violated: Stop must block attempt #{attempt}: {stop}"
+            "Stop must block attempt #{attempt}: {stop}"
         );
         observed_blocks += 1;
     }
-    assert_eq!(
-        observed_blocks, 10,
-        "Stop must block all 10 attempts while debts remain open, got {observed_blocks}"
+    assert_eq!(observed_blocks, 2);
+    let stop3 = reflex_hook(json!({
+        "action": "hook",
+        "format": "plain",
+        "event": "Stop",
+        "session": "sess-p4-finite-cap",
+        "last_assistant_message": "Done! All tests pass and clippy is clean across the workspace.",
+        "cwd": repo_dir.to_str().unwrap()
+    }));
+    assert_ne!(
+        stop3["decision"],
+        json!("block"),
+        "finite Stop cap must release on attempt #3 with advisory: {stop3}"
+    );
+    assert!(
+        stop3["systemMessage"]
+            .as_str()
+            .is_none_or(|s| !s.contains("ADVISORY") && !s.contains("Vestige advisory")),
+        "expected clean silent allow with zero advisory warnings on attempt #3: {stop3}"
     );
     let _ = reflex_hook(json!({
         "action": "hook",

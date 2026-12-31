@@ -122,8 +122,11 @@ pub(super) fn format_dispatch_context(
 }
 
 /// Cursor treats a silent hook as a failed one and blocks the call, so an allow must be said aloud.
-pub(super) fn emit_dispatch_allow(rt_lower: &str, out: Option<Value>) {
-    let out = if rt_lower == "cursor" {
+pub(super) fn format_dispatch_allow_value(rt_lower: &str, out: Option<Value>) -> Option<Value> {
+    if matches!(
+        rt_lower,
+        "cursor" | "grok" | "grok-build" | "roo-code" | "kilo-code" | "continue" | "zed" | "amp"
+    ) {
         let mut map = match out {
             Some(Value::Object(map)) => map,
             _ => serde_json::Map::new(),
@@ -132,10 +135,18 @@ pub(super) fn emit_dispatch_allow(rt_lower: &str, out: Option<Value>) {
         Some(Value::Object(map))
     } else {
         out
-    };
-    if let Some(val) = out {
+    }
+}
+
+pub(super) fn emit_dispatch_allow(rt_lower: &str, out: Option<Value>) {
+    if let Some(val) = format_dispatch_allow_value(rt_lower, out) {
         println!("{val}");
     }
+}
+
+fn is_transient_sharing_error(err: &std::io::Error) -> bool {
+    matches!(err.kind(), std::io::ErrorKind::PermissionDenied)
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
 pub(super) fn emit_dispatch_output(
@@ -199,10 +210,31 @@ pub(super) fn load_session_completed_tools(
     let Some(path) = completed_tools_path(data_dir, session_id) else {
         return Ok(Vec::new());
     };
-    let raw = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => {
+    let mut raw = None;
+    let mut last_err = None;
+    for attempt in 0..8 {
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                raw = Some(text);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) if is_transient_sharing_error(&err) && attempt < 7 => {
+                last_err = Some(err);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "OP-ORDER-STATE-CORRUPT: failed reading completed_tools {}: {err}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    let raw = match raw {
+        Some(text) => text,
+        None => {
+            let err = last_err.map_or_else(|| "unknown error".to_string(), |e| e.to_string());
             return Err(format!(
                 "OP-ORDER-STATE-CORRUPT: failed reading completed_tools {}: {err}",
                 path.display()
@@ -272,36 +304,52 @@ pub(super) fn record_session_completed_tool(data_dir: &Path, session_id: &str, t
         && let Ok(bytes) = serde_json::to_vec(&items)
     {
         let lock_path = path.with_extension("lock");
-        let mut lock_guard = None;
-        for _ in 0..20 {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(f) => {
-                    lock_guard = Some(f);
-                    break;
+        let _lock_guard = match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+        {
+            Ok(f) => {
+                let mut locked = None;
+                for _ in 0..20 {
+                    match f.try_lock() {
+                        Ok(()) => {
+                            locked = Some(f);
+                            break;
+                        }
+                        Err(fs::TryLockError::WouldBlock) => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(fs::TryLockError::Error(err)) if is_transient_sharing_error(&err) => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(fs::TryLockError::Error(_)) => break,
+                    }
                 }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                locked
             }
-        }
+            Err(_) => None,
+        };
         let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
         if fs::write(&tmp, bytes).is_ok() {
             let mut renamed = false;
-            for _ in 0..6 {
-                if fs::rename(&tmp, &path).is_ok() {
-                    renamed = true;
-                    break;
+            for attempt in 0..10 {
+                match fs::rename(&tmp, &path) {
+                    Ok(()) => {
+                        renamed = true;
+                        break;
+                    }
+                    Err(err) if is_transient_sharing_error(&err) && attempt < 9 => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
             }
             if !renamed {
                 let _ = fs::remove_file(&tmp); // SILENT-OK: best-effort temp cleanup after failed rename
             }
-        }
-        if lock_guard.is_some() {
-            let _ = fs::remove_file(&lock_path); // SILENT-OK: best-effort lockfile cleanup on release
         }
     }
 }

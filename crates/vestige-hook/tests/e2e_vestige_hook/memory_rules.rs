@@ -128,7 +128,7 @@ fn e2e_active_mem_rules_explicit_syntax_and_tamper_defenses() {
         child.wait_with_output().expect("wait stop")
     };
 
-    for attempt in 1..=10 {
+    for attempt in 1..=2 {
         let out = run_stop("Here is the synergy reply.");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
@@ -136,6 +136,12 @@ fn e2e_active_mem_rules_explicit_syntax_and_tamper_defenses() {
             "attempt {attempt}: {stdout}"
         );
     }
+    let out3 = run_stop("Here is the synergy reply.");
+    let stdout3 = String::from_utf8_lossy(&out3.stdout);
+    assert!(
+        !stdout3.contains("\"decision\":\"block\""),
+        "attempt 3 must break out of infinite Stop loop: {stdout3}"
+    );
     let clean = run_stop("Here is the plain reply.");
     assert!(
         !String::from_utf8_lossy(&clean.stdout).contains("\"decision\":\"block\""),

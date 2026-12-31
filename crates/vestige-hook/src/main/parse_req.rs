@@ -404,3 +404,20 @@ pub(super) fn emit_pre_tool_telemetry(
         vestige_telemetry::TelemetryFrame::from_pre_tool_use(0, now_telemetry_us(), &pre_payload);
     emit_telemetry_udp_nonblocking(data_dir, &frame);
 }
+
+pub(super) fn fallback_session_id(
+    runtime: &str,
+    cwd: Option<&str>,
+    agent_id: Option<&str>,
+) -> String {
+    if let Some(aid) = agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("agent-{aid}");
+    }
+    let seed = format!(
+        "{}\0{}",
+        runtime.trim().to_ascii_lowercase(),
+        cwd.map(str::trim).unwrap_or("")
+    );
+    let hex = crate::sha256_hex(seed.as_bytes());
+    format!("fallback-{}", hex.get(..16).unwrap_or(&hex))
+}

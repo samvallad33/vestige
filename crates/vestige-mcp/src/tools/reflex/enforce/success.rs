@@ -436,8 +436,21 @@ pub(super) fn note_success(g: &mut Global, inp: &Input, probes: &ExternalProbes)
             s.ledger.commits.retain(|c| c.sha != facts.sha);
             s.ledger.commits.push(facts.clone());
         }
+        let out_low = format!("{}\n{}", inp.stdout, inp.stderr).to_ascii_lowercase();
+        let is_noop_commit = out_low.contains("nothing to commit")
+            || out_low.contains("nothing added to commit")
+            || out_low.contains("no changes added to commit");
+        let parent_matches_head_before = probes.commit_facts.as_ref().is_none_or(|facts| {
+            facts.parents.is_empty()
+                || facts
+                    .parents
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&s.ledger.head_before_turn))
+        });
         if is_git_commit(&inp.command)
             && shell_exit_zero
+            && !is_noop_commit
+            && parent_matches_head_before
             && !s.ledger.head_before_turn.trim().is_empty()
             && !sha.trim().is_empty()
             && !sha.eq_ignore_ascii_case(&s.ledger.head_before_turn)

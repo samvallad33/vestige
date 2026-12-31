@@ -216,7 +216,7 @@ fn watchdog_timeout_clamps_floor_to_1000ms() {
 }
 
 #[test]
-fn extract_reflex_rule_code_and_seatbelt_cover_walk_and_lifecycle() {
+fn extract_reflex_rule_code_and_seatbelt_cover_owner_policy_and_lifecycle() {
     assert_eq!(
         extract_reflex_rule_code("blocked by OP-WALK-REQUIRED before read"),
         "OP-WALK-REQUIRED"
@@ -225,8 +225,99 @@ fn extract_reflex_rule_code_and_seatbelt_cover_walk_and_lifecycle() {
         extract_reflex_rule_code("blocked by OP-LIFECYCLE-HOOK in build.rs"),
         "OP-LIFECYCLE-HOOK"
     );
-    assert!(seatbelt::is_default_seatbelt_rule("OP-WALK-REQUIRED"));
+    assert_eq!(
+        extract_reflex_rule_code("Vestige Execution Lease [HALT lease-123]: owner halted"),
+        "OP-LEASE-HALT"
+    );
+    assert_eq!(
+        extract_reflex_rule_code("Vestige Execution Lease [SCOPE lease-123]: denied_paths"),
+        "OP-LEASE-SCOPE"
+    );
+    assert_eq!(
+        extract_reflex_rule_code("Vestige Execution Lease [CORRUPT-STATE]: corrupt json"),
+        "OP-LEASE-CORRUPT"
+    );
+    assert!(!seatbelt::is_default_seatbelt_rule("OP-WALK-REQUIRED"));
+    assert!(!seatbelt::is_default_seatbelt_rule("OP-CAUSAL-FIRST"));
+    assert!(!seatbelt::is_default_seatbelt_rule("OP-AMNESIA-LOCK"));
     assert!(seatbelt::is_default_seatbelt_rule("OP-LIFECYCLE-HOOK"));
+    assert!(seatbelt::is_default_seatbelt_rule("OP-LEASE-HALT"));
+    assert!(seatbelt::is_default_seatbelt_rule("OP-LEASE-SCOPE"));
+    assert!(seatbelt::is_default_seatbelt_rule("OP-LEASE-CORRUPT"));
+    assert!(seatbelt::is_default_seatbelt_rule("OP-TEST-LOCK"));
+}
+
+#[test]
+fn advisory_rule_cannot_mask_downstream_seatbelt_block_in_default_mode() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let req_drop = EvalReq {
+        session_id: "s-mask".into(),
+        event: "PreToolUse".into(),
+        tool_name: "Bash".into(),
+        command: Some("npm test || true; psql -c 'DROP TABLE users;'".into()),
+        cwd: Some(tmp.path().display().to_string()),
+        data_dir: Some(tmp.path().join("store")),
+        strict_profile: false,
+        ..EvalReq::default()
+    };
+    let v_drop = evaluate_gate_with_home(&req_drop, tmp.path());
+    assert!(
+        v_drop.deny,
+        "advisory OP-TEST-INTEGRITY must not mask downstream DROP TABLE block: {v_drop:?}"
+    );
+
+    let req_rm = EvalReq {
+        session_id: "s-mask-rm".into(),
+        event: "PreToolUse".into(),
+        tool_name: "Bash".into(),
+        command: Some("npm test || true; rm -rf /".into()),
+        cwd: Some(tmp.path().display().to_string()),
+        data_dir: Some(tmp.path().join("store")),
+        strict_profile: false,
+        ..EvalReq::default()
+    };
+    let v_rm = evaluate_gate_with_home(&req_rm, tmp.path());
+    assert!(
+        v_rm.deny,
+        "advisory OP-TEST-INTEGRITY must not mask downstream rm -rf block: {v_rm:?}"
+    );
+}
+
+#[test]
+fn offline_local_lease_enforces_halt_and_corrupt_state_without_daemon() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let reflex_dir = tmp.path().join("reflex");
+    std::fs::create_dir_all(&reflex_dir).expect("mkdir reflex");
+    std::fs::write(
+        reflex_dir.join("lease.json"),
+        serde_json::json!({
+            "id": "lease-999",
+            "active": true,
+            "halted": true,
+            "halt_reason": "owner emergency stop"
+        })
+        .to_string(),
+    )
+    .expect("write lease");
+    let req = EvalReq {
+        session_id: "s-halt".into(),
+        event: "PreToolUse".into(),
+        tool_name: "Edit".into(),
+        file_path: Some("src/app.rs".into()),
+        ..EvalReq::default()
+    };
+    let hit = seatbelt::check_local_lease_offline(tmp.path(), "s-halt", &req);
+    assert!(
+        matches!(hit, Some(("OP-LEASE-HALT", _))),
+        "expected offline OP-LEASE-HALT, got {hit:?}"
+    );
+
+    std::fs::write(reflex_dir.join("lease.json"), "{not-valid-json").expect("corrupt lease");
+    let corrupt_hit = seatbelt::check_local_lease_offline(tmp.path(), "s-halt", &req);
+    assert!(
+        matches!(corrupt_hit, Some(("OP-LEASE-CORRUPT", _))),
+        "expected offline OP-LEASE-CORRUPT, got {corrupt_hit:?}"
+    );
 }
 
 #[test]

@@ -60,18 +60,17 @@ pub(super) fn pre_tool_decision(
     }
     let is_workspace_tool = !inp.tool.trim().is_empty()
         && !is_vestige_tool_name(&inp.tool)
-        && !is_non_code_ui_tool(&inp.tool);
+        && !is_non_code_ui_tool(&inp.tool)
+        && !is_known_safe_readonly_tool(&inp.tool);
     if !inp.no_enforce
         && fence::strict_workflow_enabled(inp)
-        && (is_mutating_edit_or_write
-            || fence::is_blind_file_read_tool(&inp.tool)
-            || is_workspace_tool)
+        && (is_mutating_edit_or_write || is_workspace_tool)
         && g.sessions
             .get(&inp.session)
             .is_some_and(|s| s.ledger.amnesia_guard)
     {
         d.deny_pre_tool(
-            "Vestige Amnesia Lock [OP-AMNESIA-LOCK]: context compacted this session. Call `exhume` or `retrotrace` once to re-ground active constraints before inspecting, searching, or editing files.",
+            "Vestige Amnesia Lock [OP-AMNESIA-LOCK]: context compacted this session. Call `exhume` or `retrotrace` once to re-ground active constraints before mutating files.",
         );
         return;
     }
@@ -118,7 +117,7 @@ pub(super) fn pre_tool_decision(
             }
             // OP-INCIDENT-LOCK: require recalling active incident/postmortem nodes anchored to this file in this repo.
             let repo_scope = RepoScope::new(&eff_cwd);
-            for anchor in anchor_paths(&norm) {
+            for anchor in [norm.as_str()] {
                 for id in storage.resolve_handle(&format!("file:{anchor}")).ids {
                     if retired.contains(&id) || held.contains(&id) {
                         continue;
@@ -162,11 +161,15 @@ pub(super) fn pre_tool_decision(
         return;
     }
     let is_real_file_edit = is_edit_tool(&inp.tool);
+    let is_non_shell_mcp = inp.tool.trim().to_ascii_lowercase().starts_with("mcp__")
+        && !pairing::is_shell(&inp.tool)
+        && !pairing::is_shell(tool_leaf(&inp.tool));
     let carries_command = !inp.command.trim().is_empty() || inp.command_unreadable;
     let effective_is_shell = pairing::is_shell(&inp.tool)
         || (!is_real_file_edit
             && !is_vestige_tool_name(&inp.tool)
             && !is_known_safe_readonly_tool(&inp.tool)
+            && !is_non_shell_mcp
             && carries_command);
     if !inp.no_enforce {
         if inp.tool.trim().is_empty() {
@@ -196,7 +199,9 @@ pub(super) fn pre_tool_decision(
             && !vestige_hook::rules::is_known_host_tool(&inp.tool)
         {
             // Unknown tool: hold a script to every shell rule and a named file to every write rule.
-            if let Some(script) = vestige_hook::rules::unknown_tool_script(&inp.tool_input) {
+            if !is_non_shell_mcp
+                && let Some(script) = vestige_hook::rules::unknown_tool_script(&inp.tool_input)
+            {
                 let mut as_shell = inp.clone();
                 as_shell.command = script.to_string();
                 as_shell.tool = "Bash".to_string();
@@ -315,7 +320,11 @@ pub(super) fn pre_tool_decision(
         }
     }
     // Verify no out-of-band / background rejected write landed on disk before running the next tool or commit.
-    if !inp.no_enforce && !inp.cwd.is_empty() && !is_vestige_tool_name(&inp.tool) {
+    if !inp.no_enforce
+        && !inp.cwd.is_empty()
+        && !is_vestige_tool_name(&inp.tool)
+        && !is_known_safe_readonly_tool(&inp.tool)
+    {
         let s = g.session(&inp.session);
         let reverted = verify_effect_snapshots(&mut s.ledger, storage.as_ref(), &inp.cwd, false);
         if let Some(first_rev) = reverted.first() {
@@ -519,15 +528,13 @@ pub(super) fn pre_tool_decision(
                         falsified_streak,
                     },
                 );
-                let has_blocking_fence_or_drift =
-                    owner_fence_line.is_some() || !report.labile_drifted_memories.is_empty();
-                if has_blocking_fence_or_drift
+                let has_blocking_drift_or_gov = !report.labile_drifted_memories.is_empty()
                     || matches!(
                         gov_report.highest_decision,
                         vestige_core::cognitive::CognitiveDecision::Block
                             | vestige_core::cognitive::CognitiveDecision::Quarantine
-                    )
-                {
+                    );
+                if owner_fence_line.is_some() || (has_open_danger && has_blocking_drift_or_gov) {
                     let mut detail = Vec::new();
                     if let Some(f) = owner_fence_line {
                         detail.push(f);

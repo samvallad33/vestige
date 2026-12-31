@@ -236,12 +236,23 @@ pub(super) fn is_hard_blocking_rule_node(
     node: &vestige_core::KnowledgeNode,
     has_compiled_rule: bool,
 ) -> bool {
-    has_compiled_rule
-        || node.node_type.trim().eq_ignore_ascii_case("rule")
+    if has_compiled_rule {
+        return true;
+    }
+    let is_owner_tagged = node.tags.iter().any(|t| {
+        vestige_hook::rules::is_authority_tag(t) && !t.trim().eq_ignore_ascii_case("pinned")
+    });
+    if node
+        .tags
+        .iter()
+        .any(|t| t.trim().eq_ignore_ascii_case(vestige_hook::rules::PROPOSAL_TAG))
+        && !is_owner_tagged
+    {
+        return false;
+    }
+    node.node_type.trim().eq_ignore_ascii_case("rule")
         || content_contains_rule_directive(&node.content)
-        || node.tags.iter().any(|t| {
-            vestige_hook::rules::is_authority_tag(t) && !t.trim().eq_ignore_ascii_case("pinned")
-        })
+        || is_owner_tagged
 }
 
 pub(super) fn shares_typed_slot_key(old_tags: &[String], new_tags: &[String]) -> bool {
@@ -299,6 +310,14 @@ pub(super) fn enforce_supersession_and_closure_authority(
         && parsed.files.as_ref().is_some_and(|f| !f.is_empty());
     let successor_tags = parsed.tags.as_deref().unwrap_or(&[]);
 
+    let is_owner_authored_node = |node: &vestige_core::KnowledgeNode| {
+        node.tags.iter().any(|t| {
+            let low = t.trim().to_ascii_lowercase();
+            low.starts_with("actor:human-")
+                || matches!(low.as_str(), "owner-directive" | "owner-rule" | "owner")
+        })
+    };
+
     for old_node in supersede_targets {
         let old_id = &old_node.id;
         let hard_rule = is_hard_blocking_rule_node(old_node, has_compiled_rule(old_id));
@@ -306,6 +325,7 @@ pub(super) fn enforce_supersession_and_closure_authority(
             .tags
             .iter()
             .any(|t| t.trim().eq_ignore_ascii_case("pinned"));
+        let is_owner_locked = is_owner_authored_node(old_node);
         let is_decision_why = old_node.tags.iter().any(|t| t == HAS_DECISION_WHY_TAG)
             || DecisionWhy::parse_from_content(&old_node.content).is_some();
 
@@ -322,7 +342,7 @@ pub(super) fn enforce_supersession_and_closure_authority(
                     "OWNER_APPROVAL_REQUIRED: agent cannot supersede or close blocking rule/decision '{old_id}'; owner terminal confirmation required."
                 ));
             }
-        } else if is_decision_why {
+        } else if is_decision_why && is_owner_locked {
             let old_rejected: Vec<String> = DecisionWhy::parse_from_content(&old_node.content)
                 .map_or_default(|dw| {
                     dw.rejected_tokens()
@@ -393,9 +413,7 @@ pub(super) fn enforce_supersession_and_closure_authority(
                 .tags
                 .iter()
                 .any(|t| t.trim().eq_ignore_ascii_case("pinned"));
-            let is_decision_why = old_node.tags.iter().any(|t| t == HAS_DECISION_WHY_TAG)
-                || DecisionWhy::parse_from_content(&old_node.content).is_some();
-            if hard_rule || is_pinned || is_decision_why {
+            if hard_rule || is_pinned || is_owner_authored_node(&old_node) {
                 return Err(format!(
                     "OWNER_APPROVAL_REQUIRED: agent cannot supersede or close blocking rule/decision '{close_id}'; owner terminal confirmation required."
                 ));

@@ -457,7 +457,15 @@ pub async fn execute_with_authority(
     } else {
         caller_subagent
     };
-    let content_marks_unverified = raw_content_str.to_ascii_uppercase().contains("UNVERIFIED:")
+    let content_has_unverified_prefix = |content: &str| {
+        content.lines().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed
+                .get(..11)
+                .is_some_and(|head| head.eq_ignore_ascii_case("UNVERIFIED:"))
+        })
+    };
+    let content_marks_unverified = content_has_unverified_prefix(raw_content_str)
         || parsed
             .tags
             .as_ref()
@@ -469,7 +477,7 @@ pub async fn execute_with_authority(
                 items.iter().any(|item| {
                     item.get("content")
                         .and_then(Value::as_str)
-                        .is_some_and(|c| c.to_ascii_uppercase().contains("UNVERIFIED:"))
+                        .is_some_and(content_has_unverified_prefix)
                         || item
                             .get("tags")
                             .and_then(Value::as_array)

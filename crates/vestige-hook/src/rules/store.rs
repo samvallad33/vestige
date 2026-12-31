@@ -401,14 +401,13 @@ pub fn platform_default_data_dir() -> PathBuf {
     if cfg!(target_os = "macos") {
         home.join("Library/Application Support/com.vestige.core")
     } else if cfg!(windows) {
-        let appdata =
-            env_non_empty("APPDATA").map_or_else(|| home.join("AppData/Roaming"), PathBuf::from);
-        let preferred = appdata.join("vestige/core/data");
         let home_store = home.join(".vestige/store");
-        if holds_vestige_store(&preferred) || !holds_vestige_store(&home_store) {
-            preferred
-        } else {
+        if home_store.join(".serve.endpoint").is_file() || holds_vestige_store(&home_store) {
             home_store
+        } else {
+            let appdata =
+                env_non_empty("APPDATA").map_or_else(|| home.join("AppData/Roaming"), PathBuf::from);
+            appdata.join("vestige/core/data")
         }
     } else {
         let xdg =

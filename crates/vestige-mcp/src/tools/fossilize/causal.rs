@@ -119,15 +119,6 @@ pub(super) fn value_has_code_signal(v: &Value, check_repo_path_key: bool) -> boo
         || v.get("tags")
             .and_then(Value::as_array)
             .is_some_and(|ts| ts.iter().filter_map(Value::as_str).any(has_engineering_tag))
-        || v.get("node_type")
-            .or_else(|| v.get("nodeType"))
-            .and_then(Value::as_str)
-            .is_some_and(|nt| {
-                matches!(
-                    nt.trim().to_ascii_lowercase().as_str(),
-                    "decision" | "pattern"
-                )
-            })
         || v.get("content")
             .and_then(Value::as_str)
             .is_some_and(content_mentions_source_file)
@@ -135,17 +126,12 @@ pub(super) fn value_has_code_signal(v: &Value, check_repo_path_key: bool) -> boo
 
 pub(super) fn requires_causal_completeness(raw: &Value, parsed: &RememberArgs) -> bool {
     parsed.repo_path.is_some()
-        || raw.get("cwd").is_some()
         || parsed.files.as_ref().is_some_and(|f| !f.is_empty())
         || parsed
             .tags
             .as_ref()
             .is_some_and(|tags| tags.iter().any(|t| has_engineering_tag(t)))
         || value_has_code_signal(raw, false)
-        || raw
-            .get("items")
-            .and_then(Value::as_array)
-            .is_some_and(|items| items.iter().any(|item| value_has_code_signal(item, true)))
 }
 
 pub(super) fn explicit_repo_dir<'a>(raw: &'a Value, parsed: &'a RememberArgs) -> Option<&'a str> {
@@ -430,41 +416,45 @@ pub(super) fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Re
                 .map(|arr| {
                     arr.iter()
                         .filter_map(Value::as_str)
-                        .map(|s| s.trim().replace('\\', "/"))
+                        .map(normalize_file_anchor)
                         .filter(|s| !s.is_empty())
                         .collect()
                 })
                 .filter(|v: &Vec<String>| !v.is_empty())
                 .unwrap_or_else(|| normalized_files.clone());
-            let item_spans = extract_inline_file_spans(item_content, &item_files);
-            if item_spans.is_empty() {
-                violations.push(format!(
-                    "{label}MISSING_LINE_ANCHORS: include exact `path/to/file.ext:line` code frames inside item `content`."
-                ));
-            } else {
-                check_spans_on_disk(&item_spans, &label, &mut violations);
-                let has_non_doc_file = item_files
-                    .iter()
-                    .any(|f| !f.to_ascii_lowercase().ends_with(".md"));
-                if has_non_doc_file
-                    && item_spans
-                        .iter()
-                        .all(|(p, _, _)| p.to_ascii_lowercase().ends_with(".md"))
-                {
+            let item_has_code_signal =
+                !normalized_files.is_empty() || value_has_code_signal(item, true);
+            if item_has_code_signal {
+                let item_spans = extract_inline_file_spans(item_content, &item_files);
+                if item_spans.is_empty() {
                     violations.push(format!(
-                        "{label}DOC_ONLY_ANCHOR_REJECTED: `files` includes source/config files, so `content` must anchor at least one non-Markdown source/config `path:line`."
+                        "{label}MISSING_LINE_ANCHORS: include exact `path/to/file.ext:line` code frames inside item `content`."
                     ));
-                }
-                if !item_files.is_empty() {
-                    let missing_from_files: Vec<&str> = item_spans
+                } else {
+                    check_spans_on_disk(&item_spans, &label, &mut violations);
+                    let has_non_doc_file = item_files
                         .iter()
-                        .map(|(p, _, _)| p.as_str())
-                        .filter(|anchor| !item_files.iter().any(|f| f == anchor))
-                        .collect();
-                    if !missing_from_files.is_empty() {
+                        .any(|f| !f.to_ascii_lowercase().ends_with(".md"));
+                    if has_non_doc_file
+                        && item_spans
+                            .iter()
+                            .all(|(p, _, _)| p.to_ascii_lowercase().ends_with(".md"))
+                    {
                         violations.push(format!(
-                            "{label}MISSING_INLINE_FILES_IN_FILES_PARAM: content cites line frames in {missing_from_files:?} that are absent from `files=[...]` — list every cited file in `files`."
+                            "{label}DOC_ONLY_ANCHOR_REJECTED: `files` includes source/config files, so `content` must anchor at least one non-Markdown source/config `path:line`."
                         ));
+                    }
+                    if !item_files.is_empty() {
+                        let missing_from_files: Vec<&str> = item_spans
+                            .iter()
+                            .map(|(p, _, _)| p.as_str())
+                            .filter(|anchor| !item_files.iter().any(|f| f == anchor))
+                            .collect();
+                        if !missing_from_files.is_empty() {
+                            violations.push(format!(
+                                "{label}MISSING_INLINE_FILES_IN_FILES_PARAM: content cites line frames in {missing_from_files:?} that are absent from `files=[...]` — list every cited file in `files`."
+                            ));
+                        }
                     }
                 }
             }

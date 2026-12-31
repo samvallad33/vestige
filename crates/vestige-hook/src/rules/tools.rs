@@ -176,6 +176,13 @@ pub fn is_known_host_tool(raw: &str) -> bool {
             | "codebase_search"
             | "readlints"
             | "read_lints"
+            | "todowrite"
+            | "todoread"
+            | "ask_followup_question"
+            | "attempt_completion"
+            | "plan_mode_respond"
+            | "question"
+            | "task"
     )
 }
 

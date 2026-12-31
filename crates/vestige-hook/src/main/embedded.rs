@@ -134,19 +134,20 @@ pub(super) fn extract_embedded_shell_fragments(seg: &str, command_subs_only: boo
             continue;
         }
         if c == '`' && !in_single {
-            // Skip PowerShell escape sequences inside double quotes (`n, `r, `t, `", `$, etc.)
-            // that terminate a quoted literal or precede another backtick escape.
+            let next_ch = chars.get(i.saturating_add(1)).copied();
+            let is_ps_escape_char = next_ch.is_some_and(|nx| {
+                matches!(
+                    nx.to_ascii_lowercase(),
+                    'n' | 'r' | 't' | '0' | 'a' | 'b' | 'f' | 'v' | '"' | '\'' | '$' | '`'
+                )
+            });
+            let after_ch = chars.get(i.saturating_add(2)).copied();
+            let is_ps_escape_quote_or_sigil =
+                in_double && matches!(next_ch, Some('"' | '\'' | '$' | '`'));
             let is_ps_escape_at_quote_end = in_double
-                && chars.get(i.saturating_add(1)).is_some_and(|nx| {
-                    matches!(
-                        nx.to_ascii_lowercase(),
-                        'n' | 'r' | 't' | '0' | 'a' | 'b' | 'f' | 'v' | '"' | '\'' | '$'
-                    )
-                })
-                && chars
-                    .get(i.saturating_add(2))
-                    .is_none_or(|after| matches!(*after, '"' | '`'));
-            if is_ps_escape_at_quote_end {
+                && is_ps_escape_char
+                && after_ch.is_none_or(|after| matches!(after, '"' | '`'));
+            if is_ps_escape_quote_or_sigil || is_ps_escape_at_quote_end {
                 i = i.saturating_add(2);
                 continue;
             }
@@ -167,10 +168,23 @@ pub(super) fn extract_embedded_shell_fragments(seg: &str, command_subs_only: boo
                 j = j.saturating_add(1);
             }
             if found_close {
-                if !inner.trim().is_empty() {
-                    frags.push(inner.trim().to_string());
+                let closing_is_ps_escape = in_double
+                    && is_ps_escape_char
+                    && !inner.chars().any(char::is_whitespace)
+                    && chars.get(j.saturating_add(1)).is_some_and(|nx| {
+                        matches!(
+                            nx.to_ascii_lowercase(),
+                            'n' | 'r' | 't' | '0' | 'a' | 'b' | 'f' | 'v' | '"' | '\'' | '$' | '`'
+                        )
+                    });
+                if closing_is_ps_escape {
+                    i = i.saturating_add(2);
+                } else {
+                    if !inner.trim().is_empty() {
+                        frags.push(inner.trim().to_string());
+                    }
+                    i = j.saturating_add(1);
                 }
-                i = j.saturating_add(1);
             } else {
                 i = i.saturating_add(1);
             }

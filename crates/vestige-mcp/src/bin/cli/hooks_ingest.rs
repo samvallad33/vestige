@@ -23,11 +23,19 @@ pub(super) fn hook_repo(repo: Option<PathBuf>) -> anyhow::Result<PathBuf> {
 }
 
 pub(super) fn receipt_store() -> anyhow::Result<vestige_mcp::commit_receipt::ReceiptStore> {
+    receipt_store_with_retry(1, std::time::Duration::ZERO)
+}
+
+pub(super) fn receipt_store_with_retry(
+    attempts: usize,
+    delay: std::time::Duration,
+) -> anyhow::Result<vestige_mcp::commit_receipt::ReceiptStore> {
     let dir = cli_data_dir()?;
     if vestige_mcp::attach::probe_owner_blocking(&dir).is_some() {
         return Ok(vestige_mcp::commit_receipt::ReceiptStore::Owner(dir));
     }
-    if let Some(default_dir) = vestige_core::data_dir::default_data_dir()
+    if CLI_DATA_DIR.get().is_none()
+        && let Some(default_dir) = vestige_core::data_dir::default_data_dir()
         && default_dir != dir
         && vestige_mcp::attach::probe_owner_blocking(&default_dir).is_some()
     {
@@ -35,9 +43,20 @@ pub(super) fn receipt_store() -> anyhow::Result<vestige_mcp::commit_receipt::Rec
             default_dir,
         ));
     }
-    Ok(vestige_mcp::commit_receipt::ReceiptStore::Local(
-        open_storage()?,
-    ))
+    let mut attempt = 0usize;
+    loop {
+        match open_storage() {
+            Ok(storage) => return Ok(vestige_mcp::commit_receipt::ReceiptStore::Local(storage)),
+            Err(_) if attempt + 1 < attempts => {
+                attempt += 1;
+                std::thread::sleep(delay);
+                if vestige_mcp::attach::probe_owner_blocking(&dir).is_some() {
+                    return Ok(vestige_mcp::commit_receipt::ReceiptStore::Owner(dir));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 #[allow(
@@ -74,8 +93,9 @@ pub(super) fn run_hook_pre_commit(
     stop_window: String,
 ) -> anyhow::Result<()> {
     let repo = hook_repo(repo)?;
+    let store = receipt_store_with_retry(5, std::time::Duration::from_millis(50)).ok();
     let problems = vestige_mcp::commit_receipt::pre_commit(
-        receipt_store().ok().as_ref(),
+        store.as_ref(),
         &cli_data_dir()?,
         &repo,
         &stop_window,
