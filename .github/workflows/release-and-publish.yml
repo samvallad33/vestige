@@ -89,7 +89,7 @@ jobs:
     name: Build ${{ matrix.target }}
     needs: [preflight]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -103,7 +103,7 @@ jobs:
             cargo_flags: ""
             cross_arm64_linux: true
           - target: x86_64-apple-darwin
-            os: macos-15-intel
+            os: macos-15
             cargo_flags: ""
             cross_arm64_linux: false
           - target: aarch64-apple-darwin
@@ -399,7 +399,7 @@ jobs:
     needs: [preflight, github-release]
     if: ${{ inputs.dry_run != true }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: read
       packages: write
