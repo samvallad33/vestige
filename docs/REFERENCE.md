@@ -4,7 +4,7 @@ Sections moved out of the README so the front page stays short. The text below i
 
 ## The cause never looks like the bug
 
-Agents re-learn the same lessons. They recommend a change you already tested and rejected, re-derive a fix that was already written down, and treat every session as if the last one never happened. Vestige is the local memory an MCP client calls while you work: `smart_ingest` stores, `recall` finds a memory by an exact handle, and `causal_walk` walks a failure backward along edges the log recorded. Memory strength follows FSRS scheduling, and every write comes back with a receipt you can replay against the log.
+Agents re-learn the same lessons. They recommend a change you already tested and rejected, re-derive a fix that was already written down, and treat every session as if the last one never happened. Vestige is the local memory an MCP client calls while you work: `smart_ingest` stores, `exhume` finds a memory by an exact handle, and `retrotrace` walks a failure backward along edges the log recorded. Memory strength follows FSRS scheduling, and every write comes back with a receipt you can replay against the log.
 
 <p align="center">
   <a href="https://raw.githubusercontent.com/samvallad33/vestige/media/vestige-black-box.mp4">
@@ -137,18 +137,18 @@ If you installed v3 with npm, make sure your agents now run the 4.x binary: `ves
 <a id="recall-by-handle-not-resemblance"></a>
 ## Recall by handle, not resemblance
 
-Vestige does not rank text by meaning. There are no embeddings and no fuzzy match. `recall` takes a handle (a memory id, a unique id prefix of 8 or more characters, or an exact tag). A free-text query that is not a handle is ranked by exact-token BM25 over the stored text. `reason` and `contradictions` still return `similarity_disabled`.
+Vestige does not rank text by meaning. There are no embeddings and no fuzzy match. `exhume` takes a handle (a memory id, a unique id prefix of 8 or more characters, or an exact tag). A free-text query that is not a handle is ranked by exact-token BM25 over the stored text. `reason` and `contradictions` still return `similarity_disabled`.
 
 | | Resemblance search | Vestige 4.x |
 |---|---|---|
 | How a memory is found | Similarity to the query | An exact handle, or exact-token BM25 over stored text |
 | What counts as a link | Anything that scores close | Only an edge the log recorded. Imported v3 links are marked `legacy_inferred` |
-| Walking back from a failure | Nearest lookalikes | `causal_walk` from the memory that records the symptom, backward over recorded edges, at most 8 hops and 500 nodes by default. Any start point (failing test, stack frame, CI run, version range, or a plain `logged_write`) carries that memory's id as `node_id` |
+| Walking back from a failure | Nearest lookalikes | `retrotrace` from the memory that records the symptom, backward over recorded edges, at most 8 hops and 500 nodes by default. Any start point (failing test, stack frame, CI run, version range, or a plain `logged_write`) carries that memory's id as `node_id` |
 | Proof of a write | None | A receipt per write. `receipt replay` re-derives the state from the log |
 | Unused memories | Persist at full weight | Fade under FSRS scheduling |
 | Your data | Often a hosted index | A signed, append-only log in the data directory |
 
-`causal_walk` never guesses. With no start point it returns `needs_report` and names what is missing. A start point with no `node_id` is not walked: `start_points` in the response says so, with the reason, for each one. A walk that finds no cause says why in `emptyBecause`, from the edges the log holds. `forgotten_lesson` walks backward from a failure the same way and ranks fix or lesson memories by how far they have faded.
+`retrotrace` never guesses. With no start point it returns `needs_report` and names what is missing. A start point with no `node_id` is not walked: `start_points` in the response says so, with the reason, for each one. A walk that finds no cause says why in `emptyBecause`, from the edges the log holds. `forgotten_lesson` walks backward from a failure the same way and ranks fix or lesson memories by how far they have faded.
 
 <a id="retroactive-salience-backfill"></a>
 ## Retroactive Salience Backfill
@@ -157,7 +157,7 @@ New information can change the importance of an older memory. Backfill walks
 backward through Strata's recorded relationships and exact shared entities,
 then raises or lowers earlier memories' salience. It does not rank by text or
 embedding similarity, invent a relationship, or update a memory newer than the
-trigger. `causal_walk` remains the separate investigation tool: "what caused
+trigger. `retrotrace` remains the separate investigation tool: "what caused
 this?"
 
 For a personal-memory example, save **"Maya felt off after dinner at Bangkok
@@ -169,7 +169,7 @@ Garden serves peanuts, and it leaves a different person's experience at the
 same restaurant unchanged.
 
 When an agent plans Maya's birthday dinner, it resolves Maya to the exact handle
-`person:Maya` and calls `recall` with that handle. Recall orders the connected
+`person:Maya` and calls `exhume` with that handle. Recall orders the connected
 memories using the updated salience, so Maya's reaction can be considered before
 choosing a venue. Natural-language text is not silently turned into a fuzzy
 memory query.
@@ -268,7 +268,7 @@ Write-up: [docs/SCIENCE.md](docs/SCIENCE.md).
 | FSRS scheduling | Every card, native or imported, decays and strengthens under FSRS in the Strata kernel | `strata-kernel` `fsrs` |
 | Memory dreaming | `maintain` actions `dream` and `dream_compile` replay recorded edges and strengthen co-activated ones | `dream`, `dream_compile` |
 | Active forgetting | `suppress` takes a memory out of every read and keeps its bytes | `suppress` |
-| Causal walk | Backward over recorded edges only, bounded and deterministic | `causal_walk` |
+| Causal walk | Backward over recorded edges only, bounded and deterministic | `retrotrace` |
 | Prediction-error gating, synaptic tagging, spreading activation, narrative edges, Retroactive Salience Backfill | In the v3 engine. The 4.x default build does not use them, because each depends on similarity or inferred links | `vestige-core` (v3 engine) |
 
 ## The tools
@@ -277,11 +277,11 @@ Write-up: [docs/SCIENCE.md](docs/SCIENCE.md).
 
 | Tool | Purpose |
 |---|---|
-| `causal_walk` | Walk a failure backward from explicit start points over recorded edges |
+| `retrotrace` | Walk a failure backward from explicit start points over recorded edges |
 | `codebase` | Remember a pattern or decision with code anchors, fetch context marked current or stale (with every scope that holds the codebase's patterns, decisions and change records), `verify` anchors against source (saying what `limit` left unchecked), `reanchor`, and `ingest_repo`: the commits of a checkout, read from the top of its working tree, as anchored change records in their own scope (previews first) |
 | `dedup` | `scan` for duplicates, `undo` a recorded operation, `tag_rename` and `tag_merge` with a preview, `policy` |
 | `forgotten_lesson` | Faded fix or lesson memories behind a failure, over recorded edges |
-| `gather` | Record a GitHub issue hunt as receipts in one scope (the issue, its comments, the pull requests that cross-reference it, and with `repoPath` the commit window of a local checkout), then propose GhostLink leads and run `causal_walk` from the issue. `missingReceipts` names what was missing. It reads GitHub through the `gh` CLI, the one open-world tool |
+| `gather` | Record a GitHub issue hunt as receipts in one scope (the issue, its comments, the pull requests that cross-reference it, and with `repoPath` the commit window of a local checkout), then propose GhostLink leads and run `retrotrace` from the issue. `missingReceipts` names what was missing. It reads GitHub through the `gh` CLI, the one open-world tool |
 | `ghostlink` | Never-composed memory pairs, each with its proof from recorded edges only. `propose` with lens `bridge` (within three typed-edge hops, never woven) or `divergent` (no recorded edge at all; a forced juxtaposition when nothing can be measured), `weave` an outcome (a write with receipts), `inspect` woven compositions, `explore` typed paths, `map`, `bounty`, `predict`, and `harden` to seed invariant laws once. `graph` still answers as a hidden alias |
 | `intention` | `set`, `check`, `update`, `list`. `graph` runs the evidence-aware plan |
 | `maintain` | `dream`, `dream_compile`, `gc` (dry run unless you turn it off), `importance_score`, `backup`, `export`. `consolidate` is refused on a Strata log, where every phase is a no-op |
@@ -289,7 +289,7 @@ Write-up: [docs/SCIENCE.md](docs/SCIENCE.md).
 | `memory_status` | `health`, `retention`, `timeline`, `changelog`, `provenance`, `coverage`, `stats`, `tools` |
 | `precedent` | What the Operator gate stopped or allowed, under which rule, and the permit that answered each stop, read from its receipts and permits in `$OPERATOR_HOME` or `~/.operator`. Filter by `since`, `cwd`, `source`, `session`, `rule` and `decision`. It writes nothing and cannot issue a permit |
 | `project` | Preview a fenced region of `CLAUDE.md` or `MEMORY.md`. `write` needs `confirm=true` and replaces only the fence |
-| `recall` | Find memories by exact handle: id, unique prefix, or exact tag |
+| `exhume` | Find memories by exact handle: id, unique prefix, or exact tag |
 | `receipt` | `get` a receipt, or `replay` it against the log |
 | `selftest` | Plant a known cause in a throwaway copy and check the walk finds it |
 | `session_start` | Status, open intentions for the scope (with id, due date and an overdue mark), backup and dream needs, and codebase context under one budget; when the scope holds none of a codebase's code memories, it names the scopes that do. It writes nothing. Queries are answered with a notice: memories are found by handle |

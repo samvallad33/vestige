@@ -161,7 +161,7 @@ proptest! {
             vec!["mem-1".to_string()],
         );
 
-        let allow_tools: BTreeSet<String> = ["recall", "read_file"]
+        let allow_tools: BTreeSet<String> = ["exhume", "read_file"]
             .into_iter()
             .map(ToString::to_string)
             .collect();

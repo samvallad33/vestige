@@ -80,7 +80,7 @@ pub(super) fn install_antigravity_plugin_bundle(
     )?;
     write_text_file(
         &plugin_root.join("skills/vestige-protocol/SKILL.md"),
-        "---\nname: vestige-protocol\ndescription: Deterministic Strata memory, causal proof, and active rule verification.\n---\n# Vestige Protocol\n\nUse `recall`, `remember`, and `causal_walk` to ground edits in verified causal history.\n",
+        "---\nname: vestige-protocol\ndescription: Deterministic Strata memory, causal proof, and active rule verification.\n---\n# Vestige Protocol\n\nUse `exhume`, `fossilize`, and `retrotrace` to ground edits in verified causal history.\n",
         false,
         "antigravity",
         "plugin_asset",
@@ -131,8 +131,8 @@ pub(super) fn install_cline_hook_scripts(
     dry_run: bool,
     changes: &mut Vec<NativeInitFileChange>,
 ) -> Result<(), String> {
-    let hook_q = shell_quote(&hook_bin.display().to_string());
-    let data_q = shell_quote(&data_dir.display().to_string());
+    let hook_q = shell_quote(&hook_bin.display().to_string().replace('\\', "/"));
+    let data_q = shell_quote(&data_dir.display().to_string().replace('\\', "/"));
     for &ev in CLINE_EVENTS {
         let script_path = hooks_dir.join(ev);
         let script = if ev == "PreToolUse" {

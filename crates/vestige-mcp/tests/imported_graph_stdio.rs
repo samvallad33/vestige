@@ -289,13 +289,13 @@ fn imported_graph_chain_over_stdio() {
     .unwrap();
 
     // Imported memories resolve by exact handle, like native ones.
-    let found = server.tool("recall", json!({ "handle": LEFT }));
+    let found = server.tool("exhume", json!({ "handle": LEFT }));
     assert_eq!(found["kind"], json!("memory"), "{found}");
     assert_eq!(found["exact"], json!(true), "{found}");
     assert_eq!(found["nodes"][0]["id"], json!(LEFT), "{found}");
     // An exact tag handle reaches the live imported memory and skips the one
     // v3 had suppressed; the suppressed id itself does not resolve.
-    let tagged = server.tool("recall", json!({ "handle": "imported-tag" }));
+    let tagged = server.tool("exhume", json!({ "handle": "imported-tag" }));
     assert_eq!(tagged["kind"], json!("tag"), "{tagged}");
     let tagged_ids: Vec<_> = tagged["nodes"]
         .as_array()
@@ -396,7 +396,7 @@ fn imported_graph_chain_over_stdio() {
         "blast walked a legacy_inferred link: {blast}"
     );
     let walk = server.tool(
-        "causal_walk",
+        "retrotrace",
         json!({ "start_points": [{ "kind": "logged_write", "node_id": LEFT }] }),
     );
     let walk_text = walk.to_string();

@@ -329,7 +329,7 @@ fn ast004_rejects_unauthorized_control_plane_in_protected_agent_suites()
     let flag = concat!("--control", "-plane");
     for suite in [
         "crates/vestige-mcp/tests/agent_3tool_wire_lifecycle_e2e.rs",
-        "crates/vestige-mcp/tests/causal_walk_stdio.rs",
+        "crates/vestige-mcp/tests/retrotrace_stdio.rs",
         "crates/vestige-mcp/tests/prove_stdio.rs",
     ] {
         repo.write(

@@ -1,9 +1,9 @@
 use super::{
-    BTreeSet, ChiralRoleBinding, ExclusiveSlotRegister, HashSet, KernelState, PoisonError,
-    ProvenanceRecord, Storage, TypedSlotDecl, VoiceRole, WatchedAnchorEntry, build_edge_index,
-    canonical_pair, edge_tension_partner, edges_of, is_node_closed, is_non_tangle_node,
-    is_owner_tagged, kernel_registry, load_persisted_runtime_locked, resolve_watch_file,
-    verify_supersession, with_kernel,
+    BTreeSet, ChiralRoleBinding, HashSet, KernelState, PoisonError, ProvenanceRecord, Storage,
+    TypedSlotDecl, VoiceRole, WatchedAnchorEntry, build_edge_index, canonical_pair,
+    edge_tension_partner, edges_of, is_node_closed, is_non_tangle_node, is_owner_tagged,
+    kernel_registry, load_persisted_runtime_locked, resolve_watch_file, verify_supersession,
+    with_kernel,
 };
 
 pub(super) fn parse_one_typed_slot(raw: &str, default_scope: &str) -> Option<TypedSlotDecl> {
@@ -317,12 +317,25 @@ pub fn on_node_suppressed(storage: &Storage, suppressed_id: &str) {
                     .as_ref()
                     .is_none_or(|h| h.candidate_id != trimmed)
         });
-        k.slots = ExclusiveSlotRegister::default();
-        k.slot_provenance.clear();
-        k.slot_values.clear();
-        k.hydrated = false;
-        hydrate_kernel_state_locked(storage, k);
+        // Incremental O(1) provenance eviction instead of resetting k.hydrated = false and re-scanning N nodes + disk.
+        k.slot_provenance.remove(trimmed);
     });
+}
+
+/// O(1) unresolved Focusing count from already-hydrated kernel state for MCP response badges.
+/// Never triggers cold full-graph hydration on hot `exhume`/`retrotrace`/`fossilize` calls.
+pub fn focusing_unresolved_badge_count(storage: &Storage) -> usize {
+    let dir = storage.data_dir();
+    let reg = kernel_registry()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner); // SILENT-OK: recover read-only badge state after poisoned mutex
+    let Some(k) = reg.get(dir) else {
+        return 0;
+    };
+    if !k.hydrated {
+        return 0;
+    }
+    k.conflict_holds.len() + k.labile_anchors.len() + k.focusing_processes.len()
 }
 
 pub(super) fn collect_active_conflict_holds_scoped(
@@ -394,6 +407,46 @@ pub(super) fn collect_active_conflict_holds(
     retired: &BTreeSet<String>,
 ) -> Vec<(String, String)> {
     collect_active_conflict_holds_scoped(storage, retired, None)
+}
+
+/// Non-blocking variant for `Stop` / `SubagentStop`: reads already-hydrated conflict holds
+/// in O(H) without triggering a synchronous full-graph hydration on cold daemon start.
+pub(super) fn collect_active_conflict_holds_nonblocking(
+    storage: &Storage,
+    retired: &BTreeSet<String>,
+) -> Vec<(String, String)> {
+    type PairSet = BTreeSet<(String, String)>;
+    let dir = storage.data_dir();
+    let (pairs, untangled): (PairSet, PairSet) = {
+        let reg = kernel_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner); // SILENT-OK: recover read-only conflict holds after poisoned mutex
+        let Some(k) = reg.get(dir) else {
+            return Vec::new();
+        };
+        if !k.hydrated {
+            return Vec::new();
+        }
+        let p = k
+            .conflict_holds
+            .iter()
+            .flat_map(|(held_id, partners)| {
+                partners
+                    .iter()
+                    .map(move |partner_id| (held_id.clone(), partner_id.clone()))
+            })
+            .collect();
+        (p, k.untangled_pairs.clone())
+    };
+    pairs
+        .into_iter()
+        .filter(|(held_id, partner_id)| {
+            !retired.contains(held_id)
+                && !retired.contains(partner_id)
+                && !untangled.contains(&(held_id.clone(), partner_id.clone()))
+                && !untangled.contains(&(partner_id.clone(), held_id.clone()))
+        })
+        .collect()
 }
 
 pub(super) fn store_root_secret(storage: &Storage) -> [u8; 32] {

@@ -19,9 +19,9 @@ pub async fn execute_with_authority(
         .and_then(Value::as_str)
         .unwrap_or("walk");
 
-    if !is_control_plane && !matches!(action, "walk" | "fence" | "prove") {
+    if !is_control_plane && !matches!(action, "walk" | "blast" | "fence" | "why_not" | "prove") {
         return Err(format!(
-            "unsupported causal_walk action '{action}' on agent surface; use 'walk', 'fence', or 'prove'."
+            "unsupported retrotrace action '{action}' on agent surface; use 'walk', 'blast', 'fence', 'why_not', or 'prove'."
         ));
     }
     if !is_control_plane
@@ -32,14 +32,17 @@ pub async fn execute_with_authority(
             == Some(true)
     {
         return Err(
-            "causal_walk promote=true is disabled because heuristic co-occurrence is not verified causality; record verified edges via remember(links=[{'kind':'evidence_of','to':'<id>'}], ...)."
+            "retrotrace promote=true is disabled because heuristic co-occurrence is not verified causality; record verified edges via fossilize(links=[{'kind':'evidence_of','to':'<id>'}], ...)."
                 .to_string(),
         );
     }
 
-    if !matches!(action, "walk" | "prove" | "fence" | "why_not" | "ablate") {
+    if !matches!(
+        action,
+        "walk" | "blast" | "prove" | "fence" | "why_not" | "ablate"
+    ) {
         return Err(format!(
-            "unknown causal_walk action '{action}'; use walk, prove, fence, why_not, or ablate. Use session action='codebase' or the CLI (vestige ingest-git / vestige verify) for repository ingestion or log verification."
+            "unknown retrotrace action '{action}'; use walk, blast, prove, fence, why_not, or ablate. Use session action='codebase' or the CLI (vestige ingest-git / vestige verify) for repository ingestion or log verification."
         ));
     }
 
@@ -56,10 +59,20 @@ pub async fn execute_with_authority(
         ] {
             if raw.get(field).is_some() {
                 return Err(format!(
-                    "unsupported causal_walk argument '{field}': this tool does not gather issues or run bisect/tests; prove bundles recorded witnesses using repoPath, commit, and out (use action='ablate' with oracle_cmd for counterfactual hunk ablation)"
+                    "unsupported retrotrace argument '{field}': this tool does not gather issues or run bisect/tests; prove bundles recorded witnesses using repoPath, commit, and out (use action='ablate' with oracle_cmd for counterfactual hunk ablation)"
                 ));
             }
         }
+    }
+    if action == "blast"
+        || (action == "walk"
+            && args
+                .as_ref()
+                .and_then(|a| a.get("direction"))
+                .and_then(Value::as_str)
+                == Some("forward"))
+    {
+        return Ok(super::execute_forward_blast(storage, args.as_ref()));
     }
     match action {
         "prove" => {
@@ -86,7 +99,7 @@ pub async fn execute_with_authority(
         for field in ["repo", "repoPath", "commit", "out"] {
             if raw.get(field).is_some() {
                 return Err(format!(
-                    "causal_walk argument '{field}' is not valid for walk"
+                    "retrotrace argument '{field}' is not valid for walk"
                 ));
             }
         }
@@ -179,7 +192,7 @@ pub async fn execute_with_authority(
     };
 
     Ok(json!({
-        "tool": "causal_walk",
+        "tool": "retrotrace",
         "scope": scope,
         "preview": !promote,
         "evidence_status": "hypothesis",
@@ -198,7 +211,7 @@ pub async fn execute_with_authority(
             "edges": edge_list.iter().map(|(s, t)| json!([s, t])).collect::<Vec<_>>(),
             "link_type": core_causal_walk::EVIDENCE_LINK_TYPE,
         },
-        "note": "causal_walk replaces backfill (still dispatchable as a hidden alias). Causes rank by IDF-weighted shared anchors, change-record bonus and older-first ties; scores are ranking heuristics, not probabilities of causation. Preview writes nothing; promote records evidence_of edges only.",
+        "note": "retrotrace replaces backfill. Causes rank by IDF-weighted shared anchors, change-record bonus and older-first ties; scores are ranking heuristics, not probabilities of causation. Preview writes nothing; promote records evidence_of edges only.",
     }))
 }
 
@@ -270,10 +283,12 @@ pub(crate) fn recorded_backward_walk(
             args.from_handle = Some(id);
         }
     }
-    let scope = args.scope.as_deref().unwrap_or("user").trim();
+    let scope = args.scope.as_deref().unwrap_or("user").trim().to_string();
     if scope.is_empty() {
         return Err("scope must not be empty".into());
     }
+    let used_shorthand = expand_shorthand_intake(storage.as_ref(), &scope, &mut args);
+    let scope = scope.as_str();
     let node_cap = usize::try_from(
         args.scan_limit
             .unwrap_or(DEFAULT_SCAN_LIMIT)
@@ -325,7 +340,7 @@ pub(crate) fn recorded_backward_walk(
             &mut nodes,
             &mut causes,
         );
-        return Ok(walk_payload(
+        let mut payload = walk_payload(
             storage,
             scope,
             &WalkOut {
@@ -345,7 +360,11 @@ pub(crate) fn recorded_backward_walk(
                 range,
                 structural_rank: false,
             },
-        ));
+        );
+        if used_shorthand && let Some(obj) = payload.as_object_mut() {
+            obj.insert("status".to_string(), json!("clean_slate"));
+        }
+        return Ok(payload);
     }
 
     let mut walks = Vec::with_capacity(starts.len() + git.anchors.len());
@@ -439,4 +458,124 @@ pub(super) struct Walked {
     pub(super) reached: Vec<Reached>,
     pub(super) truncated: bool,
     pub(super) held: BTreeSet<HeldEdge>,
+}
+
+fn expand_shorthand_intake(storage: &Storage, scope: &str, args: &mut Args) -> bool {
+    use vestige_core::advanced::causal_walk::StartPoint;
+    let mut used = false;
+    let mut extra: Vec<StartPoint> = Vec::new();
+    let push_file = |raw: &str, out: &mut Vec<StartPoint>| {
+        let stripped = raw.trim().split('#').next().unwrap_or(raw).trim();
+        let no_line = if let Some((h, t)) = stripped.rsplit_once(':')
+            && !h.is_empty()
+            && t.chars()
+                .all(|c| c.is_ascii_digit() || c == '-' || c == ':')
+        {
+            h
+        } else {
+            stripped
+        };
+        let norm = normalize_path(no_line);
+        if !norm.is_empty() {
+            let sp = StartPoint::StackFrame {
+                frame: norm,
+                node_id: None,
+            };
+            if !out.contains(&sp) {
+                out.push(sp);
+            }
+        }
+    };
+    if let Some(ref f) = args.file
+        && !f.trim().is_empty()
+    {
+        used = true;
+        push_file(f, &mut extra);
+    }
+    if let Some(ref fs_list) = args.files {
+        for f in fs_list {
+            if !f.trim().is_empty() {
+                used = true;
+                push_file(f, &mut extra);
+            }
+        }
+    }
+    if let Some(ref sym) = args.symbol {
+        let s = sym.trim();
+        if !s.is_empty() {
+            used = true;
+            let q = if s.contains(':') {
+                s.to_string()
+            } else {
+                format!("symbol:{s}")
+            };
+            let ids = storage.resolve_handle(&q).ids;
+            let node_id = newest_original_node_id(storage, &ids, Some(scope)).unwrap_or(q);
+            extra.push(StartPoint::LoggedWrite { node_id });
+        }
+    }
+    if let Some(ref tgt) = args.target {
+        let t = tgt.trim();
+        if !t.is_empty() {
+            used = true;
+            if t.starts_with("mem-") || t.contains(':') {
+                let ids = storage.resolve_handle(t).ids;
+                let node_id = newest_original_node_id(storage, &ids, Some(scope))
+                    .unwrap_or_else(|| t.to_string());
+                extra.push(StartPoint::LoggedWrite { node_id });
+            } else if t.contains('/') || t.contains('\\') || t.contains('.') {
+                push_file(t, &mut extra);
+            } else {
+                let q = format!("symbol:{t}");
+                let ids = storage.resolve_handle(&q).ids;
+                let node_id = newest_original_node_id(storage, &ids, Some(scope)).unwrap_or(q);
+                extra.push(StartPoint::LoggedWrite { node_id });
+            }
+        }
+    }
+    if let Some(ref trace) = args.raw_trace
+        && !trace.trim().is_empty()
+    {
+        used = true;
+        for raw_tok in trace.split(|c: char| {
+            c.is_whitespace() || matches!(c, '(' | ')' | ',' | '\'' | '"' | '[' | ']' | ';')
+        }) {
+            if extra.len() >= 12 {
+                break;
+            }
+            let tok = raw_tok.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            if tok.starts_with("mem-")
+                && tok.len() >= 10
+                && tok
+                    .strip_prefix("mem-")
+                    .is_some_and(|h| h.chars().all(|c| c.is_ascii_hexdigit()))
+            {
+                let sp = StartPoint::LoggedWrite {
+                    node_id: tok.to_string(),
+                };
+                if !extra.contains(&sp) {
+                    extra.push(sp);
+                }
+            } else if tok.contains('/')
+                || tok.contains('\\')
+                || [".rs", ".ts", ".js", ".py", ".go", ".toml", ".json", ".md"]
+                    .iter()
+                    .any(|ext| tok.contains(ext))
+            {
+                push_file(tok, &mut extra);
+            }
+        }
+    }
+    if !extra.is_empty() {
+        let dest = args.start_points.get_or_insert_with(Vec::new);
+        for sp in extra {
+            if !dest.contains(&sp) {
+                dest.push(sp);
+            }
+        }
+    }
+    used
 }

@@ -39,7 +39,7 @@ pub(super) fn note_gate(g: &mut Global, inp: &Input, storage: &Arc<Storage>) {
 }
 
 pub(super) fn note_store_receipts(g: &mut Global, inp: &Input, storage: &Arc<Storage>) {
-    if matches!(tool_leaf(&inp.tool), "remember" | "curate") {
+    if matches!(tool_leaf(&inp.tool), "fossilize" | "curate") {
         settle_from_store(g, &inp.session, &inp.cwd, storage);
     }
 }

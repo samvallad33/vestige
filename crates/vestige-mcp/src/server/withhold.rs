@@ -20,7 +20,7 @@ pub(super) fn is_hook_scoped_request(request: &CallToolRequest) -> bool {
                 .and_then(Value::as_str)
                 == Some("backup")
         }
-        ("recall", _) | ("session", "reflex") | ("maintain", "backup") => true,
+        ("exhume", _) | ("session", "reflex") | ("maintain", "backup") => true,
         _ => false,
     }
 }
@@ -28,7 +28,7 @@ pub(super) fn is_hook_scoped_request(request: &CallToolRequest) -> bool {
 pub(super) fn is_hook_scoped_operation(operation: &CallToolRequest) -> bool {
     let args = operation.arguments.as_ref();
     match operation.name.as_str() {
-        "recall" | "reflex" => true,
+        "exhume" | "reflex" => true,
         "session_start" => args.is_some_and(|a| {
             a.get("memory_hook").is_some()
                 || a.get("format").and_then(Value::as_str) == Some("capsule")
@@ -92,7 +92,7 @@ pub(super) fn withhold_on_strata(tools: &mut Vec<ToolDescription>) {
     tools.retain(|t| !STRATA_WITHHELD_TOOLS.contains(&t.name.as_str()));
     for tool in tools.iter_mut() {
         let removed = strip_withheld_actions(&tool.name, &mut tool.input_schema);
-        if tool.name == "recall" {
+        if tool.name == "exhume" {
             tool.description = Some(
                 "Requires an exact id or handle (full memory id, unique 8+ char prefix, or exact tag such as file:<path> or op-receipt-<digest>). Free-text search is not supported.".to_string(),
             );
@@ -179,7 +179,7 @@ pub(super) fn strip_withheld_in(
             "'get', 'get_batch' (ids), 'state', 'promote' / 'demote' (demote never deletes), 'edit' (admit a successor, retire the previous node). Erasure is withheld on Strata in 4.0."
         );
     }
-    if tool == "recall"
+    if tool == "exhume"
         && let Some(desc) = schema.pointer_mut("/properties/mode/description")
     {
         *desc = json!("'lookup' (default). 'reason'/'contradictions': similarity_disabled.");
@@ -258,7 +258,7 @@ pub(super) fn build_tool(
     schema: &Value,
 ) -> ToolDescription {
     let mut input_schema = tools::compact::of(schema);
-    if matches!(name, "remember" | "recall" | "causal_walk")
+    if matches!(name, "fossilize" | "exhume" | "retrotrace")
         && let Some(src_props) = schema.get("properties").and_then(Value::as_object)
         && let Some(dst_props) = input_schema
             .pointer_mut("/properties")
@@ -273,13 +273,13 @@ pub(super) fn build_tool(
                 dst_obj.insert("description".to_string(), Value::String(clipped));
             }
         }
-        if name == "causal_walk" {
-            for hidden in ["expected_id", "oracle_cmd", "max_hunks"] {
+        if name == "retrotrace" {
+            for hidden in ["oracle_cmd", "max_hunks"] {
                 dst_props.remove(hidden);
             }
         }
     }
-    if name == "remember"
+    if name == "fossilize"
         && let Some(content_desc) = schema.pointer("/properties/content/description").cloned()
         && let Some(target_content) = input_schema
             .pointer_mut("/properties/content")
@@ -287,7 +287,7 @@ pub(super) fn build_tool(
     {
         target_content.insert("description".to_string(), content_desc);
     }
-    if name == "recall"
+    if name == "exhume"
         && let Some(root_desc) = schema.get("description").cloned()
         && let Some(target_root) = input_schema.as_object_mut()
     {
@@ -306,7 +306,7 @@ pub(super) fn build_tool(
         input_schema,
         ..Default::default()
     };
-    if name == "recall" {
+    if name == "exhume" {
         td.output_schema = Some(json!({
             "type": "object",
             "properties": {

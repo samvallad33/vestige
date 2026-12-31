@@ -19,14 +19,12 @@ impl CausalGraph {
             return;
         }
         let src_list = self.incident.entry(edge.source_id.clone()).or_default();
-        if !src_list.contains(&edge) {
-            src_list.push(edge.clone());
-            src_list.sort();
+        if let Err(pos) = src_list.binary_search(&edge) {
+            src_list.insert(pos, edge.clone());
         }
         let tgt_list = self.incident.entry(edge.target_id.clone()).or_default();
-        if !tgt_list.contains(&edge) {
-            tgt_list.push(edge);
-            tgt_list.sort();
+        if let Err(pos) = tgt_list.binary_search(&edge) {
+            tgt_list.insert(pos, edge);
         }
     }
 

@@ -94,10 +94,10 @@ the tags, and you load them by tag at session start:
 smart_ingest(content="User prefers tabs over spaces", node_type="fact", tags=["preferences"])
 smart_ingest(content="I value continuity and plain answers.", node_type="note", tags=["identity"])
 
-recall(handle="identity")
+exhume(handle="identity")
 ```
 
-`recall` takes an exact handle, so `identity` returns every live record with that tag
+`exhume` takes an exact handle, so `identity` returns every live record with that tag
 and `Identity` returns nothing. See [CLAUDE-SETUP.md](CLAUDE-SETUP.md).
 </details>
 
@@ -112,7 +112,7 @@ reinforce on similarity. You decide:
 - `suppress` hides the wrong record from every read. It cannot be undone.
 - `memory` action `demote` marks it wrong and lets it fade faster. It is not deleted.
 
-`recall` modes `reason` and `contradictions` returned lookalike-based answers in v3. In
+`exhume` modes `reason` and `contradictions` returned lookalike-based answers in v3. In
 4.x they return `similarity_disabled`.
 </details>
 
@@ -205,7 +205,7 @@ does. An intention that is past due shows `OVERDUE`. See [INTENTIONS.md](INTENTI
 <details>
 <summary><b>"What's the difference between all the search tools?"</b></summary>
 
-There is no search. `recall` takes a handle:
+There is no search. `exhume` takes a handle:
 
 | Handle | Finds |
 |--------|-------|
@@ -222,7 +222,7 @@ A free-text query is ranked by exact-token BM25 over stored text. A handle that 
 <summary><b>"How do I make certain records sticky?"</b></summary>
 
 1. **Promote** it after it proves useful: `memory(action="promote", id=...)`.
-2. **Tag** it narrowly so it loads at session start: `recall(handle="release-checklist")`.
+2. **Tag** it narrowly so it loads at session start: `exhume(handle="release-checklist")`.
 3. **Project** the durable ones into `CLAUDE.md` or `MEMORY.md` with the `project` tool, so
    other clients read them without calling Vestige.
 
@@ -342,7 +342,7 @@ under an untagged call, or a record that was edited (its id changed to the succe
 - **Decisions with reasons.** `codebase` action `remember_decision`, anchored to the files
   that carry it. `verify` flags the decision when the code drifts.
 - **Debugging.** Save the failure as a record, declare its cause with `links`, and run
-  `causal_walk` from the failure. `forgotten_lesson` finds fixes you already wrote and
+  `retrotrace` from the failure. `forgotten_lesson` finds fixes you already wrote and
   have since faded.
 - **History.** `ingest_repo` makes every commit a change record, so `verify` shows which
   past changes the code has drifted from.
@@ -411,7 +411,7 @@ nothing downloads on first start. `memory_status` still reports fields like
 
 Nothing ranks by resemblance, so there is nothing to fuse. Recall is by exact handle. The
 only ordering is deterministic: GhostLink's scores come from recorded edges, FSRS state and
-log positions, and `causal_walk` is a breadth-first search over recorded edges.
+log positions, and `retrotrace` is a breadth-first search over recorded edges.
 </details>
 
 <details>
@@ -481,7 +481,7 @@ failures backward.
 <summary><b>"What features exist that most people don't know about?"</b></summary>
 
 1. **Declare the cause when you save.** `smart_ingest` takes `links` (`derived_from`,
-   `evidence_of`, `closes`) to existing records. `causal_walk` and `forgotten_lesson` follow
+   `evidence_of`, `closes`) to existing records. `retrotrace` and `forgotten_lesson` follow
    them.
 2. **Your git history is a source.** `codebase` action `ingest_repo` previews first, then
    records commits as anchored change records.
@@ -512,12 +512,12 @@ See [CLAUDE-SETUP.md](CLAUDE-SETUP.md) for the full template. The key elements:
 **Session start.**
 1. `session_start(include_intentions=true, include_status=true, context={codebase, repoPath})`.
    Do not pass `queries`.
-2. `recall(handle="<narrow topic tag>")` for the task's history.
+2. `exhume(handle="<narrow topic tag>")` for the task's history.
 
 **During work.**
 - Decision made: `codebase(action="remember_decision", repoPath=...)` with a rationale.
 - Fact or correction established: `smart_ingest` with a narrow tag.
-- Failure: save it as an `event`, then `causal_walk` from it.
+- Failure: save it as an `event`, then `retrotrace` from it.
 
 **Hygiene.**
 - A record helped: `memory(action="promote", id=...)`.

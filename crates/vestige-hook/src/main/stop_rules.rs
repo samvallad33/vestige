@@ -104,6 +104,12 @@ pub(super) fn check_stop_compiled_rules_in(
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(0);
+    if prev_blocks >= 2 {
+        eprintln!(
+            "vestige-hook: allowing stop after {prev_blocks} consecutive compiled-rule blocks to prevent infinite loop"
+        );
+        return None;
+    }
     let next_blocks = prev_blocks.saturating_add(1);
     if let Some(parent) = counter_path.parent()
         && let Err(err) = fs::create_dir_all(parent)
@@ -127,7 +133,7 @@ pub(super) fn check_stop_compiled_rules_in(
         let rule_full = full_offline_rule_text(data_dir, &v.source_memory_id, &v.summary);
         let _ = write!(
             reason,
-            "\n{}. Vestige Active Rule Gate [MEM-RULE] [{} / {}] {} (matched: `{}`). Remediation: {} Causal context: recall(handle=\"{}\"). Clear with: rewrite your final reply without `{}` (or the owner can run `vestige waive {}` in a terminal).",
+            "\n{}. Vestige Active Rule Gate [MEM-RULE] [{} / {}] {} (matched: `{}`). Remediation: {} Causal context: exhume(handle=\"{}\"). Clear with: rewrite your final reply without `{}` (or the owner can run `vestige waive {}` in a terminal).",
             idx + 1,
             v.rule_id,
             v.source_memory_id,
@@ -238,6 +244,26 @@ pub(super) fn spool_pending_post(data_dir: &Path, session_id: &str, params: &Val
     if fs::create_dir_all(&dir).is_err() {
         return;
     }
+    let lock_path = dir.join(".replay.lock");
+    let _lock_guard = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .ok() // SILENT-OK: lock open failure falls through to best-effort spool append
+        .and_then(|lf| {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                if lf.try_lock().is_ok() {
+                    return Some(lf);
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
     let key = if session_id.trim().is_empty() {
         "default"
     } else {
@@ -249,9 +275,13 @@ pub(super) fn spool_pending_post(data_dir: &Path, session_id: &str, params: &Val
     let Ok(line) = serde_json::to_string(params) else {
         return;
     };
-    if let Ok(mut fh) = fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(fh, "{line}");
-        let _ = fh.flush();
+    if let Ok(mut fh) = fs::OpenOptions::new().create(true).append(true).open(&path)
+        && let Err(err) = writeln!(fh, "{line}").and_then(|()| fh.flush())
+    {
+        eprintln!(
+            "vestige-hook: failed spooling pending post to {}: {err}",
+            path.display()
+        );
     }
 }
 
@@ -352,8 +382,9 @@ pub(super) fn replay_pending_post_spool_with_timeout(
                     Some("spool replay budget exhausted; deferred remaining entries".into());
                 break;
             }
-            let per_call_retry = startup_retry_ms.min(rem_ms);
-            match try_daemon_reflex_detailed(data_dir, &val, rem_ms, per_call_retry) {
+            let per_line_ms = rem_ms.min(600);
+            let per_call_retry = startup_retry_ms.min(per_line_ms);
+            match try_daemon_reflex_detailed(data_dir, &val, per_line_ms, per_call_retry) {
                 DaemonRpcResult::Ok(_) => {}
                 DaemonRpcResult::ErrorReply(msg) | DaemonRpcResult::BadReply(msg) => {
                     quarantine_poison_line(&dir, &src_name, line, &msg);
@@ -477,7 +508,7 @@ pub(super) fn format_stop_stderr(
     let short_src = receipt.map_or(&*action_digest, |r| r.digest.as_str());
     let receipt_short = short_src.get(..16).unwrap_or(short_src);
     format!(
-        "OPERATOR: STOPPED ({rule} {asi}): {} Receipt: {receipt_short}\nNext: do not retry it; call recall(handle=\"op-receipt-{receipt_short}\") to inspect the receipt before proposing an alternative.\nProof: recall(handle=\"op-receipt-{receipt_short}\") | Rule: recall(handle=\"op-rule-{rule}\") | ALLOW ONCE {action_digest}",
+        "OPERATOR: STOPPED ({rule} {asi}): {} Receipt: {receipt_short}\nNext: do not retry it; call exhume(handle=\"op-receipt-{receipt_short}\") to inspect the receipt before proposing an alternative.\nProof: exhume(handle=\"op-receipt-{receipt_short}\") | Rule: exhume(handle=\"op-rule-{rule}\") | ALLOW ONCE {action_digest}",
         verdict.reason
     )
 }

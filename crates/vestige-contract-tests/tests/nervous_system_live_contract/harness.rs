@@ -315,7 +315,7 @@ pub fn seed_memory_via_stdio(
         "id": 2,
         "method": "tools/call",
         "params": {
-            "name": "remember",
+            "name": "fossilize",
             "arguments": {
                 "action": "save",
                 "node_type": "fact",
@@ -339,7 +339,7 @@ pub fn seed_memory_via_stdio(
             "id": 3,
             "method": "tools/call",
             "params": {
-                "name": "remember",
+                "name": "fossilize",
                 "arguments": {
                     "action": "save",
                     "node_type": "decision",

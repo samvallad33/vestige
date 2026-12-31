@@ -1,6 +1,6 @@
 # Using Vestige with Cline and Kilo Code
 
-Vestige gives Cline and Kilo Code exact code-anchored cross-session memory, root-cause tracing with `causal_walk`, and local secret scanning without paying for embeddings or sending source code to a cloud API.
+Vestige gives Cline and Kilo Code exact code-anchored cross-session memory, root-cause tracing with `retrotrace`, and local secret scanning without paying for embeddings or sending source code to a cloud API.
 
 ## Autonomous install
 
@@ -21,7 +21,7 @@ Add Vestige to your Cline or Kilo Code `cline_mcp_settings.json`:
       "command": "vestige-mcp",
       "args": [],
       "disabled": false,
-      "autoApprove": ["session", "recall", "causal_walk", "precedent"]
+      "autoApprove": ["session", "exhume", "retrotrace", "precedent"]
     }
   }
 }

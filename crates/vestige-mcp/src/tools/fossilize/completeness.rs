@@ -174,17 +174,50 @@ pub(super) fn enforce_non_code_completeness(
                 "{label}CONTENT_TOO_SHORT: `content` must be a substantive statement (>= 10 alphanumeric chars and >= 3 words), not a stub."
             ));
         }
-        let has_valid_tag = item_val
-            .get("tags")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(is_substantive_tag))
+        let has_item_code_anchor =
+            item_val
+                .get("files")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .any(|s| !s.trim().is_empty())
+                })
+                || item_val
+                    .get("symbols")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .any(|s| !s.trim().is_empty())
+                    })
+                || parsed.files.as_ref().is_some_and(|f| !f.is_empty())
+                || parsed.symbols.as_ref().is_some_and(|s| !s.is_empty());
+        let has_valid_tag = has_item_code_anchor
+            || item_val
+                .get("tags")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(is_substantive_tag))
             || fallback_tags.is_some_and(|ts| ts.iter().any(|t| is_substantive_tag(t)));
-        if !has_valid_tag {
+        if must_have_dw && !has_valid_tag {
             violations.push(format!(
-                "{label}MISSING_TAGS: pass non-empty `tags: [\"...\"]` (at least 2 alphanumeric chars) for deterministic handle recall."
+                "{label}MISSING_TAGS: pass non-empty `tags: [\"...\"]` (or `files`/`symbols`) for deterministic handle recall."
             ));
         }
-        if !must_have_dw && DecisionWhy::validate_required(item_val, content).is_err() {
+        let is_research_tag = |t: &str| {
+            let tl = t.to_ascii_lowercase();
+            tl == "research" || tl.starts_with("research-") || tl.starts_with("research:")
+        };
+        let is_explicit_research = item_val
+            .get("tags")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(is_research_tag))
+            || fallback_tags.is_some_and(|ts| ts.iter().any(|t| is_research_tag(t)));
+        if !must_have_dw
+            && is_explicit_research
+            && !has_item_code_anchor
+            && DecisionWhy::validate_required(item_val, content).is_err()
+        {
             let (src_txt, ev_txt, imp_txt) =
                 extract_research_why_fields(item_val, content).unwrap_or_default();
             let eff_src = if src_txt.is_empty() {

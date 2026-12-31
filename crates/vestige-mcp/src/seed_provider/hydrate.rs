@@ -159,7 +159,7 @@ pub(super) fn hydrate_via_owner_ipc(
     ] {
         if let Ok(val) = crate::attach::call_tool_blocking(
             data_dir,
-            "recall",
+            "exhume",
             json!({ "handle": handle, "detail_level": "full", "limit": 6 }),
         ) {
             ingest_recall_nodes(&val, ctx, false);
@@ -172,7 +172,7 @@ pub(super) fn hydrate_via_owner_ipc(
         }
         if let Ok(file_val) = crate::attach::call_tool_blocking(
             data_dir,
-            "recall",
+            "exhume",
             json!({ "handle": tag, "detail_level": "full", "limit": 4 }),
         ) {
             ingest_recall_nodes(&file_val, ctx, true);

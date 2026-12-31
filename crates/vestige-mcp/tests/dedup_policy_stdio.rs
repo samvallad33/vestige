@@ -282,7 +282,7 @@ impl Session {
             .filter_map(|t| t["name"].as_str())
             .collect();
         names.sort_unstable();
-        assert_eq!(names, vec!["causal_walk", "recall", "remember"]);
+        assert_eq!(names, vec!["exhume", "fossilize", "retrotrace"]);
 
         let agent_denied = self.rpc(
             "tools/call",

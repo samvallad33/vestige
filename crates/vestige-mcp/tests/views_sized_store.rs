@@ -152,7 +152,7 @@ async fn every_view_completes_quickly_on_a_sized_store() {
     // (an empty catalog errors by design — "Unknown advertised tool").
     let catalog = serde_json::json!({
         "tools": [{
-            "name": "recall",
+            "name": "exhume",
             "description": "hybrid memory search",
             "annotations": { "readOnlyHint": true },
             "inputSchema": { "type": "object", "properties": { "query": { "type": "string" } } }
@@ -162,7 +162,7 @@ async fn every_view_completes_quickly_on_a_sized_store() {
     let inventory =
         memory_status::tool_guide(&catalog, &serde_json::json!({})).expect("tools inventory");
     assert_eq!(inventory["tools"].as_array().unwrap().len(), 1);
-    let unfolded = memory_status::tool_guide(&catalog, &serde_json::json!({ "tool": "recall" }))
+    let unfolded = memory_status::tool_guide(&catalog, &serde_json::json!({ "tool": "exhume" }))
         .expect("tools full-schema unfold");
     assert!(unfolded["tools"][0]["inputSchema"].is_object());
     assert_within_budget("view=tools (inventory + unfold)", started);

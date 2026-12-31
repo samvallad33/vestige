@@ -71,7 +71,7 @@ pub(super) fn pre_tool_decision(
             .is_some_and(|s| s.ledger.amnesia_guard)
     {
         d.deny_pre_tool(
-            "Vestige Amnesia Lock [OP-AMNESIA-LOCK]: context compacted this session. Call `recall` or `causal_walk` once to re-ground active constraints before inspecting, searching, or editing files.",
+            "Vestige Amnesia Lock [OP-AMNESIA-LOCK]: context compacted this session. Call `exhume` or `retrotrace` once to re-ground active constraints before inspecting, searching, or editing files.",
         );
         return;
     }
@@ -116,7 +116,8 @@ pub(super) fn pre_tool_decision(
                 ));
                 return;
             }
-            // OP-INCIDENT-LOCK: require recalling active incident/postmortem nodes anchored to this file.
+            // OP-INCIDENT-LOCK: require recalling active incident/postmortem nodes anchored to this file in this repo.
+            let repo_scope = RepoScope::new(&eff_cwd);
             for anchor in anchor_paths(&norm) {
                 for id in storage.resolve_handle(&format!("file:{anchor}")).ids {
                     if retired.contains(&id) || held.contains(&id) {
@@ -125,13 +126,14 @@ pub(super) fn pre_tool_decision(
                     if let Ok(Some(node)) = storage.get_node(&id)
                         && node.suppression_count == 0
                         && node.is_currently_valid()
+                        && repo_scope.matches(&node.tags)
                         && node
                             .tags
                             .iter()
                             .any(|t| matches!(t.as_str(), "incident" | "postmortem"))
                     {
                         d.deny_pre_tool(format!(
-                            "Vestige Incident Lock [OP-INCIDENT-LOCK]: `{norm}` has active incident/postmortem `{id}`. Call `recall(handle=\"{id}\")` before editing."
+                            "Vestige Incident Lock [OP-INCIDENT-LOCK]: `{norm}` has active incident/postmortem `{id}`. Call `exhume(handle=\"{id}\")` before editing."
                         ));
                         return;
                     }
@@ -300,7 +302,7 @@ pub(super) fn pre_tool_decision(
             if let Some(v) = violations.first() {
                 let rule_full = full_rule_text(storage.as_ref(), &v.source_memory_id, &v.summary);
                 d.deny_pre_tool(format!(
-                    "Vestige Active Rule Gate [MEM-RULE {} / {}]: {} (matched: `{}`). Remediation: {} Causal context: recall(handle=\"{}\"). Do not run this. Only the owner can lift it.",
+                    "Vestige Active Rule Gate [MEM-RULE {} / {}]: {} (matched: `{}`). Remediation: {} Causal context: exhume(handle=\"{}\"). Do not run this. Only the owner can lift it.",
                     v.rule_id,
                     v.source_memory_id,
                     rule_full,
@@ -380,7 +382,7 @@ pub(super) fn pre_tool_decision(
             if let Some(v) = vs.first() {
                 let rule_full = full_rule_text(storage.as_ref(), &v.source_memory_id, &v.summary);
                 d.deny_pre_tool(format!(
-                    "Vestige Active Rule Gate [MEM-RULE {} / {}]: {} (matched: `{}`). Remediation: {} Causal context: recall(handle=\"{}\"). Do not run this. Only the owner can lift it.",
+                    "Vestige Active Rule Gate [MEM-RULE {} / {}]: {} (matched: `{}`). Remediation: {} Causal context: exhume(handle=\"{}\"). Do not run this. Only the owner can lift it.",
                     v.rule_id,
                     v.source_memory_id,
                     rule_full,
@@ -558,7 +560,7 @@ pub(super) fn pre_tool_decision(
                     })
                     .to_string();
                     d.deny_pre_tool(format!(
-                        "Vestige Pre-Edit Gate [FENCE/LABILE]: `{norm_file}` has active invariants ({}). Call: causal_walk({fence_json}) before editing.",
+                        "Vestige Pre-Edit Gate [FENCE/LABILE]: `{norm_file}` has active invariants ({}). Call: retrotrace({fence_json}) before editing.",
                         detail.join("; ")
                     ));
                     return;

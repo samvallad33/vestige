@@ -1,4 +1,4 @@
-//! `causal_walk` Frontier Engines — Forward Chesterton's Fence (`fence`),
+//! `retrotrace` Frontier Engines — Forward Chesterton's Fence (`fence`),
 //! Zombie-Patch Tombstone Detection, Halpern–Pearl Hunk Ablator (`ablate`),
 //! Algebraic Why-Not Debugger (`why_not`), Walk Enrichments, and PR Causal Audit.
 

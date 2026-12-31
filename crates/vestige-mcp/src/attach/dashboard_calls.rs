@@ -164,7 +164,7 @@ pub(super) async fn call_narrow_remember(
             ),
         ));
     };
-    tokio::time::timeout(CALL_TIMEOUT, call_over(attachment, "remember", arguments))
+    tokio::time::timeout(CALL_TIMEOUT, call_over(attachment, "fossilize", arguments))
         .await
         .map_err(|_| {
             io::Error::new(

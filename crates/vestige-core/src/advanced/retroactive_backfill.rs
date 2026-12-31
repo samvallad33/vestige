@@ -22,8 +22,24 @@ pub const MAX_PLANNED_SALIENCE_CHANGES: usize = 16;
 pub const MAX_SALIENCE_CONTENT_BYTES: usize = 64 * 1024;
 const MAX_SALIENCE_VALUE_BYTES: usize = 512;
 
-const SALIENCE_IDENTITY_PREFIXES: &[&str] =
-    &["person:", "place:", "food:", "file:", "service:", "symbol:"];
+const SALIENCE_IDENTITY_PREFIXES: &[&str] = &[
+    "person:",
+    "place:",
+    "food:",
+    "file:",
+    "service:",
+    "symbol:",
+    "endpoint:",
+    "table:",
+    "env:",
+    "flag:",
+    "dep:",
+    "cve:",
+    "pr:",
+    "ticket:",
+    "agent:",
+    "commit:",
+];
 
 const PERSONAL_ATTRIBUTE_PREFIXES: &[&str] = &[
     "allergy:",

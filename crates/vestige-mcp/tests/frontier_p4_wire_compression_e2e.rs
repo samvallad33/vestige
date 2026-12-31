@@ -316,7 +316,7 @@ fn surface_5_6_7_8_vwc1_proof_digest_remember_ack_fence_hashline_and_coaching() 
         false,
         "OP-FENCE",
         "guarded file requires fence check",
-        "causal_walk(action='fence')",
+        "retrotrace(action='fence')",
         1,
         None,
     );
@@ -331,7 +331,7 @@ fn surface_5_6_7_8_vwc1_proof_digest_remember_ack_fence_hashline_and_coaching() 
         false,
         "OP-FENCE",
         "guarded file requires fence check",
-        "causal_walk(action='fence')",
+        "retrotrace(action='fence')",
         2,
         Some("rcpt-99"),
     );

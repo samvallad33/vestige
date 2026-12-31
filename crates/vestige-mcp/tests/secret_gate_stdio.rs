@@ -242,7 +242,7 @@ fn smart_ingest_refuses_a_credential_in_tags_source_or_scope_without_echo() {
         }),
     ];
     for (index, arguments) in cases.iter().enumerate() {
-        let result = session.call("remember", arguments.clone());
+        let result = session.call("fossilize", arguments.clone());
         let text = result.to_string();
         assert!(
             !text.contains(&secret),

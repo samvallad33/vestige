@@ -189,7 +189,7 @@ impl McpServer {
                 .and_then(|a| a.get("action"))
                 .and_then(Value::as_str)
                 .unwrap_or("maintain"),
-            "recall" => match args.and_then(|a| a.get("mode")).and_then(Value::as_str) {
+            "exhume" => match args.and_then(|a| a.get("mode")).and_then(Value::as_str) {
                 Some("reason" | "contradictions") => "recall_noemit",
                 _ => "search",
             },
@@ -213,7 +213,7 @@ impl McpServer {
         };
 
         match tool_name {
-            "remember" | "smart_ingest" | "ingest" | "session_checkpoint" => {
+            "fossilize" | "smart_ingest" | "ingest" | "session_checkpoint" => {
                 if let Some(decision) = result.get("decision").and_then(Value::as_str) {
                     let id = result
                         .get("nodeId")
@@ -362,7 +362,7 @@ impl McpServer {
                     _ => {}
                 }
             }
-            "search" | "recall" | "semantic_search" | "hybrid_search" => {
+            "search" | "exhume" | "semantic_search" | "hybrid_search" => {
                 let query = args
                     .and_then(|a| a.get("query").or_else(|| a.get("handle")))
                     .and_then(Value::as_str)

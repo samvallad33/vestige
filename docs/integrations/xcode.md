@@ -152,7 +152,7 @@ Place a `CLAUDE.md` in your project root to make the agent use Vestige without b
 
 At the start of every session:
 1. Call `session_start` with the project's `context.codebase` and `context.repoPath`
-2. Call `recall` with `handle` set to this project's topic tag
+2. Call `exhume` with `handle` set to this project's topic tag
 3. Save important decisions and bug fixes with `smart_ingest`, tagged with the project and one topic
 ```
 

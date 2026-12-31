@@ -75,9 +75,9 @@ They do not establish an external timestamp, that the content is true, or that t
 
 v3 recorded a receipt for each retrieval and could replay it with named evidence withheld. A Strata log does not do that:
 
-- `recall` by handle returns the records and their one-hop neighbors. It does not return a `receiptId`.
+- `exhume` by handle returns the records and their one-hop neighbors. It does not return a `receiptId`.
 - `receipt` `replay` with `withheld_slots` is refused: "withheld_slots do not apply to a Strata log replay". Counterfactual replay of a frozen evidence pack has no equivalent here.
-- `receipt` `save_walk` returns `unavailable_in_4_0`: walk receipts are not recorded on a Strata log yet. `causal_walk` returns the path of recorded edges with each answer instead.
+- `receipt` `save_walk` returns `unavailable_in_4_0`: walk receipts are not recorded on a Strata log yet. `retrotrace` returns the path of recorded edges with each answer instead.
 - The v3 signing variables `VESTIGE_RECEIPT_SIGNING_KEY_ID` and `VESTIGE_RECEIPT_SIGNING_SEED_PATH` apply to the v3 engine only.
 
 ## Privacy, retention and erasure

@@ -71,7 +71,7 @@ async fn p1_unicode_firewall_blocks_attacks_and_allows_multilingual_rgi_emoji() 
         &server,
         2,
         "tools/call",
-        json!({"name": "recall", "arguments": {"query": "auth\u{200B}bypass"}}),
+        json!({"name": "exhume", "arguments": {"query": "auth\u{200B}bypass"}}),
     )
     .await;
     assert_eq!(
@@ -84,7 +84,7 @@ async fn p1_unicode_firewall_blocks_attacks_and_allows_multilingual_rgi_emoji() 
         &server,
         3,
         "tools/call",
-        json!({"name": "causal_walk", "arguments": {"from_handle": "mem-1234\u{202E}"}}),
+        json!({"name": "retrotrace", "arguments": {"from_handle": "mem-1234\u{202E}"}}),
     )
     .await;
     assert_eq!(
@@ -147,7 +147,7 @@ async fn p1_provenance_blocks_attribute_spoofing_clock_spoof_and_preflight_write
             &server,
             10 + idx as u64,
             "tools/call",
-            json!({"name": "remember", "arguments": args}),
+            json!({"name": "fossilize", "arguments": args}),
         )
         .await;
         assert_eq!(
@@ -196,7 +196,7 @@ async fn p1_provenance_blocks_attribute_spoofing_clock_spoof_and_preflight_write
         30,
         "tools/call",
         json!({
-            "name": "remember",
+            "name": "fossilize",
             "arguments": {
                 "content": "Clock monotonicity baseline write at ts=2000",
                 "node_type": "fact",
@@ -218,7 +218,7 @@ async fn p1_provenance_blocks_attribute_spoofing_clock_spoof_and_preflight_write
         31,
         "tools/call",
         json!({
-            "name": "remember",
+            "name": "fossilize",
             "arguments": {
                 "content": "Backward clock jump write at ts=1000 must never land",
                 "node_type": "fact",
@@ -254,7 +254,7 @@ async fn p1_provenance_blocks_attribute_spoofing_clock_spoof_and_preflight_write
         32,
         "tools/call",
         json!({
-            "name": "remember",
+            "name": "fossilize",
             "arguments": {
                 "content": "Dry-run pinned rule preview must not write Strata or AGENTS.md",
                 "node_type": "fact",

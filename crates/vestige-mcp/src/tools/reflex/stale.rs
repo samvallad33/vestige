@@ -92,7 +92,7 @@ pub(super) fn retirements_of(tool: &str, result: &Value) -> Vec<Retirement> {
                 }
             }
         }
-        ("smart_ingest" | "remember", _) => {
+        ("smart_ingest" | "fossilize", _) => {
             let mut links: Vec<&Value> = result
                 .get("links")
                 .and_then(Value::as_array)

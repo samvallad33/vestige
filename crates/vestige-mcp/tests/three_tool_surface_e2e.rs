@@ -157,7 +157,7 @@ fn agent_surface_exposes_strictly_three_tools_and_enforces_research_and_code_pro
 
     let mut mcp = AgentMcp::spawn(&data_dir);
 
-    // 1. tools/list must advertise strictly 3 tools: causal_walk, recall, remember
+    // 1. tools/list must advertise strictly 3 tools: exhume, fossilize, retrotrace
     let list_res = mcp.rpc("tools/list", json!({}));
     let tools = list_res["result"]["tools"].as_array().unwrap();
     let mut names: Vec<String> = tools
@@ -167,12 +167,15 @@ fn agent_surface_exposes_strictly_three_tools_and_enforces_research_and_code_pro
     names.sort();
     assert_eq!(
         names,
-        vec!["causal_walk", "recall", "remember"],
+        vec!["exhume", "fossilize", "retrotrace"],
         "Agent surface must expose strictly 3 tools"
     );
 
-    // 2. Every legacy / control-plane tool must be rejected on Agent sessions
+    // 2. Every legacy / control-plane tool (including retired aliases) must be rejected on Agent sessions
     for blocked in [
+        "remember",
+        "recall",
+        "causal_walk",
         "session",
         "curate",
         "precedent",
@@ -198,7 +201,7 @@ fn agent_surface_exposes_strictly_three_tools_and_enforces_research_and_code_pro
 
     // 3. Agent `remember` without Research-Why or DecisionWhy must be rejected
     let bare_save = mcp.call_tool_raw(
-        "remember",
+        "fossilize",
         json!({
             "content": "Unprovenanced research note without source or evidence",
             "node_type": "fact",
@@ -221,7 +224,7 @@ fn agent_surface_exposes_strictly_three_tools_and_enforces_research_and_code_pro
 
     // 4. Agent `remember` WITH structured Research-Why (source, evidence, implication) succeeds
     let research_save = mcp.call_tool_raw(
-        "remember",
+        "fossilize",
         json!({
             "content": "SQLite WAL checkpoints block writers when wal_autocheckpoint exceeds shared-memory page bounds.",
             "node_type": "fact",
@@ -244,7 +247,7 @@ fn agent_surface_exposes_strictly_three_tools_and_enforces_research_and_code_pro
 
     // 5a. Trying to launder a source-file edit via `scope: "personal"` or `node_type: "fact"` without code anchors/DecisionWhy is rejected!
     let laundered = mcp.call_tool_raw(
-        "remember",
+        "fossilize",
         json!({
             "content": "Modified src/engine.rs arithmetic overflow behavior",
             "node_type": "decision",
@@ -269,7 +272,7 @@ fn agent_surface_exposes_strictly_three_tools_and_enforces_research_and_code_pro
 
     // 5b. Save a prospective intention, then close it via `remember(..., closes=[...])` and supersede a code decision via `remember(..., supersedes=[...])`
     let intent_save = mcp.call_tool_raw(
-        "remember",
+        "fossilize",
         json!({
             "content": "Harden quota allocator arithmetic overflow invariant before release",
             "node_type": "intention",
@@ -290,7 +293,7 @@ fn agent_surface_exposes_strictly_three_tools_and_enforces_research_and_code_pro
         .to_string();
 
     let dec1 = mcp.call_tool_raw(
-        "remember",
+        "fossilize",
         json!({
             "content": "Use saturating_add in src/engine.rs:1-3 (`compute_limit`) to prevent u64 wraparound.",
             "node_type": "decision",
@@ -318,7 +321,7 @@ fn agent_surface_exposes_strictly_three_tools_and_enforces_research_and_code_pro
         .to_string();
 
     let dec2 = mcp.call_tool_raw(
-        "remember",
+        "fossilize",
         json!({
             "content": "Cap src/engine.rs:1-3 (`compute_limit`) with saturating_add and close overflow intention.",
             "node_type": "decision",
@@ -348,7 +351,7 @@ fn agent_surface_exposes_strictly_three_tools_and_enforces_research_and_code_pro
     assert_ne!(dec1_id, dec2_id);
 
     // 6. `recall` finds the live successor and `causal_walk` traverses lineage cleanly
-    let recalled = mcp.call_tool_raw("recall", json!({"id": &dec2_id, "detail_level": "full"}));
+    let recalled = mcp.call_tool_raw("exhume", json!({"id": &dec2_id, "detail_level": "full"}));
     assert_ne!(recalled["result"]["isError"], json!(true), "{recalled}");
     assert_eq!(
         recalled["result"]["structuredContent"]["nodes"][0]["id"],
@@ -356,7 +359,7 @@ fn agent_surface_exposes_strictly_three_tools_and_enforces_research_and_code_pro
     );
 
     let walked = mcp.call_tool_raw(
-        "causal_walk",
+        "retrotrace",
         json!({"action": "walk", "from_handle": &dec2_id}),
     );
     assert_ne!(walked["result"]["isError"], json!(true), "{walked}");
@@ -527,7 +530,7 @@ fn reflex_auto_records_post_tool_use_edit_receipts_enforces_finite_stop_cap_and_
         "implication": "Error responses in our API router must serialize RFC 9457 members cleanly.",
         "tags": ["rfc-9457", "http-errors"]
     });
-    let r_saved = agent_mcp.call_tool_raw("remember", r_save_args);
+    let r_saved = agent_mcp.call_tool_raw("fossilize", r_save_args);
     assert_ne!(r_saved["result"]["isError"], json!(true), "{r_saved}");
     let r_node_id = r_saved["result"]["structuredContent"]["nodeId"]
         .as_str()
@@ -548,7 +551,7 @@ fn reflex_auto_records_post_tool_use_edit_receipts_enforces_finite_stop_cap_and_
             "verification": "cargo test -p engine (1 passed)"
         }
     });
-    let e1_saved = agent_mcp.call_tool_raw("remember", e1_args);
+    let e1_saved = agent_mcp.call_tool_raw("fossilize", e1_args);
     assert_ne!(e1_saved["result"]["isError"], json!(true), "{e1_saved}");
 
     // 4. Hard finite ceiling `STOP_BLOCK_CAP = 2` across ALL Stop-block reasons (zero infinite loops!).
@@ -612,7 +615,7 @@ fn reflex_auto_records_post_tool_use_edit_receipts_enforces_finite_stop_cap_and_
         "format": "plain",
         "event": "PostToolUse",
         "session": "sess-p4-finite-cap",
-        "tool": "mcp__vestige__remember",
+        "tool": "mcp__vestige__fossilize",
         "tool_input": {
             "files": ["src/quota.rs"],
             "content": "src/quota.rs:1 updated quota threshold.",
@@ -725,7 +728,7 @@ fn git_hooks_commit_msg_trailers_and_compaction_session_isolation_e2e() {
     // Compaction session isolation: PreCompact & PostCompact records stay out of `"user"` scope!
     let mut agent_mcp = AgentMcp::spawn(&data_dir);
     let saved = agent_mcp.call_tool_raw(
-        "remember",
+        "fossilize",
         json!({
             "content": "Critical architectural decision held before compaction.",
             "node_type": "fact",
@@ -754,7 +757,7 @@ fn git_hooks_commit_msg_trailers_and_compaction_session_isolation_e2e() {
                 "event": "PreToolUse",
                 "session": "sess-compact-iso",
                 "agent": "sub-worker-1",
-                "tool": "mcp__vestige__recall",
+                "tool": "mcp__vestige__exhume",
                 "call": "c-sub-1"
             }
         }),
@@ -762,7 +765,7 @@ fn git_hooks_commit_msg_trailers_and_compaction_session_isolation_e2e() {
     let _ = agent_mcp.rpc(
         "tools/call",
         json!({
-            "name": "recall",
+            "name": "exhume",
             "arguments": { "id": &held_id, "detail_level": "full" },
             "_meta": { "claudecode/toolUseId": "c-sub-1" }
         }),
@@ -798,7 +801,7 @@ fn git_hooks_commit_msg_trailers_and_compaction_session_isolation_e2e() {
 
     // Query default `"user"` scope for `compaction-checkpoint` -> must be 0 nodes in `"user"` scope!
     let user_leak = agent_mcp.call_tool_raw(
-        "recall",
+        "exhume",
         json!({ "query": "COMPACTION CHECKPOINT", "scope": "user", "limit": 10 }),
     );
     let leaked_nodes = user_leak["result"]["structuredContent"]["nodes"]
@@ -886,7 +889,7 @@ fn mixed_authority_attach_batch_research_why_passport_op_rejected_alt_and_ablate
     proxy_names.sort();
     assert_eq!(
         proxy_names,
-        vec!["causal_walk", "recall", "remember"],
+        vec!["exhume", "fossilize", "retrotrace"],
         "Agent proxy attached to --control-plane owner MUST remain locked to 3 tools"
     );
     for forbidden in ["session", "curate", "precedent"] {
@@ -895,7 +898,7 @@ fn mixed_authority_attach_batch_research_why_passport_op_rejected_alt_and_ablate
         assert!(res.to_string().contains("TOOL_NOT_EXPOSED_TO_AGENT"));
     }
     let ablate_denied = agent_proxy.call_tool_raw(
-        "causal_walk",
+        "retrotrace",
         json!({ "action": "ablate", "commit": "HEAD", "oracle_cmd": "true" }),
     );
     assert_eq!(
@@ -917,7 +920,7 @@ fn mixed_authority_attach_batch_research_why_passport_op_rejected_alt_and_ablate
     // 3. Batch `items` inherits top-level `source` into persisted `[RESEARCH-WHY]` AND
     //    inline `[RESEARCH-WHY]` preserves trailing text!
     let trailing_save = agent_proxy.call_tool_raw(
-        "remember",
+        "fossilize",
         json!({
             "content": "Primary finding.\n\n[RESEARCH-WHY]\nSource: https://example.org/spec\nEvidence: Old ev\nImplication: Old imp\n\nTrailing architectural note that must survive!",
             "node_type": "fact",
@@ -936,7 +939,7 @@ fn mixed_authority_attach_batch_research_why_passport_op_rejected_alt_and_ablate
         .as_str()
         .unwrap();
     let trail_recalled =
-        agent_proxy.call_tool_raw("recall", json!({"id": trail_id, "detail_level": "full"}));
+        agent_proxy.call_tool_raw("exhume", json!({"id": trail_id, "detail_level": "full"}));
     let persisted_text = trail_recalled["result"]["structuredContent"]["nodes"][0]["content"]
         .as_str()
         .unwrap_or("");
@@ -946,7 +949,7 @@ fn mixed_authority_attach_batch_research_why_passport_op_rejected_alt_and_ablate
     );
 
     let batch_save = agent_proxy.call_tool_raw(
-        "remember",
+        "fossilize",
         json!({
             "source": "https://www.rfc-editor.org/rfc/rfc9110",
             "items": [
@@ -995,7 +998,7 @@ fn mixed_authority_attach_batch_research_why_passport_op_rejected_alt_and_ablate
     );
     let ipc_ablate_denied = vestige_mcp::attach::call_tool_blocking(
         &data_dir,
-        "causal_walk",
+        "retrotrace",
         json!({
             "action": "ablate",
             "repo_path": repo_dir.to_str().unwrap(),
@@ -1037,7 +1040,7 @@ fn mixed_authority_attach_batch_research_why_passport_op_rejected_alt_and_ablate
                 jsonrpc: "2.0".to_string(),
                 id: Some(json!(2)),
                 method: "tools/call".to_string(),
-                params: Some(json!({ "name": "causal_walk", "arguments": args })),
+                params: Some(json!({ "name": "retrotrace", "arguments": args })),
             };
             let resp = server.handle_request(req).await.unwrap();
             assert!(resp.error.is_none(), "{:?}", resp.error);
@@ -1118,7 +1121,7 @@ fn mixed_authority_attach_batch_research_why_passport_op_rejected_alt_and_ablate
         "Add engine.rs for OP-REJECTED-ALT check",
     ]);
     let dw_save = agent_proxy.call_tool_raw(
-        "remember",
+        "fossilize",
         json!({
             "content": "Forbid spin try_write in src/engine.rs:1 (`lock_it`).",
             "node_type": "decision",
@@ -1137,7 +1140,7 @@ fn mixed_authority_attach_batch_research_why_passport_op_rejected_alt_and_ablate
         }),
     );
     assert_ne!(dw_save["result"]["isError"], json!(true), "{dw_save}");
-    let by_file = agent_proxy.call_tool_raw("recall", json!({ "file": "src/engine.rs" }));
+    let by_file = agent_proxy.call_tool_raw("exhume", json!({ "file": "src/engine.rs" }));
     assert_ne!(by_file["result"]["isError"], json!(true), "{by_file}");
     assert!(
         by_file["result"]["structuredContent"]["nodes"]
@@ -1243,7 +1246,7 @@ fn mixed_authority_attach_batch_research_why_passport_op_rejected_alt_and_ablate
         "sess-parent-1",
         "worker-b",
         Some(&tok_a),
-        "recall",
+        "exhume",
         None,
         &[],
         None,
@@ -1259,7 +1262,7 @@ fn mixed_authority_attach_batch_research_why_passport_op_rejected_alt_and_ablate
         "sess-parent-2",
         "worker-a",
         None,
-        "recall",
+        "exhume",
         None,
         &[],
         None,

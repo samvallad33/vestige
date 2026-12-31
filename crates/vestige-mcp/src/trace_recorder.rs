@@ -47,7 +47,7 @@ const REDACTED_SMART_INGEST_SECRET_ARGS_HASH: &str = "redacted_secret_input";
 fn is_write_tool(tool: &str) -> bool {
     matches!(
         tool,
-        "remember"
+        "fossilize"
             | "curate"
             | "smart_ingest"
             | "ingest"
@@ -102,7 +102,7 @@ fn is_destructive_decision(label: &str) -> bool {
 fn is_retrieval_tool(tool: &str) -> bool {
     matches!(
         tool,
-        "recall" | "deep_reference" | "cross_reference" | "search"
+        "exhume" | "deep_reference" | "cross_reference" | "search"
     )
 }
 

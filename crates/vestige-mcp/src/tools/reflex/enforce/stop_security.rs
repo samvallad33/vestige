@@ -42,7 +42,7 @@ pub(super) fn stop_decision(
                         format!(" [{}]", fold.quarantined_handles.join(", "))
                     };
                     let msg = format!(
-                        "Output Operator blocked [COGNITIVE-KERNEL]: SubagentPassport `{}` branch merge quarantined{handles_note}: {err}. Verify with an execution receipt or supersede/close via remember(..., supersedes=[...]) before stopping.",
+                        "Output Operator blocked [COGNITIVE-KERNEL]: SubagentPassport `{}` branch merge quarantined{handles_note}: {err}. Verify with an execution receipt or supersede/close via fossilize(..., supersedes=[...]) before stopping.",
                         fold.passport_id
                     );
                     let s = g.session(&inp.session);
@@ -60,6 +60,23 @@ pub(super) fn stop_decision(
             let s = g.session(&inp.session);
             push_unique(&mut s.ledger.subagent_stopped_with_debt, &inp.agent);
         }
+    }
+    let has_hard_security_debt = reasons.iter().any(|r| {
+        r.contains("[COGNITIVE-KERNEL]")
+            || r.contains("[OP-STORAGE-DEGRADED]")
+            || r.contains("[MEM-RULE]")
+    });
+    if !reasons.is_empty() && (inp.stop_hook_active || blocks >= 2) && !has_hard_security_debt {
+        let advisory = format!(
+            "[VESTIGE-STOP-ADVISORY] Allowing stop after {} block(s) to prevent an infinite loop. Remaining open debt(s): {}",
+            blocks,
+            reasons.join(" | ")
+        );
+        d.system_message = Some(match d.system_message.take() {
+            Some(prev) => format!("{prev}\n{advisory}"),
+            None => advisory,
+        });
+        return;
     }
     let (mut reason, next, overdue) = apply_valve(blocks, &reasons);
     if overdue && let Some(ref mut text) = reason {
@@ -173,7 +190,7 @@ pub(super) fn pre_tool_security_gates(
                 .get("action")
                 .and_then(Value::as_str)
                 .unwrap_or("save");
-            (leaf == "remember"
+            (leaf == "fossilize"
                 && (act.is_empty()
                     || act.eq_ignore_ascii_case("save")
                     || act.eq_ignore_ascii_case("backfill")))

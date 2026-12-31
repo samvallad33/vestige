@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 
-const ALLOWED_AGENT_TOOLS = new Set(["recall", "causal_walk", "remember"]);
+const ALLOWED_AGENT_TOOLS = new Set(["exhume", "retrotrace", "fossilize"]);
 const INIT_PARAMS = {
   protocolVersion: "2025-06-18",
   capabilities: {},
@@ -231,7 +231,7 @@ export class VestigeClient {
   async callTool(tool, args = {}) {
     if (!ALLOWED_AGENT_TOOLS.has(tool)) {
       throw new VestigeError(
-        `TOOL_NOT_EXPOSED_TO_AGENT: '${tool}' is disabled; Vestige exposes strictly 'recall', 'causal_walk', and 'remember'.`,
+        `TOOL_NOT_EXPOSED_TO_AGENT: '${tool}' is disabled; Vestige exposes strictly 'exhume', 'retrotrace', and 'fossilize'.`,
         "TOOL_NOT_EXPOSED_TO_AGENT"
       );
     }
@@ -240,8 +240,8 @@ export class VestigeClient {
       return await this._tryAttachCall(tool, args);
     } catch (err) {
       if (err instanceof VestigeError) throw err;
-      if (tool === "remember" && err?.message === "attach-timeout") {
-        throw new VestigeError("attach-timeout during mutating remember call; refusing duplicate retry", "ATTACH_TIMEOUT");
+      if (tool === "fossilize" && err?.message === "attach-timeout") {
+        throw new VestigeError("attach-timeout during mutating fossilize call; refusing duplicate retry", "ATTACH_TIMEOUT");
       }
     }
     if (this._explicitSocketPath) {
@@ -262,7 +262,7 @@ export class VestigeClient {
       const val = options[camel] || options[snake];
       if (val) args[snake] = val;
     }
-    const raw = await this.callTool("remember", args);
+    const raw = await this.callTool("fossilize", args);
     return { nodeId: raw.nodeId || raw.id || null, receiptId: raw.receiptId || null, canonicalHash: raw.canonicalHash || null, raw };
   }
 
@@ -277,7 +277,7 @@ export class VestigeClient {
     if (query !== undefined) args.query = query;
     if (file !== undefined && args.file === undefined) args.file = file;
     if (detailLevel !== undefined) args.detail_level = detailLevel;
-    return this.callTool("recall", args);
+    return this.callTool("exhume", args);
   }
 
   async causalWalk(fromHandle, { action = "walk", targets, repoPath, commit, receiptId, out, direction = "backward", depth = 5 } = {}) {
@@ -290,14 +290,14 @@ export class VestigeClient {
       if (fromHandle !== undefined && commit === undefined && receiptId === undefined) {
         args[/^(?:eff|rcpt)-/.test(String(fromHandle)) ? "receipt_id" : "commit"] = fromHandle;
       }
-      return this.callTool("causal_walk", args);
+      return this.callTool("retrotrace", args);
     }
     if (action === "walk") Object.assign(args, { direction, depth });
     if (fromHandle !== undefined) args.from_handle = fromHandle;
     if (targets !== undefined) args.targets = targets;
     if (repoPath !== undefined) args.repoPath = repoPath;
     if (commit !== undefined) args.commit = commit;
-    return this.callTool("causal_walk", args);
+    return this.callTool("retrotrace", args);
   }
 
   async close() {

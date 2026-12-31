@@ -454,10 +454,10 @@ fn vestige_live_rule_markdown(data_dir: &Path) -> String {
 # Vestige Live Control Plane (Compaction-Proof Pointer)
 
 - **Active Strata store:** `{store}`
-- **Loop:** `BLOCK -> WALK -> LOCK` — when `PreToolUse` or `Stop` blocks an action or edit, trace backward lineage with `causal_walk` (RSB backward tracing from the symptom/file) and inspect exact handles with `recall` before retrying.
-- **Closing debts:** Save verified root causes, rejected alternatives, and anchored code decisions with `remember`. Do not bypass `OP-*` or Chesterton's Fence blocks.
+- **Loop:** `BLOCK -> WALK -> LOCK` — when `PreToolUse` or `Stop` blocks an action or edit, trace backward lineage with `retrotrace` (RSB backward tracing from the symptom/file) and inspect exact handles with `exhume` before retrying.
+- **Closing debts:** Save verified root causes, rejected alternatives, and anchored code decisions with `fossilize`. Do not bypass `OP-*` or Chesterton's Fence blocks.
 - **Owner-only rules:** `RULE:` lines and `forbid:` tags saved by an agent are proposals until approved in a real terminal with `vestige approve-rule <id>`.
-- **Post-compaction recovery:** Re-read active rules and open stop debts via `recall` or `causal_walk` immediately after compaction; this file stays loaded across context resets.
+- **Post-compaction recovery:** Re-read active rules and open stop debts via `exhume` or `retrotrace` immediately after compaction; this file stays loaded across context resets.
 "
     )
 }

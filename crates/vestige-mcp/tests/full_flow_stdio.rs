@@ -689,7 +689,7 @@ fn a_stop_in_memory_is_recalled_by_every_agent_and_walks_back_to_its_rule() {
     let (rule_id, stop_id) = record_stop(&mut agent_a, &machine, &receipt, &digest);
 
     let handle = format!("op-receipt-{receipt}");
-    let found = agent_a.tool_ok("recall", json!({ "handle": handle }));
+    let found = agent_a.tool_ok("exhume", json!({ "handle": handle }));
     assert_eq!(found["exact"], true, "{found}");
     let nodes = found["nodes"].as_array().expect("nodes");
     assert_eq!(nodes.len(), 1, "{found}");
@@ -701,7 +701,7 @@ fn a_stop_in_memory_is_recalled_by_every_agent_and_walks_back_to_its_rule() {
         "{found}"
     );
 
-    let missing = agent_a.tool("recall", json!({ "handle": "op-receipt-0000000000000000" }));
+    let missing = agent_a.tool("exhume", json!({ "handle": "op-receipt-0000000000000000" }));
     assert_eq!(
         missing["error"], "handle_required",
         "a stop never recorded is not found: {missing}"
@@ -710,15 +710,15 @@ fn a_stop_in_memory_is_recalled_by_every_agent_and_walks_back_to_its_rule() {
     // A second agent on the same machine attaches to the same store and sees the same stop.
     let mut agent_b = machine.server();
     let seen = agent_b.tool_ok(
-        "recall",
+        "exhume",
         json!({ "handle": format!("op-receipt-{receipt}") }),
     );
     assert_eq!(seen["nodes"][0]["id"], stop_id.as_str(), "{seen}");
-    let rule_seen = agent_b.tool_ok("recall", json!({ "handle": "op-rule-OP-004" }));
+    let rule_seen = agent_b.tool_ok("exhume", json!({ "handle": "op-rule-OP-004" }));
     assert_eq!(rule_seen["nodes"][0]["id"], rule_id.as_str(), "{rule_seen}");
 
     let walk = agent_b.tool_ok(
-        "causal_walk",
+        "retrotrace",
         json!({
             "scope": "user",
             "start_points": [{ "kind": "logged_write", "node_id": stop_id }],
@@ -767,7 +767,7 @@ fn a_stop_in_memory_is_recalled_by_every_agent_and_walks_back_to_its_rule() {
     // and its write still replays from the log.
     let mut tomorrow = machine.server();
     let still = tomorrow.tool_ok(
-        "recall",
+        "exhume",
         json!({ "handle": format!("op-receipt-{receipt}") }),
     );
     assert_eq!(
@@ -831,7 +831,7 @@ fn the_precedent_journey_shows_the_stop_its_record_and_its_memory() {
     );
 
     let walked = agent.tool_ok(
-        "causal_walk",
+        "retrotrace",
         json!({
             "scope": "user",
             "start_points": [{ "kind": "logged_write", "node_id": stop_id }]

@@ -108,7 +108,7 @@ pub(super) fn walk_payload(storage: &Arc<Storage>, scope: &str, walk: &WalkOut) 
         &causes_json,
     );
     json!({
-        "tool": "causal_walk",
+        "tool": "retrotrace",
         "status": walk_status,
         "vwc1": vwc1,
         "scope": scope,
@@ -154,7 +154,7 @@ pub(super) fn build_ingest_hints(walk: &WalkOut, _scope: &str) -> Option<Vec<Val
         hints.push(json!({
             "code": "missing_file_anchor",
             "paths": unresolved_files,
-            "action": "Save memories with remember(..., files=[...]) (or run vestige ingest-git in CLI) so stack_frame/failing_test resolves to exact file: anchors.",
+            "action": "Save memories with fossilize(..., files=[...]) (or run vestige ingest-git in CLI) so stack_frame/failing_test resolves to exact file: anchors.",
         }));
     }
     if walk.not_followed.edges > 0 {
@@ -162,13 +162,13 @@ pub(super) fn build_ingest_hints(walk: &WalkOut, _scope: &str) -> Option<Vec<Val
             "code": "touched_edge_cap",
             "blocked_edges": walk.not_followed.edges,
             "blocked_memories": walk.not_followed.memories,
-            "action": "Memories stopped behind the 1-touched-edge cap. Pass repo_path + explicit links=[{'kind':'derived_from'|'evidence_of'|'closes','to':'<id>'}] on remember(action='save') so causal_walk traverses full lineage depth.",
+            "action": "Memories stopped behind the 1-touched-edge cap. Pass repo_path + explicit links=[{'kind':'derived_from'|'evidence_of'|'closes','to':'<id>'}] on fossilize(action='save') so causal_walk traverses full lineage depth.",
         }));
     }
     if walk.causes.is_empty() && walk.needs_report.is_none() {
         hints.push(json!({
             "code": "no_upstream_lineage",
-            "action": "Install git hooks (`vestige init --git-hooks`) and pass repo_path + files + links on remember(action='save') so commits, test witnesses, failures, and fixes form a traversable backward chain.",
+            "action": "Install git hooks (`vestige init --git-hooks`) and pass repo_path + files + links on fossilize(action='save') so commits, test witnesses, failures, and fixes form a traversable backward chain.",
         }));
     }
     (!hints.is_empty()).then_some(hints)

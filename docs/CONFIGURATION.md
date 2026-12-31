@@ -14,7 +14,7 @@ use the network are all explicit:
 |------|-------------|--------------------|
 | `vestige update` | Downloads a release archive and its `.sha256` from GitHub, verifies the checksum, replaces the binaries | Yes, only when you run it |
 | `vestige backup` | Creates an owner-only, Ed25519-sealed segment backup on local disk | No network |
-| `causal_walk(action="prove")` | Runs deterministic local bisect and generates cryptographic proof cards | No network |
+| `retrotrace(action="prove")` | Runs deterministic local bisect and generates cryptographic proof cards | No network |
 
 The dashboard listens on `127.0.0.1` only. The optional HTTP transport binds `127.0.0.1`
 unless you set `VESTIGE_HTTP_BIND`.

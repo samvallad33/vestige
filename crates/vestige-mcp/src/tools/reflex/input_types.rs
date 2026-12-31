@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn stub(body: &str, id: &str, held: &Held) -> String {
     let opening = trim_chars(body, FOLD_OPENING);
     format!(
-        "{}… [held since turn {} via {}; recall(id='{id}', detail_level='full') unfolds it]",
+        "{}… [held since turn {} via {}; exhume(id='{id}', detail_level='full') unfolds it]",
         opening.trim_end(),
         held.turn,
         held.via

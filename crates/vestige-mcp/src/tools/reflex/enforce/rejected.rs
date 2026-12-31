@@ -116,7 +116,7 @@ pub(super) fn check_counterfactual_rejected_alternatives_with_scope(
                     why.as_str()
                 };
                 return Some(format!(
-                    "Vestige Counterfactual Gate [OP-REJECTED-ALT]: Edit to `{norm_file}` re-introduces rejected value `{tok}` forbidden by active Decision-Why `{}`. Avoid `{tok}` because: {reason_txt} (Invariant: {}). Obey the invariant or supersede `{}` via `remember(..., supersedes=['...'])` with new verification proof.",
+                    "Vestige Counterfactual Gate [OP-REJECTED-ALT]: Edit to `{norm_file}` re-introduces rejected value `{tok}` forbidden by active Decision-Why `{}`. Avoid `{tok}` because: {reason_txt} (Invariant: {}). Obey the invariant or supersede `{}` via `fossilize(..., supersedes=['...'])` with new verification proof.",
                     node.id, dw.invariant, node.id
                 ));
             }

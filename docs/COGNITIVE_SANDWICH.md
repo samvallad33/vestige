@@ -42,7 +42,7 @@ These hooks talk to the dashboard's HTTP API on `127.0.0.1:3927` (`VESTIGE_DASHB
 | `synthesis-stop-validator.sh` | The transcript only | Does not use Vestige |
 | `load-all-memory.sh` | Claude Code's own memory markdown files | Does not use Vestige. It is a legacy opt-in |
 
-The three agents in `agents/` (`executioner`, `lateral-thinker`, `synthesis-composer`) are declared with v3 tool names such as `mcp__vestige__deep_reference` and `mcp__vestige__search`. Edit them to the 4.x names (`recall` with a handle, `memory`, `ghostlink`) before you rely on them.
+The three agents in `agents/` (`executioner`, `lateral-thinker`, `synthesis-composer`) are declared with v3 tool names such as `mcp__vestige__deep_reference` and `mcp__vestige__search`. Edit them to the 4.x names (`exhume` with a handle, `memory`, `ghostlink`) before you rely on them.
 
 ---
 

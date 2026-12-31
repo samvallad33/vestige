@@ -263,9 +263,9 @@ fn compiled_rules_sha256_tamper_detection_explicit_rule_syntax_and_vestige_spoof
         );
     }
 
-    // Real Vestige control tool `mcp__vestige__remember` remains exempted.
+    // Real Vestige control tool `mcp__vestige__fossilize` remains exempted.
     let real_hits = engine.evaluate_tool_payload(
-        "mcp__vestige__remember",
+        "mcp__vestige__fossilize",
         None,
         Some("RULE: forbid-command cargo publish"),
         None,

@@ -51,9 +51,9 @@ use withhold::{
 
 const CANONICAL_TOOLS: [&str; 6] = [
     "session",
-    "remember",
-    "recall",
-    "causal_walk",
+    "fossilize",
+    "exhume",
+    "retrotrace",
     "curate",
     "precedent",
 ];

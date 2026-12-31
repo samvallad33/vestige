@@ -334,7 +334,7 @@ async fn observatory_bootstrap_enriches_anchors_sessions_contradictions_and_veri
                 "": {
                     "held": [
                         [upstream, { "turn": 1, "via": "hook", "chars": 80, "hashes": [] }],
-                        [tagged, { "turn": 2, "via": "recall", "chars": 64, "hashes": [] }]
+                        [tagged, { "turn": 2, "via": "exhume", "chars": 64, "hashes": [] }]
                     ],
                     "touched": 1_797_120_000_i64
                 }

@@ -249,11 +249,7 @@ pub fn weave_with(
             ));
         }
         let closes = format!("closes:{id}");
-        if store
-            .get_all_nodes_in_scope(&scope)
-            .iter()
-            .any(|n| n.tags.iter().any(|t| t == &closes))
-        {
+        if !store.live_node_ids_with_tag(&closes).is_empty() {
             return Err(format!("hypothesis {id} is already closed"));
         }
     }

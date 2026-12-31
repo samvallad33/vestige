@@ -64,7 +64,7 @@ pub fn write_snapshot(dir: &Path, snapshot: &StoreSnapshotV1) -> Result<usize, S
         f.write_all(&bytes)?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, dir.join(SNAPSHOT_FILE))?;
+    crate::log::rename_with_windows_retry(&tmp, &dir.join(SNAPSHOT_FILE))?;
     Ok(bytes.len())
 }
 

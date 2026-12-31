@@ -57,7 +57,7 @@ use vestige_mcp::native_gate::{
     GENESIS_PREV, append_receipt_o1, evaluate_gate_request, read_last_receipt_digest,
     today_receipts_path, verify_receipts_chain,
 };
-use vestige_mcp::tools::{recall, remember_unified};
+use vestige_mcp::tools::{exhume, fossilize};
 
 #[path = "deterministic_concurrency_sim/gate_replay_lease.rs"]
 mod gate_replay_lease;
@@ -305,7 +305,7 @@ async fn parallel_subagent_strata_writes_preserve_unique_ids_and_zero_loss() {
         let output_config = OutputConfig::default();
 
         // Seed parent lineage node so all anchored worker writes satisfy causal completeness.
-        let seed_resp = remember_unified::execute(
+        let seed_resp = fossilize::execute(
             &storage,
             &cognitive,
             Some(json!({
@@ -346,7 +346,7 @@ async fn parallel_subagent_strata_writes_preserve_unique_ids_and_zero_loss() {
                     let content = format!(
                         "Parallel worker {worker_id} step {step} anchored at `src/worker_anchor.rs:2` for seed {iter_seed} iter {iter}."
                     );
-                    let res = remember_unified::execute(
+                    let res = fossilize::execute(
                         &sto,
                         &cog,
                         Some(json!({
@@ -414,7 +414,7 @@ async fn parallel_subagent_strata_writes_preserve_unique_ids_and_zero_loss() {
                 "duplicate nodeId {node_id} across concurrent writes on iter {iter}; replay with SHUTTLE_SEED={base_seed}"
             );
 
-            let by_id = recall::execute(
+            let by_id = exhume::execute(
                 &storage,
                 &cognitive,
                 &output_config,
@@ -442,7 +442,7 @@ async fn parallel_subagent_strata_writes_preserve_unique_ids_and_zero_loss() {
                 "content mismatch on {node_id}: {recalled_content}; replay with SHUTTLE_SEED={base_seed}"
             );
 
-            let by_tag = recall::execute(
+            let by_tag = exhume::execute(
                 &storage,
                 &cognitive,
                 &output_config,

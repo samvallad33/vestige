@@ -457,7 +457,7 @@ pub fn pre_edit_fence_summary(storage: &Storage, file: &str, cwd: Option<&Path>)
         format!(" Decision-Why: {}.", why_clauses.join(" || "))
     };
     Some(format!(
-        "Chesterton's Fence [CRITICAL_FENCE]: `{}` is guarded by {} pinned/fix/decision-why Strata invariant(s) [{}].{why_suffix} Run causal_walk(action='fence') before altering guarded lines.",
+        "Chesterton's Fence [CRITICAL_FENCE]: `{}` is guarded by {} pinned/fix/decision-why Strata invariant(s) [{}].{why_suffix} Run retrotrace(action='fence') before altering guarded lines.",
         target.path,
         critical_ids.len(),
         preview.join(", "),

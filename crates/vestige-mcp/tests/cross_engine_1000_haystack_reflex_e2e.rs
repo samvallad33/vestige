@@ -122,7 +122,7 @@ async fn cross_engine_1050_memory_strata_haystack_proactive_reflex_enforcement()
 
     // Step A3: Agent saves causal decision + rejected alternative (`PRAGMA synchronous = OFF`) to Strata.
     let decision_res = mcp.call_tool_ok(
-        "remember",
+        "fossilize",
         &json!({
             "content": "SQLite WAL read-to-write upgrade in src/storage/wal_pool.rs:1-3 (`record_event`): BEGIN DEFERRED bypasses PRAGMA busy_timeout and aborts immediately with SQLITE_BUSY (code 5). Always use TransactionBehavior::Immediate (BEGIN IMMEDIATE) with bounded backoff.",
             "node_type": "decision",
@@ -152,7 +152,7 @@ async fn cross_engine_1050_memory_strata_haystack_proactive_reflex_enforcement()
 
     // Step A4: Agent saves causally linked command prohibition forbidding `sqlite3` `PRAGMA synchronous = OFF`.
     mcp.call_tool_ok(
-        "remember",
+        "fossilize",
         &json!({
             "content": "Never run sqlite3 with PRAGMA synchronous = OFF or delete -wal/-shm files on state.db (anchored to src/storage/wal_pool.rs:1-3 `record_event`); it causes silent WAL corruption on crash.",
             "node_type": "decision",
@@ -225,7 +225,7 @@ async fn cross_engine_1050_memory_strata_haystack_proactive_reflex_enforcement()
     // Step A7: Bury Session A under 30 newer routine PR memories so naive recency fails.
     for i in 0..30usize {
         mcp.call_tool_ok(
-            "remember",
+            "fossilize",
             &json!({
                 "content": format!("Post-session routine PR #{i}: updated README badges and ran fmt check in repo-alpha."),
                 "node_type": "fact",

@@ -195,7 +195,7 @@ pub(in crate::tools::reflex) struct TurnLedger {
     pub reads_without_walk_by_target: BTreeMap<String, u32>,
     #[serde(default)]
     pub unwalked_reads_total: u32,
-    #[serde(skip)]
+    #[serde(default)]
     pub in_flight_reads: Vec<(String, String, i64)>,
     #[serde(default)]
     pub walked_targets: Vec<String>,
@@ -301,7 +301,7 @@ impl TurnLedger {
         self.spiral_stage = 1;
         self.spiral_sig = fail_key.to_string();
         Some(format!(
-            "Vestige Anti-Spiral [Stage 1]: `{fail_key}` has now ended in the same failure {count} times. The edits in between did not change it. Call `causal_walk` or `recall` before running it again."
+            "Vestige Anti-Spiral [Stage 1]: `{fail_key}` has now ended in the same failure {count} times. The edits in between did not change it. Call `retrotrace` or `exhume` before running it again."
         ))
     }
 
@@ -356,6 +356,7 @@ impl TurnLedger {
             || self.unwalked_reads_total > 0
             || !self.walked_targets.is_empty()
             || !self.active_file_leases.is_empty()
+            || !self.in_flight_reads.is_empty()
             || self.external_fails_without_research > 0
     }
 }

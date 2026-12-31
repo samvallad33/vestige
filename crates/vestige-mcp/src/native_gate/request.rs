@@ -19,12 +19,12 @@ fn is_read_only_call(req: &GuardEvalRequest) -> bool {
     is_read_tool(&tool)
         || matches!(
             tool.as_str(),
-            "recall"
-                | "causal_walk"
-                | "mcp__vestige__recall"
-                | "mcp__vestige__causal_walk"
-                | "mcp__vestige_vestige__recall"
-                | "mcp__vestige_vestige__causal_walk"
+            "exhume"
+                | "retrotrace"
+                | "mcp__vestige__exhume"
+                | "mcp__vestige__retrotrace"
+                | "mcp__vestige_vestige__exhume"
+                | "mcp__vestige_vestige__retrotrace"
         )
         || (is_shell_tool(&tool)
             && req.command.as_deref().is_some_and(|c| {
@@ -127,12 +127,12 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
                     )
                     || matches!(
                         tool_low.as_str(),
-                        "recall"
-                            | "causal_walk"
-                            | "mcp__vestige__recall"
-                            | "mcp__vestige__causal_walk"
-                            | "mcp__vestige_vestige__recall"
-                            | "mcp__vestige_vestige__causal_walk"
+                        "exhume"
+                            | "retrotrace"
+                            | "mcp__vestige__exhume"
+                            | "mcp__vestige__retrotrace"
+                            | "mcp__vestige_vestige__exhume"
+                            | "mcp__vestige_vestige__retrotrace"
                     );
                 let is_mut = !is_known_read;
                 let cap_ctx = vestige_hook::passport::CapabilityContext {
@@ -508,7 +508,7 @@ mod registry_tests {
         }
         for req in [
             call("Read", None),
-            call("recall", None),
+            call("exhume", None),
             call("Bash", Some("ls")),
         ] {
             assert!(gate(&req).is_ok(), "`{}` was blocked", req.tool_name);

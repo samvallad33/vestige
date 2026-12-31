@@ -268,7 +268,7 @@ fn ingest_repo_end_to_end_over_the_real_binary() {
     assert_eq!(preview["dryRun"], true, "{preview}");
     assert_eq!(preview["commits"]["new"], 2);
     assert_eq!(preview["commits"]["created"], 0);
-    let missing = server.call_raw("recall", json!({"handle": format!("commit:{}", shas[0])}));
+    let missing = server.call_raw("exhume", json!({"handle": format!("commit:{}", shas[0])}));
     assert!(
         missing.to_string().contains("handle_required"),
         "a preview wrote a record: {missing}"
@@ -288,7 +288,7 @@ fn ingest_repo_end_to_end_over_the_real_binary() {
     );
 
     // found by exact handle, never by text
-    let found = server.call_tool("recall", json!({"handle": format!("commit:{}", shas[1])}));
+    let found = server.call_tool("exhume", json!({"handle": format!("commit:{}", shas[1])}));
     let node = &found["nodes"][0];
     assert!(
         node["content"]

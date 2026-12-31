@@ -192,7 +192,7 @@ impl StrataStore {
         }
         let had_meta = meta_live.exists();
         if had_meta {
-            fs::rename(&meta_live, &meta_backup)?;
+            crate::log::rename_with_windows_retry(&meta_live, &meta_backup)?;
         }
         let _ = fs::remove_file(&meta_pending);
 
@@ -213,7 +213,7 @@ impl StrataStore {
                 .dir
                 .join(format!("mesh/active-writer.{}.tmp", std::process::id()));
             write_private(&tmp_active, b"mesh/fork-log\n")?;
-            fs::rename(&tmp_active, &active_path)?;
+            crate::log::rename_with_windows_retry(&tmp_active, &active_path)?;
             if let Some(parent) = active_path.parent() {
                 crate::store::store::sync_dir(parent)?;
             }
@@ -235,7 +235,8 @@ impl StrataStore {
                 let _ = fs::remove_dir_all(&new_log);
                 if had_meta
                     && meta_backup.exists()
-                    && let Err(rb_err) = fs::rename(&meta_backup, &meta_live)
+                    && let Err(rb_err) =
+                        crate::log::rename_with_windows_retry(&meta_backup, &meta_live)
                 {
                     return Err(crate::error::StrataError::Corrupt(format!(
                         "{err}; rollback meta rename failed: {rb_err}"

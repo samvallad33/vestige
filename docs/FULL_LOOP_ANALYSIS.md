@@ -79,7 +79,7 @@ Functions the drop defines (`state_dir`, `session_state_path`, `receipt_log_path
 
 - A prompt updates session state and does not append a frame. The signed chain's first parent is 32 zero bytes, not a prompt frame.
 - Any `Bash` exit 0 while `open_failures` is non-empty closes every open failure, including a successful `git commit`.
-- `remember` with an empty `files` list marks every edited path saved and anchors every resolved pair.
+- `fossilize` with an empty `files` list marks every edited path saved and anchors every resolved pair.
 
 The script is stored verbatim at `hooks/save-gate.py`. `hooks/test_save_gate.py` passed: 3 tests, including bad JSON exiting 0.
 
@@ -158,7 +158,7 @@ NEW module. External references:
 | `super::pairing::ReflexSessionState` | MISSING | Created by the pairing patch. |
 | `vestige_core::chain_fold::{Hash32, SignedWriterFrame, WriterId, GENESIS_PREV_HASH}` | MISSING | Adapter. |
 | `ed25519_dalek::SigningKey` | MATCH | `vestige-mcp` already depends on `ed25519-dalek = "3"`. |
-| `crate::tools::reflex::pairing::SaveGateVerdict` in the unit test | MISMATCH | `mod pairing` was private (`reflex.rs`). `pub mod pairing` exposes `save_gate`. The test imports `crate::tools::reflex::pairing::save_gate::SaveGateVerdict` because `super` inside `mod tests` is `auto_bind`. `remember_unified::execute` does not call `execute_remember_save_with_autobind`. The proving tests are the unit test and `save_gate_and_provenance.rs`, not a live `remember` tool call. |
+| `crate::tools::reflex::pairing::SaveGateVerdict` in the unit test | MISMATCH | `mod pairing` was private (`reflex.rs`). `pub mod pairing` exposes `save_gate`. The test imports `crate::tools::reflex::pairing::save_gate::SaveGateVerdict` because `super` inside `mod tests` is `auto_bind`. `remember_unified::execute` does not call `execute_remember_save_with_autobind`. The proving tests are the unit test and `save_gate_and_provenance.rs`, not a live `fossilize` tool call. |
 
 NEW: `RememberSaveInput`, `AutoBoundRememberResult`, `RememberAutoBindError`, `execute_remember_save_with_autobind`. Rule id `remember.autobind.v1` is a string in the drop. No `unsafe`. The only `expect` / `expect_err` calls are inside `#[cfg(test)]`.
 
@@ -225,7 +225,7 @@ The three entries describe edits Gemini already baked into the pasted sources (f
 | `unwrap` outside tests | none in the drop's library paths | Adapter uses `Result`. |
 | `unsafe` | forbidden in `provenance.rs`, `auto_bind.rs`, `passport.rs`, and the two integration tests | Adapter is `forbid(unsafe_code)` as well. |
 | Logic | hook blake2b vs receipt blake3 | Left as specified. The demo does not compare them. |
-| Logic | `remember` MCP handler never calls `execute_remember_save_with_autobind` | Not in the drop. #774's function is tested. The issue stays open until `remember_unified` uses it. |
+| Logic | `fossilize` MCP handler never calls `execute_remember_save_with_autobind` | Not in the drop. #774's function is tested. The issue stays open until `remember_unified` uses it. |
 | Logic | frame `writer_id` is taken from the signing key, not cross-checked against the JSON body's `writer_id` | `verify_cryptography` checks the signature under `frame.writer_id`. A body that names a different writer still verifies. Not exercised by the tests. Not changed. |
 
 ## Branches

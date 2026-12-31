@@ -309,25 +309,25 @@ impl McpServer {
     pub(super) fn tool_catalog() -> Vec<ToolDescription> {
         vec![
             build_tool(
-                "remember",
-                "Remember",
+                "fossilize",
+                "Fossilize",
                 (false, false, false, false),
                 "Single gated write for code-anchored decisions, research findings, supersessions (supersedes=[...]), and closures (closes=[...]).",
-                &tools::remember_unified::schema(),
+                &tools::fossilize::schema(),
             ),
             build_tool(
-                "recall",
-                "Recall",
+                "exhume",
+                "Exhume",
                 (true, false, true, false),
-                "Requires an exact id or handle (full memory id, unique 8+ char prefix, or exact tag such as file:<path> or op-receipt-<digest>). Free-text search is not supported. Flat JSON keys only; returns discovered_handles if an unindexed identifier is passed.",
-                &tools::recall::schema(),
+                "Deterministic memory exhume by exact id, handle, batch handles[] (up to 16), file path, tag_prefix, or recent=true. Zero vectors. Returns discovered_handles if an unindexed identifier is passed.",
+                &tools::exhume::schema(),
             ),
             build_tool(
-                "causal_walk",
-                "Causal Walk & Prove",
+                "retrotrace",
+                "Retrotrace",
                 (false, false, false, false),
-                "Recorded causal proof engine: action='walk' runs backward lineage BFS; action='fence' runs pre-edit Chesterton's Fence blame & guard check; action='prove' bundles Reflex test witnesses.",
-                &tools::causal_walk::schema(),
+                "Recorded causal proof engine: action='walk' traces backward lineage with zero-friction file/symbol/raw_trace intake; action='blast' (or direction='forward') projects downstream incidents, directives, and contracts; action='fence' runs pre-edit Chesterton's Fence checks; action='why_not' explains graph obstructions; action='prove' bundles Reflex test witnesses.",
+                &tools::retrotrace::schema(),
             ),
         ]
     }
@@ -342,25 +342,25 @@ impl McpServer {
                 &tools::session_unified::schema(),
             ),
             build_tool(
-                "remember",
-                "Remember",
+                "fossilize",
+                "Fossilize",
                 (false, false, false, false),
                 "Single gated write and inline backfill. Save uses root fields; action=backfill takes its native payload in params. Anchors codebase records and recompiles fences on 'pinned'.",
-                &tools::remember_unified::schema(),
+                &tools::fossilize::schema(),
             ),
             build_tool(
-                "recall",
-                "Recall",
+                "exhume",
+                "Exhume",
                 (true, false, true, false),
-                "Requires an exact id or handle (full memory id, unique 8+ char prefix, or exact tag such as file:<path> or op-receipt-<digest>). Free-text search is not supported. Parameters must be flat JSON keys; returns discovered_handles on refusal if an unindexed identifier is passed.",
-                &tools::recall::schema(),
+                "Deterministic memory exhume by exact id, handle, batch handles[] (up to 16), file path, tag_prefix, or recent=true. Zero vectors. Parameters must be flat JSON keys; returns discovered_handles on refusal if an unindexed identifier is passed.",
+                &tools::exhume::schema(),
             ),
             build_tool(
-                "causal_walk",
-                "Causal Walk & Prove",
+                "retrotrace",
+                "Retrotrace",
                 (false, false, false, false),
-                "Recorded causal proof engine: action='walk' runs backward BFS enriched with diverse_causes, interaction_pairs, zombie_oscillations, trust_audit & env_drift; action='fence' runs forward Chesterton's Fence blame+Strata guard & zombie patch-id checks; action='why_not' proves minimal graph obstructions; action='ablate' runs isolated-worktree Halpern-Pearl hunk ablation + tautology check; action='prove' bundles Reflex test witnesses.",
-                &tools::causal_walk::schema(),
+                "Recorded causal proof engine: action='walk' runs backward BFS with zero-friction intake enriched with diverse_causes, interaction_pairs, zombie_oscillations, trust_audit & env_drift; action='blast' (or direction='forward') projects downstream incidents, directives, and contracts; action='fence' runs forward Chesterton's Fence blame+Strata guard & zombie patch-id checks; action='why_not' proves minimal graph obstructions; action='ablate' runs isolated-worktree Halpern-Pearl hunk ablation + tautology check; action='prove' bundles Reflex test witnesses.",
+                &tools::retrotrace::schema(),
             ),
             build_tool(
                 "curate",
@@ -394,7 +394,7 @@ impl McpServer {
             withhold_on_strata(&mut tools);
         }
         for tool in &mut tools {
-            if tool.name == "recall" {
+            if tool.name == "exhume" {
                 let mut meta = match tool.meta.take() {
                     Some(Value::Object(existing)) => existing,
                     _ => serde_json::Map::new(),

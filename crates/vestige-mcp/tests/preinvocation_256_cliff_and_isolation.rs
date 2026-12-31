@@ -121,7 +121,7 @@ impl Server {
             .filter_map(|t| t["name"].as_str())
             .collect();
         names.sort_unstable();
-        assert_eq!(names, vec!["causal_walk", "recall", "remember"]);
+        assert_eq!(names, vec!["exhume", "fossilize", "retrotrace"]);
         Ok(server)
     }
 
@@ -148,7 +148,7 @@ impl Server {
     fn recall_handle(&mut self, id: &str) -> TestResult<Value> {
         let result = self.rpc(
             "tools/call",
-            &json!({"name": "recall", "arguments": {"handle": id}}),
+            &json!({"name": "exhume", "arguments": {"handle": id}}),
         )?;
         assert_ne!(
             result.get("isError").and_then(Value::as_bool),

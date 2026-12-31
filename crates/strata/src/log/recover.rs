@@ -311,7 +311,7 @@ impl StrataLog {
             }
             let (ActiveSetup::Existing { no, .. } | ActiveSetup::New { no, .. }) = &active_setup;
             let reason = if recorded_watermark.is_some() {
-                "head.state exists without head.sig on non-empty active segment"
+                "head.state exists without head.sig on non-empty active segment (for pre-v7.2.2 stores, run once with VESTIGE_ADOPT_LEGACY_HEAD=1 to adopt head.sig)"
             } else {
                 "head.state and head.sig sidecars are both missing on non-empty active segment"
             };

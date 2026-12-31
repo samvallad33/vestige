@@ -84,7 +84,7 @@ pub(super) fn publish_backup(
     dest_is_new: bool,
 ) -> std::io::Result<()> {
     if dest_is_new {
-        std::fs::rename(staging, dest)?;
+        crate::log::rename_with_windows_retry(staging, dest)?;
         return match dest.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent),
             _ => sync_dir(Path::new(".")),
@@ -94,7 +94,7 @@ pub(super) fn publish_backup(
     let staging_log = staging.join(LOG_DIR);
     let dest_log = dest.join(LOG_DIR);
     if std::fs::symlink_metadata(&dest_log).is_err() {
-        std::fs::rename(&staging_log, &dest_log)?;
+        crate::log::rename_with_windows_retry(&staging_log, &dest_log)?;
     } else {
         set_private_dir(&dest_log)?;
         let mut names = Vec::new();
@@ -103,14 +103,14 @@ pub(super) fn publish_backup(
         }
         names.sort();
         for name in &names {
-            std::fs::rename(staging_log.join(name), dest_log.join(name))?;
+            crate::log::rename_with_windows_retry(&staging_log.join(name), &dest_log.join(name))?;
         }
     }
     sync_dir(&dest_log)?;
     for side in SIDE_FILES {
         let staged_file = staging.join(side);
         if staged_file.exists() {
-            std::fs::rename(&staged_file, dest.join(side))?;
+            crate::log::rename_with_windows_retry(&staged_file, &dest.join(side))?;
         }
     }
     sync_dir(dest)?;
@@ -201,11 +201,8 @@ pub(super) fn load_intent_state(dir: &Path) -> Result<IntentDurable, StoreError>
             });
         offset += total;
     }
-    if bytes.len() > offset {
-        let file = std::fs::OpenOptions::new().write(true).open(&path)?;
-        file.set_len(offset as u64)?;
-        file.sync_all()?;
-    }
+    // Read-only load_intent_index must not truncate the log without holding DirLock;
+    // append_intent_record rewrites from valid `prefix = &bytes[..offset]` under DirLock.
     Ok(IntentDurable {
         index,
         log_len: offset as u64,
@@ -276,7 +273,7 @@ pub(super) fn append_intent_record(
         tmp_file.write_all(&frame)?;
         tmp_file.sync_all()?;
         drop(tmp_file);
-        std::fs::rename(&tmp_path, &path)?;
+        crate::log::rename_with_windows_retry(&tmp_path, &path)?;
         sync_dir(dir)
     })();
     if let Err(err) = written {

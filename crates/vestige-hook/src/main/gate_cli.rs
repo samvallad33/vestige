@@ -108,6 +108,9 @@ pub(super) fn format_dispatch_context(
             }
         })),
         "windsurf" | "kiro" | "amazon-q" | "goose" | "crush" => None,
+        "codex" if matches!(canonical_ev, "PreCompact" | "PostCompact") => Some(json!({
+            "systemMessage": truncate_chars(ctx_text, CLAUDE_MAX_ADDITIONAL_CONTEXT_CHARS)
+        })),
         _ if matches!(canonical_ev, "PreCompact" | "PostCompact") => None,
         _ => Some(json!({
             "hookSpecificOutput": {
@@ -256,7 +259,7 @@ pub(super) fn record_session_completed_tool(data_dir: &Path, session_id: &str, t
         push_unique(leaf);
     } else if matches!(
         clean.to_ascii_lowercase().as_str(),
-        "causal_walk" | "recall" | "remember" | "session" | "curate" | "precedent"
+        "retrotrace" | "exhume" | "fossilize" | "session" | "curate" | "precedent"
     ) {
         push_unique(&format!("mcp__vestige__{}", clean.to_ascii_lowercase()));
     }

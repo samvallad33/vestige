@@ -249,7 +249,7 @@ impl LocalSeedGuardProvider {
             raw.verdict.as_str(),
             "BLOCK_OP" | "BLOCK_INJECT" | "BLOCK_EXFIL" | "BLOCK_SMUGGLE"
         );
-        let requires_causal_walk = raw.route == "causal_walk"
+        let requires_causal_walk = raw.route == "retrotrace"
             && matches!(
                 req.tool_name.as_str(),
                 "Read" | "Edit" | "Write" | "read_file" | "edit_file" | "write_file"

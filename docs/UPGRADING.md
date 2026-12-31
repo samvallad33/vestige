@@ -1,6 +1,18 @@
-# Upgrading to Vestige v6.2.1
+# Upgrading to Vestige v7.3.0
 
-This guide covers historical transitions from v3 and v4 to the v6.2 Autonomic Execution Kernel.
+## Breaking Change in v7.3.0: Hard-Cut 3-Tool Rename (Zero Silent Aliases)
+
+Vestige v7.3.0 permanently removes the generic tool names and replaces the 3-tool MCP surface with zero backwards-compatible aliases:
+
+| Removed Name | New Canonical Name | Prefixed Identifier |
+|--------------|--------------------|---------------------|
+| `remember` | `fossilize` | `mcp__vestige__fossilize` |
+| `recall` | `exhume` | `mcp__vestige__exhume` |
+| `causal_walk` | `retrotrace` | `mcp__vestige__retrotrace` |
+
+Calling `remember`, `recall`, or `causal_walk` over MCP `tools/call` returns an unexposed/unknown-tool error. Update custom hook configs, `RULE: require-tool` directives, SDK calls, and prompts to use `fossilize`, `exhume`, and `retrotrace`.
+
+Historical transitions from v3 and v4 to the v6.2 Autonomic Execution Kernel remain summarized below.
 
 ## The 6 Cognitive Verbs
 

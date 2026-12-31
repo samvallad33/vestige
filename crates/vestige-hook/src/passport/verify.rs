@@ -23,10 +23,10 @@ fn is_non_filesystem_memory_tool(leaf: &str) -> bool {
         .unwrap_or(leaf);
     matches!(
         clean,
-        "recall"
+        "exhume"
             | "smart_recall"
-            | "remember"
-            | "causal_walk"
+            | "fossilize"
+            | "retrotrace"
             | "prove"
             | "session"
             | "precedent"

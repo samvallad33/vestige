@@ -91,7 +91,7 @@ pub(super) fn collect_rsb_cause_ids(
         }
     }
     if !start_points.is_empty()
-        && let Ok(walk) = crate::tools::causal_walk::recorded_backward_walk(
+        && let Ok(walk) = crate::tools::retrotrace::recorded_backward_walk(
             storage,
             Some(json!({"start_points": start_points, "scan_limit": scan_limit})),
         )
@@ -381,7 +381,7 @@ pub(super) fn failure_causal_walk_lines(
 
     let mut lines = Vec::new();
     if !start_points.is_empty()
-        && let Ok(walk) = crate::tools::causal_walk::recorded_backward_walk(
+        && let Ok(walk) = crate::tools::retrotrace::recorded_backward_walk(
             storage,
             Some(json!({"start_points": start_points, "scan_limit": 25})),
         )
@@ -406,7 +406,7 @@ pub(super) fn failure_causal_walk_lines(
                 None,
             );
             lines.push(format!(
-                "Vestige auto-causal_walk: {id} [{node_type}] {} — call causal_walk(from_handle='{id}') to expand.",
+                "Vestige auto-causal_walk: {id} [{node_type}] {} — call retrotrace(from_handle='{id}') to expand.",
                 trim_chars(&snippet, 180)
             ));
             if lines.len() >= 3 {

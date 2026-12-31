@@ -274,7 +274,7 @@ pub fn evaluate_danger_costimulation_with_blast(
         signals.push(format!("conflict=[{}]", anchored_conflicts.join(", ")));
     }
     Some(format!(
-        "Vestige Immune Co-Stimulation [MATZINGER-DANGER V11-04 damp={}]: mutating `{target_file}` while active failure/quarantine danger co-occurs with unstable tissue signals ({}) is blocked. Run `causal_walk(action=\"fence\", ...)` on `{target_file}` first.",
+        "Vestige Immune Co-Stimulation [MATZINGER-DANGER V11-04 damp={}]: mutating `{target_file}` while active failure/quarantine danger co-occurs with unstable tissue signals ({}) is blocked. Run `retrotrace(action=\"fence\", ...)` on `{target_file}` first.",
         verdict.damp_score,
         signals.join("; ")
     ))

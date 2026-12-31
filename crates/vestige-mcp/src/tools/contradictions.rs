@@ -74,7 +74,7 @@ const SUPPORTED_FIELDS: &[&str] = &[
 const TENSION_EDGES: &[&str] = &["corrects", "supersedes", "contradicts", "closed_by"];
 
 const STRATA_TOPIC_REQUIRED: &str = concat!(
-    "similarity_disabled: recall(mode=\"contradictions\"): ",
+    "similarity_disabled: exhume(mode=\"contradictions\"): ",
     "Unscoped contradiction scan requires pairwise similarity; ",
     "pass an exact handle (memory id or exact tag) in topic ",
     "to inspect recorded tension edges"

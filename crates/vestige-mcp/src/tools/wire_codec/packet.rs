@@ -244,7 +244,7 @@ pub fn format_proof_digest_v1(
     format!("vestige:pf1 c={c} t={t} m={m} {green}/{red}/{witnesses} {status}")
 }
 
-/// Ultra-compact 12-22 BPE token `remember` ack (`OK|id=...|op=...|links=...|seq=...`).
+/// Ultra-compact 12-22 BPE token `fossilize` ack (`OK|id=...|op=...|links=...|seq=...`).
 #[must_use]
 pub fn format_remember_ack_compact(id: &str, op: &str, links: usize, seq: u64) -> String {
     format!("OK|id={id}|op={op}|l={links}|seq={seq}")

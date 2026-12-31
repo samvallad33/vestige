@@ -260,7 +260,7 @@ fn subagent_passport_branch_dag_and_correction_ripple_enforce_swarm_isolation() 
         &json!({
             "read_only": true,
             "allow_path_prefixes": ["crates/vestige-core/"],
-            "allow_tools": ["read_file", "recall", "edit_file"]
+            "allow_tools": ["read_file", "exhume", "edit_file"]
         }),
     );
     assert_eq!(branch, "branch:worker-readonly");

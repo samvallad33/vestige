@@ -179,7 +179,7 @@ The log has exactly one writer. Which process that is can change over time, but 
 moment one process holds the store.
 
 - **Agents** attach to the holder. They never open the log themselves.
-- **CLI commands that open the log directly** (`stats`, `health`, `recall`, `ingest`,
+- **CLI commands that open the log directly** (`stats`, `health`, `exhume`, `ingest`,
   `export`, `compose`, `causal-walk`, `forgotten-lesson`, `selftest`, `scan-secrets`,
   `project`, `gc`) run only while no Vestige server holds the store. If one does, they
   exit with an error that names the process.

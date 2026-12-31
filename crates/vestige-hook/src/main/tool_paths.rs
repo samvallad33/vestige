@@ -56,14 +56,14 @@ pub(super) fn eval_with_permit_and_receipt(
 pub(super) fn is_vestige_readonly_mcp_tool(tool: &str) -> bool {
     matches!(
         tool.trim().to_ascii_lowercase().as_str(),
-        "recall"
-            | "causal_walk"
-            | "mcp__vestige__recall"
-            | "mcp__vestige__causal_walk"
-            | "mcp__vestige_vestige__recall"
-            | "mcp__vestige_vestige__causal_walk"
-            | "mcp__vestige-mcp__recall"
-            | "mcp__vestige-mcp__causal_walk"
+        "exhume"
+            | "retrotrace"
+            | "mcp__vestige__exhume"
+            | "mcp__vestige__retrotrace"
+            | "mcp__vestige_vestige__exhume"
+            | "mcp__vestige_vestige__retrotrace"
+            | "mcp__vestige-mcp__exhume"
+            | "mcp__vestige-mcp__retrotrace"
     )
 }
 

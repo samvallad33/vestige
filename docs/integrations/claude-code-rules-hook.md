@@ -25,7 +25,7 @@ rulebook and your pinned rules back into the context, each rule with its memory 
      name is also tried in lowercase, as a second exact tag. It is off by default: when
      every memory of a project carries the project tag, that tag holds far more than
      rules, and its newest entries would crowd out the ones you pinned.
-3. Resolves each tag with `recall` `handle`, exactly as the MCP tool does, through the
+3. Resolves each tag with `exhume` `handle`, exactly as the MCP tool does, through the
    Vestige server that holds the store. When no server is running it reads the log
    directly.
 4. Prints the hook JSON:
@@ -36,14 +36,14 @@ rulebook and your pinned rules back into the context, each rule with its memory 
 
    The context lists the `decision` and `correction` memories under those tags, newest
    first, at most 8 entries and about 4 KB. Each line starts with the memory id, so the
-   agent can open the full memory with `recall(handle='<id>')` and its receipt on the
+   agent can open the full memory with `exhume(handle='<id>')` and its receipt on the
    hash-chained log with `receipt(action='get', receipt_id='<id>')`.
 
 Real output for a `compact` payload from inside a `tidetable` checkout, from a test store
 with one rule tagged `pinned` and one tagged `tidetable`:
 
 ```
-Vestige rules for this session (source: compact). These are the decision and correction memories recorded under the exact tags [pinned], newest first. They were resolved by exact tag through recall(handle=...), not by search or similarity. Each line starts with its memory id; recall(handle='<id>') returns the full memory and receipt(action='get', receipt_id='<id>') its receipt on the hash-chained log. The conversation was just compacted: these rules are restated from the log, whatever the summary kept.
+Vestige rules for this session (source: compact). These are the decision and correction memories recorded under the exact tags [pinned], newest first. They were resolved by exact tag through exhume(handle=...), not by search or similarity. Each line starts with its memory id; exhume(handle='<id>') returns the full memory and receipt(action='get', receipt_id='<id>') its receipt on the hash-chained log. The conversation was just compacted: these rules are restated from the log, whatever the summary kept.
 - mem-0000000000000001 [decision, tag pinned, 2026-10-16] Tide heights in tidetable are always stored and printed in metres, never feet. Rule codeword: HALIBUT-7.
 ```
 

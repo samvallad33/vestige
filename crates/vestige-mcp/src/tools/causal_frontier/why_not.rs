@@ -37,7 +37,7 @@ pub(super) fn constrained_backward_path(
             continue;
         }
         for e in edges {
-            let Some(next) = crate::tools::causal_walk::upstream_end(e, curr.as_str()) else {
+            let Some(next) = crate::tools::retrotrace::upstream_end(e, curr.as_str()) else {
                 continue;
             };
             let is_touched = e.link_type == "touched";
@@ -140,7 +140,7 @@ pub(super) fn unconstrained_diagnostic_path(
 
 pub(super) fn why_not_resp(code: &str, extra: Value) -> Value {
     let mut base = json!({
-        "tool": "causal_walk",
+        "tool": "retrotrace",
         "action": "why_not",
         "obstruction_code": code,
     });
@@ -184,7 +184,7 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
                 "from_id": start_id,
             "expected_id": expected_raw,
             "detail": format!("Expected handle `{expected_raw}` does not exist in Strata (never ingested or wrong handle)."),
-            "remedy": "Ingest the commit/memory via remember(action='save') or session(action='codebase', params={'action':'ingest_repo', ...}).", }),
+            "remedy": "Ingest the commit/memory via fossilize(action='save') or session(action='codebase', params={'action':'ingest_repo', ...}).", }),
         ));
     };
 
@@ -220,7 +220,7 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
     let now = chrono::Utc::now();
     if expected_node.valid_until.is_some_and(|vu| vu <= now) {
         return Ok(json!({
-            "tool": "causal_walk",
+            "tool": "retrotrace",
             "action": "why_not",
             "why_not_reason": vestige_core::causal::WhyNotReason::TemporallyInvalidAtT,
             "obstruction_code": "TEMPORALLY_INVALID_AT_T",
@@ -258,7 +258,7 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
     let is_suppressed = expected_node.tags.iter().any(|t| t == "suppressed");
     if superseder.is_some() || is_suppressed {
         return Ok(json!({
-            "tool": "causal_walk",
+            "tool": "retrotrace",
             "action": "why_not",
             "why_not_reason": vestige_core::causal::WhyNotReason::SuppressedOrSuperseded,
             "obstruction_code": if superseder.is_some() { "SUPERSEDED_NODE" } else { "SUPPRESSED_NODE" },
@@ -337,7 +337,7 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
             "detail": format!(
                 "`{expected_id}` is connected to `{start_id}` only by traversing forward/downstream edges (it is downstream or sibling, not an upstream causal ancestor)."
             ),
-            "remedy": "Use causal_walk(action='fence') for forward traversal, or verify edge direction (`derived_from` points from child -> parent).", }),
+            "remedy": "Use retrotrace(action='fence') for forward traversal, or verify edge direction (`derived_from` points from child -> parent).", }),
         ));
     }
 

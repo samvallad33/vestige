@@ -135,7 +135,7 @@ impl Server {
         if arguments.get("outputProfile").is_none() {
             arguments["outputProfile"] = json!("standard");
         }
-        let result = self.call_raw("remember", arguments);
+        let result = self.call_raw("fossilize", arguments);
         assert_ne!(result["isError"], true, "remember: {result}");
         result["structuredContent"].clone()
     }
@@ -248,7 +248,7 @@ fn consolidate_is_withheld_not_a_zero_success() {
         .filter_map(|tool| tool["name"].as_str())
         .collect();
     names.sort_unstable();
-    assert_eq!(names, vec!["causal_walk", "recall", "remember"]);
+    assert_eq!(names, vec!["exhume", "fossilize", "retrotrace"]);
 
     // Agent stdio refuses `maintain` with TOOL_NOT_EXPOSED_TO_AGENT.
     let agent_refused = server.call_raw("maintain", json!({"action": "consolidate"}));
@@ -402,7 +402,7 @@ fn dream_and_dream_compile_say_what_they_cannot_discover() {
 #[test]
 fn dream_with_recorded_edges_does_not_claim_emptiness() {
     let dir = temp_dir("dream-edges");
-    vestige_mcp::tools::causal_walk::seed_recorded_cause(&dir).expect("seed strata log");
+    vestige_mcp::tools::retrotrace::seed_recorded_cause(&dir).expect("seed strata log");
     let mut server = Server::spawn(&dir);
     server.handshake();
     seed(&mut server, 3);

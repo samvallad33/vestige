@@ -153,7 +153,7 @@ fn walk_from(storage: &Arc<Storage>, failure: &str) -> anyhow::Result<Value> {
         .build()
         .context("cannot start the runtime for the walk")?;
     let walk = runtime
-        .block_on(crate::tools::causal_walk::execute(
+        .block_on(crate::tools::retrotrace::execute(
             storage,
             Some(json!({
                 "scope": vestige_core::DEFAULT_MEMORY_SCOPE,

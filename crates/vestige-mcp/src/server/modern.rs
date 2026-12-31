@@ -204,7 +204,7 @@ pub(super) fn unified_operation(request: &CallToolRequest) -> Result<CallToolReq
         ("session", "reflex") => Some("reflex"),
         ("session", "intention") => Some("intention"),
         ("session", "codebase") => Some("codebase"),
-        ("remember", "backfill") => Some("backfill"),
+        ("fossilize", "backfill") => Some("backfill"),
         ("curate", "memory") => Some("memory"),
         ("curate", "graph") => Some("graph"),
         ("curate", "ghostlink") => Some("ghostlink"),

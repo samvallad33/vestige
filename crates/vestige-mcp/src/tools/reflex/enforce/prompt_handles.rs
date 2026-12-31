@@ -12,7 +12,7 @@ pub(super) fn anti_spiral_pre_tool_check(
     }
     let count = s.ledger.repeated_failure.blocks(current_fail_key)?;
     Some(format!(
-        "Vestige Anti-Spiral [Stage 1]: `{current_fail_key}` ended in the same failure {count} times, and the edits in between did not change it. Call `causal_walk` or `recall` to look at the recorded cause before running it again."
+        "Vestige Anti-Spiral [Stage 1]: `{current_fail_key}` ended in the same failure {count} times, and the edits in between did not change it. Call `retrotrace` or `exhume` to look at the recorded cause before running it again."
     ))
 }
 

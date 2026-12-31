@@ -172,7 +172,7 @@ impl ReplicaLog {
             last = Some((ack.seq, ack.frame_hash));
             added += 1;
         }
-        if let TailStop::Trailer { trailer, .. } = stop {
+        if let TailStop::Trailer { trailer, offset } = stop {
             let sealed = match list_segments_or_empty_if_missing(&self.dir)?.last() {
                 Some((_, path)) => {
                     let bytes = fs::read(path)?;
@@ -181,7 +181,11 @@ impl ReplicaLog {
                 None => false,
             };
             if !sealed {
-                self.append_trailer_locked(&trailer)?;
+                let raw_tail = incoming.get(offset..);
+                let legacy_len =
+                    crate::format::TRAILER_WIRE_SIZE - crate::format::TRAILER_MAGIC.len();
+                let legacy_wire = raw_tail.filter(|t| t.len() == legacy_len);
+                self.append_trailer_wire_locked(&trailer, legacy_wire)?;
             }
         }
         Ok((added, last, true))

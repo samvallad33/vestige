@@ -294,7 +294,7 @@ pub(super) struct Ctx<'a> {
 }
 
 pub(super) async fn tagged(ctx: &Ctx<'_>, tag: &str) -> Result<Option<String>, String> {
-    let out = super::super::recall::execute(
+    let out = super::super::exhume::execute(
         ctx.storage,
         ctx.cognitive,
         ctx.output_config,

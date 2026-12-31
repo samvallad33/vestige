@@ -38,9 +38,9 @@ pub(in crate::tools::reflex) fn is_vestige_tool_name(tool: &str) -> bool {
         matches!(
             leaf,
             "session"
-                | "remember"
-                | "recall"
-                | "causal_walk"
+                | "fossilize"
+                | "exhume"
+                | "retrotrace"
                 | "curate"
                 | "precedent"
                 | "memory"
@@ -72,9 +72,9 @@ pub(in crate::tools::reflex) fn is_vestige_tool_name(tool: &str) -> bool {
     matches!(
         trimmed,
         "session"
-            | "remember"
-            | "recall"
-            | "causal_walk"
+            | "fossilize"
+            | "exhume"
+            | "retrotrace"
             | "curate"
             | "precedent"
             | "smart_ingest"
@@ -96,9 +96,9 @@ pub(super) fn coach_check_limits(inp: &Input) -> Result<(), String> {
             Some("delete" | "purge")
         )
     {
-        return Err("Call Coach [CC-010]: Strata is append-only; delete/purge are unavailable_in_4_0. Use remember(supersedes=[\"<id>\"], content=\"...\") to replace a belief.".to_string());
+        return Err("Call Coach [CC-010]: Strata is append-only; delete/purge are unavailable_in_4_0. Use fossilize(supersedes=[\"<id>\"], content=\"...\") to replace a belief.".to_string());
     }
-    if leaf == "remember"
+    if leaf == "fossilize"
         && v_str(&inp.tool_input, &["action"]).is_none_or(|a| a == "save")
         && !obj.contains_key("items")
         && let Some(content) = v_str(&inp.tool_input, &["content"])
@@ -188,7 +188,7 @@ pub(super) fn coach_rewrite_detailed(
             &mut rules,
         );
     }
-    if leaf == "recall" && !has(&next, "query") {
+    if leaf == "exhume" && !has(&next, "query") {
         rename_first_present(
             &mut next,
             "handle",
@@ -198,7 +198,7 @@ pub(super) fn coach_rewrite_detailed(
             &mut rules,
         );
     }
-    if leaf == "remember" && !has(&next, "items") {
+    if leaf == "fossilize" && !has(&next, "items") {
         rename_first_present(
             &mut next,
             "content",
@@ -208,7 +208,7 @@ pub(super) fn coach_rewrite_detailed(
             &mut rules,
         );
     }
-    if leaf == "causal_walk" && !has(&next, "start_points") {
+    if leaf == "retrotrace" && !has(&next, "start_points") {
         rename_first_present(
             &mut next,
             "from_handle",
@@ -260,7 +260,7 @@ pub(super) fn coach_rewrite_detailed(
         .get("mode")
         .and_then(Value::as_str)
         .is_none_or(|m| m.trim().is_empty() || m == "lookup");
-    if leaf == "recall"
+    if leaf == "exhume"
         && is_lookup_mode
         && !has(&next, "handle")
         && !has(&next, "id")
@@ -288,7 +288,7 @@ pub(super) fn coach_rewrite_detailed(
         rules.push("CC-004");
         saved_chars += 1800;
     }
-    if leaf == "causal_walk" && !next.contains_key("scan_limit") {
+    if leaf == "retrotrace" && !next.contains_key("scan_limit") {
         next.insert("scan_limit".into(), json!(500));
         notes.push("[CC-005] defaulted causal_walk scan_limit=500".to_string());
         rules.push("CC-005");

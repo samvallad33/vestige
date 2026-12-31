@@ -22,7 +22,7 @@ const PROTECTED_3TOOL_AGENT_TESTS: &[&str] = &[
     "crates/vestige-mcp/tests/agent_3tool_wire_lifecycle_e2e.rs",
     "crates/vestige-mcp/tests/three_tool_surface_e2e.rs",
     "crates/vestige-mcp/tests/preinvocation_256_cliff_and_isolation.rs",
-    "crates/vestige-mcp/tests/causal_walk_stdio.rs",
+    "crates/vestige-mcp/tests/retrotrace_stdio.rs",
     "crates/vestige-mcp/tests/dedup_policy_stdio.rs",
     "crates/vestige-mcp/tests/retire_policy_stdio.rs",
     "crates/vestige-mcp/tests/secret_gate_stdio.rs",

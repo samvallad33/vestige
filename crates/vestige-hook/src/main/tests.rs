@@ -189,7 +189,7 @@ fn effective_is_shell_and_empty_command_gate_rules() -> Result<(), Box<dyn Error
     let read_blank_cmd = eval("Read", Some("   "), Some("notes.txt"));
     assert!(!read_blank_cmd.deny, "{}", read_blank_cmd.reason);
 
-    let vestige_blank_cmd = eval("remember", Some("   "), None);
+    let vestige_blank_cmd = eval("fossilize", Some("   "), None);
     assert!(!vestige_blank_cmd.deny, "{}", vestige_blank_cmd.reason);
     Ok(())
 }

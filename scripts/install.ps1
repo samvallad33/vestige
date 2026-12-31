@@ -1,5 +1,5 @@
-# Install Vestige release binaries on Windows x64 without npm.
-# Usage: irm https://raw.githubusercontent.com/samvallad33/vestige/main/scripts/install.ps1 | iex
+# Install Vestige release binaries on Windows x64 (and ARM64 via Prism) without npm.
+# Usage: powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/samvallad33/vestige/main/scripts/install.ps1 | iex"
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -7,6 +7,10 @@ $Repo = "samvallad33/vestige"
 $InstallDir = if ($env:VESTIGE_INSTALL_DIR) { $env:VESTIGE_INSTALL_DIR } else { Join-Path $env:USERPROFILE ".local\bin" }
 $Version = if ($env:VESTIGE_VERSION) { $env:VESTIGE_VERSION } else { "" }
 $Archive = "vestige-mcp-x86_64-pc-windows-msvc.zip"
+
+if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
+    Write-Host "Detected Windows ARM64: installing x64 release binaries (runs via Windows Prism)."
+}
 
 if ($Version) {
     $Tag = if ($Version.StartsWith("v")) { $Version } else { "v$Version" }
@@ -22,7 +26,7 @@ try {
     $ArchivePath = Join-Path $WorkDir $Archive
     $ChecksumPath = Join-Path $WorkDir "$Archive.sha256"
 
-    Write-Host "Downloading Vestige for Windows x64..."
+    Write-Host "Downloading Vestige for Windows..."
     Invoke-WebRequest -Uri $BaseUrl -OutFile $ArchivePath -UseBasicParsing
     Invoke-WebRequest -Uri "$BaseUrl.sha256" -OutFile $ChecksumPath -UseBasicParsing
 
@@ -40,6 +44,17 @@ try {
     $StageDir = Join-Path $WorkDir "stage"
     Expand-Archive -Path $ArchivePath -DestinationPath $StageDir -Force
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+
+    Stop-Process -Name vestige-mcp,vestige-hook -Force -ErrorAction SilentlyContinue
+    @("$env:USERPROFILE\.vestige", "$env:LOCALAPPDATA\vestige") |
+        Where-Object { Test-Path $_ } |
+        ForEach-Object {
+            Get-ChildItem -Path $_ -Recurse -Filter "pending_post" -Directory -ErrorAction SilentlyContinue |
+                ForEach-Object {
+                    Remove-Item "$($_.FullName)\*.jsonl" -Force -ErrorAction SilentlyContinue
+                    Remove-Item "$($_.FullName)\.replay.lock" -Force -ErrorAction SilentlyContinue
+                }
+        }
 
     Get-ChildItem -Path $InstallDir -Filter "*.old.*" -ErrorAction SilentlyContinue | ForEach-Object {
         Remove-Item -Path $_.FullName -Force -ErrorAction SilentlyContinue
@@ -100,6 +115,12 @@ try {
         $env:PATH = "$InstallDir;$env:PATH"
     }
 
+    $AllHooks = @(Get-Command vestige-hook -All -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -Unique)
+    $ExpectedHook = Join-Path $InstallDir "vestige-hook.exe"
+    if ($AllHooks.Count -gt 1 -and -not $AllHooks[0].Equals($ExpectedHook, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Write-Warning "Another vestige-hook at $($AllHooks[0]) shadows $ExpectedHook. Remove the older install (e.g. Scoop/Cargo) so hooks use the new version."
+    }
+
     & (Join-Path $InstallDir "vestige-mcp.exe") --version
     if ($LASTEXITCODE -ne 0) { throw "vestige-mcp.exe --version failed with exit code $LASTEXITCODE" }
     Write-Host "Installed Vestige in $InstallDir"
@@ -110,6 +131,11 @@ try {
         Write-Host "Wiring MCP clients, hooks, and Native Rust Gate..."
         & (Join-Path $InstallDir "vestige.exe") init --guard
         if ($LASTEXITCODE -ne 0) { throw "vestige.exe init --guard failed with exit code $LASTEXITCODE" }
+        & (Join-Path $InstallDir "vestige.exe") health *> $null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "Self-check passed: Strata store healthy."
+        }
+        Write-Host "Done. Restart any open editor once so MCP picks up the new Vestige binaries."
     }
 } finally {
     if (Test-Path $WorkDir) {

@@ -99,7 +99,7 @@ fn classify_node(
             .saturating_sub(rejected_alternatives.len());
         if omitted > 0 {
             let _ = // SILENT-OK: fmt::Write for String is infallible
-                write!(summary, " (+{omitted} more; recall(handle=\"{display_handle}\"))");
+                write!(summary, " (+{omitted} more; exhume(handle=\"{display_handle}\"))");
         }
         return Some((
             1,
@@ -374,10 +374,27 @@ fn rsb_receipt_lines_from(
     if memory_ids.is_empty() || max_lines == 0 {
         return Vec::new();
     }
+    let undone_ids: HashSet<&str> = receipts
+        .iter()
+        .filter_map(|r| r.get("undo_of").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .collect();
     let id_set: HashSet<&str> = memory_ids.iter().map(String::as_str).collect();
     let mut matching: Vec<&Value> = receipts
         .iter()
         .filter(|r| {
+            if r.get("undo_of")
+                .and_then(Value::as_str)
+                .is_some_and(|u| !u.is_empty())
+            {
+                return false;
+            }
+            if r.get("receipt_id")
+                .and_then(Value::as_str)
+                .is_some_and(|rid| undone_ids.contains(rid))
+            {
+                return false;
+            }
             r.get("memory_id")
                 .and_then(Value::as_str)
                 .is_some_and(|id| id_set.contains(id))
@@ -400,7 +417,17 @@ fn rsb_receipt_lines_from(
         let trig = r.get("trigger_id").and_then(Value::as_str).unwrap_or("?");
         let new_q = r.get("new_stability_q").and_then(Value::as_i64);
         let old_q = r.get("old_stability_q").and_then(Value::as_i64);
-        let dir = if new_q > old_q { "raise" } else { "lower" };
+        let dir = if let (Some(n), Some(o)) = (new_q, old_q) {
+            if n >= o { "raise" } else { "lower" }
+        } else {
+            let new_s = r.get("new_score").and_then(Value::as_f64);
+            let old_s = r.get("old_score").and_then(Value::as_f64);
+            if matches!((new_s, old_s), (Some(n), Some(o)) if n >= o) {
+                "raise"
+            } else {
+                "lower"
+            }
+        };
         let reason = compact_trim(r.get("reason").and_then(Value::as_str).unwrap_or(""), 120);
         lines.push(format!(
             "Vestige RSB: {dir} {mem_id} (via {trig}): {reason}"
@@ -556,7 +583,7 @@ mod tests {
         };
         let lines = proactive_handle_lines(&mut g, &inp, &storage);
         assert!(
-            lines.iter().any(|l| l.contains("(+1 more; recall(handle=")),
+            lines.iter().any(|l| l.contains("(+1 more; exhume(handle=")),
             "expected omitted rejected count, got {lines:?}"
         );
         Ok(())

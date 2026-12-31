@@ -88,7 +88,7 @@ async fn p1_shell_ast_and_reflex_gates_block_evasions_and_cve_2026_54555() {
         4,
         "tools/call",
         json!({
-            "name": "remember",
+            "name": "fossilize",
             "arguments": {
                 "content": "Baseline safety audit finding for guard() invariant.",
                 "node_type": "fact",
@@ -115,7 +115,7 @@ async fn p1_shell_ast_and_reflex_gates_block_evasions_and_cve_2026_54555() {
         Some(json!({
             "event": "PreToolUse",
             "session": "sess-cve",
-            "tool": "mcp__vestige__recall",
+            "tool": "mcp__vestige__exhume",
             "tool_input": { "id": "mem-0000000000001234" }
         })),
     )
@@ -139,7 +139,7 @@ async fn p1_shell_ast_and_reflex_gates_block_evasions_and_cve_2026_54555() {
         5,
         "tools/call",
         json!({
-            "name": "remember",
+            "name": "fossilize",
             "arguments": {
                 "content": "Guard invariant in src/guarded.rs:1-1 (`guard`) — never remove safety check.",
                 "node_type": "decision",
@@ -195,7 +195,7 @@ async fn p1_shell_ast_and_reflex_gates_block_evasions_and_cve_2026_54555() {
             "event": "PostToolUse",
             "session": "sess-fence",
             "cwd": repo_dir.to_str().unwrap(),
-            "tool": "mcp__vestige__causal_walk",
+            "tool": "mcp__vestige__retrotrace",
             "tool_input": { "action": "walk", "file": "src/guarded.rs" },
             "tool_response": { "causes": [] }
         })),
@@ -235,7 +235,7 @@ async fn p1_shell_ast_and_reflex_gates_block_evasions_and_cve_2026_54555() {
             "event": "PostToolUse",
             "session": "sess-fence",
             "cwd": repo_dir.to_str().unwrap(),
-            "tool": "mcp__vestige__causal_walk",
+            "tool": "mcp__vestige__retrotrace",
             "tool_input": { "action": "fence", "files": ["src/guarded.rs"] },
             "tool_response": { "fences": [] }
         })),

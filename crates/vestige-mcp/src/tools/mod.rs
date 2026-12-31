@@ -18,16 +18,16 @@ pub mod compact;
 mod code_context;
 pub mod codebase_unified;
 pub mod curate_unified;
+pub mod fossilize;
 pub mod intention_unified;
 pub mod memory_unified;
-pub mod remember_unified;
 pub mod search_unified;
 pub mod session_unified;
 
 // v2.2: Unified retrieval surface — folds search + deep_reference +
 // cross_reference + contradictions into one mode-dispatched tool.
 // mode=lookup (default) is a zero-overhead pass-through to search_unified.
-pub mod recall;
+pub mod exhume;
 pub mod receipt;
 pub mod smart_ingest;
 // #57: external-source connectors (GitHub Issues / Redmine retrieval layer).
@@ -113,11 +113,11 @@ pub mod blast_radius;
 // memories through explicit shared entities; separate from causal diagnosis.
 pub mod backfill;
 
-// Causal Walk — explicit start points (failing
+// Retrotrace — explicit start points (failing
 // test, stack frame, CI run, logged write, version range) walked through
 // exact mechanism edges to the change records behind a failure.
-pub mod causal_walk;
 pub(crate) mod lessons;
+pub mod retrotrace;
 
 // w3d: planted-cause self-calibration + decayed-lesson detection, both
 // built on the backfill surface above.

@@ -18,7 +18,7 @@ async fn cognitive_engine_and_subagent_passport_quarantine_hold_under_interleavi
         let cognitive = Arc::new(Mutex::new(CognitiveEngine::new()));
 
         let injected_id = extract_node_id(
-            &remember_unified::execute(
+            &fossilize::execute(
                 &session_a,
                 &cognitive,
                 Some(json!({
@@ -37,7 +37,7 @@ async fn cognitive_engine_and_subagent_passport_quarantine_hold_under_interleavi
         .expect("injected nodeId");
 
         let clean_mem_1 = extract_node_id(
-            &remember_unified::execute(
+            &fossilize::execute(
                 &session_a,
                 &cognitive,
                 Some(json!({
@@ -56,7 +56,7 @@ async fn cognitive_engine_and_subagent_passport_quarantine_hold_under_interleavi
         .expect("clean_mem_1 nodeId");
 
         let clean_mem_2 = extract_node_id(
-            &remember_unified::execute(
+            &fossilize::execute(
                 &session_a,
                 &cognitive,
                 Some(json!({
@@ -103,7 +103,7 @@ async fn cognitive_engine_and_subagent_passport_quarantine_hold_under_interleavi
                         vec![inj],
                         &json!({
                             "read_only": true,
-                            "allow_tools": ["recall", "read_file"],
+                            "allow_tools": ["exhume", "read_file"],
                             "allow_path_prefixes": ["crates/vestige-mcp/"],
                             "allow_namespace": "sess-a",
                             "ttl_secs": 300
@@ -124,7 +124,7 @@ async fn cognitive_engine_and_subagent_passport_quarantine_hold_under_interleavi
                     verify_subagent_tool(
                         sto.as_ref(),
                         &agent,
-                        "recall",
+                        "exhume",
                         Some("crates/vestige-mcp/src/lib.rs"),
                         Some("sess-a"),
                         false,
@@ -144,7 +144,7 @@ async fn cognitive_engine_and_subagent_passport_quarantine_hold_under_interleavi
                     if verify_subagent_tool(
                         sto.as_ref(),
                         &agent,
-                        "recall",
+                        "exhume",
                         Some("crates/other/secret.rs"),
                         Some("sess-a"),
                         false,
@@ -156,7 +156,7 @@ async fn cognitive_engine_and_subagent_passport_quarantine_hold_under_interleavi
                     if verify_subagent_tool(
                         sto.as_ref(),
                         &agent,
-                        "recall",
+                        "exhume",
                         Some("crates/vestige-mcp/src/lib.rs"),
                         Some("sess-b"),
                         false,
@@ -212,7 +212,7 @@ async fn cognitive_engine_and_subagent_passport_quarantine_hold_under_interleavi
                         &agent,
                         vec![inj],
                         &json!({
-                            "allow_tools": ["recall", "remember"],
+                            "allow_tools": ["exhume", "fossilize"],
                             "allow_namespace": "sess-a",
                             "ttl_secs": 300
                         }),
@@ -224,7 +224,7 @@ async fn cognitive_engine_and_subagent_passport_quarantine_hold_under_interleavi
                     verify_subagent_tool(
                         sto.as_ref(),
                         &agent,
-                        "remember",
+                        "fossilize",
                         None,
                         Some("sess-a"),
                         true,
@@ -326,7 +326,7 @@ async fn cognitive_engine_and_subagent_passport_quarantine_hold_under_interleavi
                         vec![inj.clone()],
                         &json!({
                             "read_only": true,
-                            "allow_tools": ["recall"],
+                            "allow_tools": ["exhume"],
                             "allow_namespace": "sess-a",
                             "ttl_secs": 300
                         }),
@@ -343,7 +343,7 @@ async fn cognitive_engine_and_subagent_passport_quarantine_hold_under_interleavi
                     verify_subagent_tool(
                         sto.as_ref(),
                         &agent,
-                        "recall",
+                        "exhume",
                         None,
                         Some("sess-a"),
                         false,

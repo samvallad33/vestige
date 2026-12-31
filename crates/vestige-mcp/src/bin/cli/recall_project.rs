@@ -12,7 +12,7 @@ pub(super) fn run_recall(
     let rt = tokio::runtime::Runtime::new()?;
     let recall_handle = |args: Value| -> anyhow::Result<Value> {
         let cognitive = Arc::new(tokio::sync::Mutex::new(CognitiveEngine::new()));
-        rt.block_on(vestige_mcp::tools::recall::execute(
+        rt.block_on(vestige_mcp::tools::exhume::execute(
             &storage,
             &cognitive,
             &vestige_core::OutputConfig::default(),

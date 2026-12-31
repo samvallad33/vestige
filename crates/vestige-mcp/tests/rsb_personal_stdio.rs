@@ -166,7 +166,7 @@ fn maya_birthday_recall_surfaces_reaction_with_receipt_and_person_isolation() {
     assert!(after > before && after <= before * 1.5 + 1e-8);
     assert_eq!(s.get(&other)["stability"].as_f64().unwrap(), other_before);
     // The agent resolves the birthday question's explicit subject to this handle.
-    let recalled = s.tool("recall", json!({"handle":"person:Maya"}));
+    let recalled = s.tool("exhume", json!({"handle":"person:Maya"}));
     assert_eq!(recalled["nodes"][0]["id"], reaction, "{recalled}");
     let receipts = s.tool("backfill", json!({"action":"receipts"}));
     let receipt = receipts["receipts"]
@@ -238,21 +238,21 @@ fn autofire_off_manual_dry_run_exact_undo_idempotency_and_reopen() {
     assert_eq!(s.get(&target)["stability"].as_f64().unwrap(), before);
     let frozen = snapshot(dir.path());
     let preview = s.tool(
-        "remember",
+        "fossilize",
         json!({"action":"backfill","params":{"trigger_id":trigger,"dry_run":true}}),
     );
     assert_eq!(preview["changed"], 0);
     assert_eq!(preview["would_change"], 1, "{preview}");
     assert_eq!(snapshot(dir.path()), frozen, "dry run wrote to the store");
     let applied = s.tool(
-        "remember",
+        "fossilize",
         json!({"action":"backfill","params":{"trigger_id":trigger,"manual":true}}),
     );
     assert_eq!(applied["changed"], 1, "{applied}");
     let receipt = applied["changes"][0].clone();
     assert_eq!(
         s.tool(
-            "remember",
+            "fossilize",
             json!({"action":"backfill","params":{"trigger_id":trigger,"manual":true}}),
         )["changed"],
         0
@@ -280,7 +280,7 @@ fn autofire_off_manual_dry_run_exact_undo_idempotency_and_reopen() {
     assert_eq!(reopened.get(&target)["stability"].as_f64().unwrap(), before);
     assert_eq!(
         reopened.tool(
-            "remember",
+            "fossilize",
             json!({"action":"backfill","params":{"trigger_id":trigger,"manual":true}}),
         )["changed"],
         0

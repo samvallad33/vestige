@@ -322,7 +322,7 @@ pub(crate) fn static_instructions_for_surface(surface: ToolSurface) -> String {
             "Vestige is the Causal Proof Engine and the operating system for AI agents: zero vectors, \
              zero RAG, no lookalike text. \
              Every retrieval MUST be composed into a recommendation, never summarized.\
-             \n\nCOMPOSITION MANDATE: When you receive memories from recall or ghostlink, your response MUST follow this shape. \
+             \n\nCOMPOSITION MANDATE: When you receive memories from exhume or ghostlink, your response MUST follow this shape. \
              (a) Composing: [memory IDs], followed by a brief composition rationale \
              about how the memories relate, NOT a restatement of their contents). \
              (b) Never-composed detected: list pairs curate(action='bridge') proves from recorded \
@@ -357,28 +357,28 @@ pub(crate) fn static_instructions_for_surface(surface: ToolSurface) -> String {
     } else {
         "Vestige is the Causal Proof Engine and the operating system for AI agents. Its kernel, \
          Strata, is an append-only, hash-chained, signed log: zero vectors, zero RAG, \
-         no lookalike text. Expose and call strictly the 3 agent tools: recall, causal_walk, and remember. \
+         no lookalike text. Expose and call strictly the 3 agent tools: exhume, retrotrace, and fossilize. \
          Compose retrievals into recommendations rather than listing their contents when the user is making a decision."
             .to_string()
     };
 
     if is_control_plane {
-        instructions.push_str("\nUse session for boot, intentions and status; remember for gated saves and inline salience receipts; recall(handle=...) for exact handles or ids (free-text search is not supported); causal_walk for recorded evidence; curate for memory changes; precedent for receipts and verification.");
+        instructions.push_str("\nUse session for boot, intentions and status; fossilize for gated saves and inline salience receipts; exhume(handle=...) for exact handles or ids (free-text search is not supported); retrotrace for recorded evidence; curate for memory changes; precedent for receipts and verification.");
     } else {
-        instructions.push_str("\nTOOLS: Use recall(handle=...) ONLY with an exact id or handle (e.g. recall(handle=\"mem-...\"), recall(handle=\"file:src/lib.rs\"), recall(handle=\"op-receipt-<digest>\")) — free-text search is not supported. Use remember(action=\"save\", ...) for gated saves, supersessions (supersedes=[...]), and closures (closes=[...]). Use causal_walk for recorded causal evidence and pre-edit guards.");
+        instructions.push_str("\nTOOLS: Use exhume(handle=...) with an exact id, handle, batch handles[], file path, tag_prefix, or recent=true. Use fossilize(action=\"save\", ...) for gated saves, supersessions (supersedes=[...]), and closures (closes=[...]). Use retrotrace for recorded causal evidence, forward blast radius, and pre-edit guards.");
     }
 
-    instructions.push_str("\nCAUSAL_WALK CONTRACT (ENFORCED — HARD-FAIL ON MISSING FIELDS): causal_walk follows lineage edges (derived_from, evidence_of, closes, corrects) freely to full depth, and at most ONE touched edge. On ANY codebase/decision/pattern save (or any save mentioning source files), remember(action=\"save\") REJECTS the write unless ALL FIVE are supplied: (1) repo_path pointing to an existing directory, (2) non-empty repo-relative files=[...] verified against repo_path, (3) exact path/to/file.ext:line frames inside content, (4) non-empty domain tags=[...], and (5) explicit typed links=[{\"kind\":\"derived_from\"|\"evidence_of\"|\"closes\"|\"supersedes\",\"to\":\"<id>\"}] OR an ingested HEAD commit receipt in Strata.");
+    instructions.push_str("\nRETROTRACE CONTRACT (ENFORCED — HARD-FAIL ON MISSING FIELDS): retrotrace follows lineage edges (derived_from, evidence_of, closes, corrects) freely to full depth, and at most ONE touched edge. On ANY codebase/decision/pattern save (or any save mentioning source files), fossilize(action=\"save\") REJECTS the write unless ALL FIVE are supplied: (1) repo_path pointing to an existing directory, (2) non-empty repo-relative files=[...] verified against repo_path, (3) exact path/to/file.ext:line frames inside content, (4) non-empty domain tags=[...], and (5) explicit typed links=[{\"kind\":\"derived_from\"|\"evidence_of\"|\"closes\"|\"supersedes\",\"to\":\"<id>\"}] OR an ingested HEAD commit receipt in Strata.");
 
-    instructions.push_str("\nRULE & LESSON SYNTAX (remember): Only the owner makes rules. A RULE: line you save is a proposal and is not enforced until the owner approves it. Wrap rejected values in backticks inside decision_why.rejected_alternatives so Vestige enforces them automatically.");
+    instructions.push_str("\nRULE & LESSON SYNTAX (fossilize): Only the owner makes rules. A RULE: line you save is a proposal and is not enforced until the owner approves it. Wrap rejected values in backticks inside decision_why.rejected_alternatives so Vestige enforces them automatically.");
 
     if is_control_plane {
-        instructions.push_str("\nPROVE & WALK: On failures, run causal_walk(action='walk', start_points=[version_range/stack_frame/failing_test]) before guessing (returns diverse_causes, interaction_pairs, zombie_oscillations, trust_audit, env_drift). BEFORE editing guarded lines, run causal_walk(action='fence', repoPath='<repo>', targets=['file:start-end']) for Chesterton's Fence + zombie patch-id checks. When an expected cause is missing, run causal_walk(action='why_not', from_handle=..., expected_id=...). To prove every hunk in a fix commit is Halpern-Pearl necessary and catch tautological tests, run causal_walk(action='ablate', repoPath='<repo>', commit='HEAD', oracle_cmd='<cmd>'). After green tests, call causal_walk(action='prove', commit='<sha>', repoPath='<repo>', out='notes'). Respect active Execution Leases (vestige lease / vestige steer) and never bypass Operator stops.");
+        instructions.push_str("\nPROVE & WALK: On failures, run retrotrace(action='walk', start_points=[version_range/stack_frame/failing_test]) or shorthand file/symbol/raw_trace before guessing (returns diverse_causes, interaction_pairs, zombie_oscillations, trust_audit, env_drift). Before editing shared files, run retrotrace(action='blast', file='...') or retrotrace(action='fence', repoPath='<repo>', targets=['file:start-end']). When an expected cause is missing, run retrotrace(action='why_not', from_handle=..., expected_id=...). To prove every hunk in a fix commit is Halpern-Pearl necessary and catch tautological tests, run retrotrace(action='ablate', repoPath='<repo>', commit='HEAD', oracle_cmd='<cmd>'). After green tests, call retrotrace(action='prove', commit='<sha>', repoPath='<repo>', out='notes'). Respect active Execution Leases (vestige lease / vestige steer) and never bypass Operator stops.");
         instructions.push_str("\nDiscover actions with session(action='status', view='tools'); pass tool='<name>' for its exact schema. Choose calls that serve the task; no tool-call quota is required.");
     } else {
-        instructions.push_str("\nPROVE & WALK: On failures, run causal_walk(action=\"walk\", from_handle=\"...\", start_points=[...]) before guessing. BEFORE editing guarded lines, run causal_walk(action=\"fence\", repoPath=\"<repo>\", targets=[\"file:start-end\"]) for Chesterton's Fence and zombie checks. After green tests, call causal_walk(action=\"prove\", commit=\"<sha>\", repoPath=\"<repo>\", out=\"notes\"). Choose calls that serve the task; no tool-call quota is required.");
+        instructions.push_str("\nPROVE & WALK: On failures, run retrotrace(action=\"walk\", file=\"...\", raw_trace=\"...\", from_handle=\"...\", start_points=[...]) before guessing. Before editing guarded lines, run retrotrace(action=\"blast\", file=\"...\") or retrotrace(action=\"fence\", repoPath=\"<repo>\", targets=[\"file:start-end\"]) for Chesterton's Fence and zombie checks. When an expected cause is missing, run retrotrace(action=\"why_not\", from_handle=\"...\", expected_id=\"...\"). After green tests, call retrotrace(action=\"prove\", commit=\"<sha>\", repoPath=\"<repo>\", out=\"notes\"). Choose calls that serve the task; no tool-call quota is required.");
     }
 
-    instructions.push_str("\nUse recall(handle=\"<memory-id>\") to read a memory. Native stability is a ranking signal, not proof of truth. Verify retrieved claims against current evidence.");
+    instructions.push_str("\nUse exhume(handle=\"<memory-id>\") to read a memory. Native stability is a ranking signal, not proof of truth. Verify retrieved claims against current evidence.");
     instructions
 }

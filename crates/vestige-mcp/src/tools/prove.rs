@@ -204,7 +204,7 @@ pub fn prove(storage: &Arc<Storage>, repo: &Path, rev: &str, out: Out) -> Result
         && non_green_claims == 0;
     if matches!(out, Out::File | Out::Notes | Out::Both) && !all_proven {
         return Err(format!(
-            "PROVE_SEAL_REFUSED: refusing to seal proof bundle for commit {commit} (tree {tree}) — witnesses={}, unverified={}, open_stops={open_stops_count}, non_green_claims={non_green_claims}. Run allowlisted witness tests green and close open Operator stops via remember(closes=[...]) before sealing.",
+            "PROVE_SEAL_REFUSED: refusing to seal proof bundle for commit {commit} (tree {tree}) — witnesses={}, unverified={}, open_stops={open_stops_count}, non_green_claims={non_green_claims}. Run allowlisted witness tests green and close open Operator stops via fossilize(closes=[...]) before sealing.",
             entries.len(),
             unverified.len()
         ));

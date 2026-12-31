@@ -107,7 +107,7 @@ impl ReceiptStore {
                 let cognitive = std::sync::Arc::new(tokio::sync::Mutex::new(
                     crate::cognitive::CognitiveEngine::new(),
                 ));
-                rt.block_on(crate::tools::remember_unified::execute_with_authority(
+                rt.block_on(crate::tools::fossilize::execute_with_authority(
                     storage,
                     &cognitive,
                     Some(args),
@@ -122,7 +122,7 @@ impl ReceiptStore {
             ReceiptStore::Owner(dir) => {
                 let args = serde_json::json!({"handle": tag, "detail_level": "brief", "limit": 20});
                 let mut out = Vec::new();
-                if let Ok(v) = crate::attach::call_tool_blocking(dir, "recall", args) {
+                if let Ok(v) = crate::attach::call_tool_blocking(dir, "exhume", args) {
                     collect_ids(&v, &mut out);
                 }
                 out

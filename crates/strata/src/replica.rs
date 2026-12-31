@@ -173,6 +173,14 @@ impl ReplicaLog {
         &self,
         trailer: &SegmentTrailer,
     ) -> Result<(), StrataError> {
+        self.append_trailer_wire_locked(trailer, None)
+    }
+
+    pub(super) fn append_trailer_wire_locked(
+        &self,
+        trailer: &SegmentTrailer,
+        legacy_wire: Option<&[u8]>,
+    ) -> Result<(), StrataError> {
         let (path, bytes) = self.active_unsealed()?;
         let header = parse_header(&bytes).ok_or_else(|| {
             StrataError::Corrupt("replica active segment header does not decode".into())
@@ -181,14 +189,25 @@ impl ReplicaLog {
         check_trailer(trailer, &state, &header, &self.verifying).map_err(|reason| {
             StrataError::Corrupt(format!("replica refused a trailer: {reason}"))
         })?;
-        let wire = borsh::to_vec(trailer).map_err(|err| {
-            StrataError::Corrupt(format!("replica trailer does not serialize: {err}"))
-        })?;
-        if wire.len() != TRAILER_WIRE_SIZE {
-            return Err(StrataError::Corrupt(
-                "replica trailer is not the fixed wire size".into(),
-            ));
-        }
+        let wire = if let Some(raw) = legacy_wire {
+            let legacy_len = TRAILER_WIRE_SIZE - crate::format::TRAILER_MAGIC.len();
+            if raw.len() != legacy_len {
+                return Err(StrataError::Corrupt(
+                    "replica legacy trailer is not the fixed 104-byte wire size".into(),
+                ));
+            }
+            raw.to_vec()
+        } else {
+            let serialized = borsh::to_vec(trailer).map_err(|err| {
+                StrataError::Corrupt(format!("replica trailer does not serialize: {err}"))
+            })?;
+            if serialized.len() != TRAILER_WIRE_SIZE {
+                return Err(StrataError::Corrupt(
+                    "replica trailer is not the fixed wire size".into(),
+                ));
+            }
+            serialized
+        };
         let before = bytes.len() as u64;
         if let Err(err) = extend_file(&path, before, &wire) {
             if let Err(rb_err) = truncate_to(&path, before) {

@@ -28,7 +28,7 @@ use vestige_core::codebase::{DECISION_WHY_HEADER, DecisionWhy, RejectedAlternati
 use vestige_core::projection::{ProjectionFormat, ProjectionOptions, project, splice};
 use vestige_core::{OutputConfig, Storage};
 use vestige_mcp::cognitive::CognitiveEngine;
-use vestige_mcp::tools::{causal_walk, curate_unified, recall, remember_unified};
+use vestige_mcp::tools::{curate_unified, exhume, fossilize, retrotrace};
 
 #[path = "metamorphic_retrieval_and_dag/dag_and_decision_why.rs"]
 mod dag_and_decision_why;
@@ -50,7 +50,7 @@ async fn save_fact(
     content: &str,
     tags: &[&str],
 ) -> Result<String, String> {
-    let payload = remember_unified::execute(
+    let payload = fossilize::execute(
         storage,
         cognitive,
         Some(json!({
@@ -73,7 +73,7 @@ async fn recall_handle(
     output_config: &OutputConfig,
     handle: &str,
 ) -> Result<Value, String> {
-    recall::execute(
+    exhume::execute(
         storage,
         cognitive,
         output_config,

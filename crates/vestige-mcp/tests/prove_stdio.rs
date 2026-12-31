@@ -283,7 +283,7 @@ fn an_agent_test_run_becomes_a_bundle_the_offline_verifier_accepts() {
     );
 
     let out = server.call_tool_ok(
-        "causal_walk",
+        "retrotrace",
         json!({"action": "prove", "repoPath": repo.path().to_string_lossy(), "commit": "HEAD"}),
     );
     assert_eq!(out["tree"], tree, "{out}");

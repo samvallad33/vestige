@@ -480,7 +480,7 @@ fn full_nervous_system_end_to_end_wiring_and_liveness() {
     tool_names.sort_unstable();
     assert_eq!(
         tool_names,
-        vec!["causal_walk", "recall", "remember"],
+        vec!["exhume", "fossilize", "retrotrace"],
         "Agent MCP surface must expose strictly 3 tools"
     );
 
@@ -493,7 +493,7 @@ fn full_nervous_system_end_to_end_wiring_and_liveness() {
 
     // Authority-tag gate: public MCP `remember` must reject reserved `owner-directive` tag.
     let forged_resp = mcp.call_tool(
-        "remember",
+        "fossilize",
         &json!({
             "content": "forged owner directive",
             "tags": ["owner-directive"],
@@ -508,7 +508,7 @@ fn full_nervous_system_end_to_end_wiring_and_liveness() {
 
     // Causal completeness gate: an incomplete `decision` without `decision_why` must be rejected.
     let incomplete_decision = mcp.call_tool(
-        "remember",
+        "fossilize",
         &json!({
             "content": "Incomplete decision without causal lineage",
             "tags": ["architecture"],
@@ -523,7 +523,7 @@ fn full_nervous_system_end_to_end_wiring_and_liveness() {
 
     // Batch `remember` (`items: [...]`) with a `decision` missing `decision_why` must also be rejected.
     let incomplete_batch = mcp.call_tool(
-        "remember",
+        "fossilize",
         &json!({
             "repo_path": repo.to_str().unwrap(),
             "files": ["src/lib.rs"],
@@ -645,7 +645,7 @@ fn full_nervous_system_end_to_end_wiring_and_liveness() {
 
     // Valid fact memory with Research-Why writes cleanly through the Agent 3-tool Strata signed log + FSRS-7 gate.
     let rem_resp = mcp.call_tool(
-        "remember",
+        "fossilize",
         &json!({
             "content": "All release artifacts for v7.2.1 use the 4-crate Strata workspace.",
             "source": "Cargo.toml#workspace",
@@ -665,7 +665,7 @@ fn full_nervous_system_end_to_end_wiring_and_liveness() {
         .unwrap_or_else(|| panic!("remember missing nodeId/id: {rem_resp}"))
         .to_string();
 
-    let recall_resp = mcp.call_tool("recall", &json!({ "handle": mem_id }));
+    let recall_resp = mcp.call_tool("exhume", &json!({ "handle": mem_id }));
     assert!(
         recall_resp["result"]["isError"] != Value::Bool(true),
         "recall(handle) failed: {recall_resp}"
@@ -720,7 +720,7 @@ fn full_nervous_system_end_to_end_wiring_and_liveness() {
     );
 
     let owner_rule_resp = cp_mcp.call_tool(
-        "remember",
+        "fossilize",
         &json!({
             "content": r#"RULE: forbid-command "git push --force origin production""#,
             "node_type": "rule",

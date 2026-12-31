@@ -183,7 +183,7 @@ pub(super) fn is_grounded_idk_report(msg: &str) -> bool {
         "ran ",
         "searched",
         "looked up",
-        "causal_walk",
+        "retrotrace",
         "recalled",
         "verified",
         "tried",
@@ -286,8 +286,8 @@ pub(super) fn prompt_requires_causal_walk(prompt: &str) -> bool {
     !norm.is_empty() && TRIGGERS.iter().any(|t| norm.contains(t))
 }
 
-pub(super) fn is_recall_or_walk(inp: &Input) -> bool {
-    matches!(tool_leaf(&inp.tool), "recall" | "causal_walk" | "prove")
+pub(super) fn is_exhume_or_retrotrace(inp: &Input) -> bool {
+    matches!(tool_leaf(&inp.tool), "exhume" | "retrotrace" | "prove")
 }
 
 pub(super) fn record_fenced_files(
