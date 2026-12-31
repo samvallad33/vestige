@@ -231,17 +231,35 @@ pub fn simulate_edit_blast_radius(
         }
     };
 
-    if crate::strata_memory::read_store(storage, |store| {
-        for rec in store.node_map().values() {
-            if rec.is_live() && rec.superseded_by.is_none() {
+    // O(k) indexed lookup via Strata tag_index instead of scanning all N nodes on every PreToolUse.
+    let strata_total_failures = crate::strata_memory::read_store(storage, |store| {
+        let mut candidate_ids: BTreeSet<String> = BTreeSet::new();
+        for id in store.live_node_ids_with_tag(&file_tag) {
+            candidate_ids.insert(id);
+        }
+        if !has_dir_sep && specific_leaf {
+            for id in store.live_node_ids_with_tag(&format!("file:{leaf}")) {
+                candidate_ids.insert(id);
+            }
+        }
+        for id in &candidate_ids {
+            if let Some(rec) = store.node_record(id)
+                && rec.is_live()
+                && rec.superseded_by.is_none()
+            {
                 eval_node(&rec.id, &rec.tags, &rec.node_type, &rec.content);
             }
         }
-    })
-    .is_none()
-    {
-        for node in &storage.get_all_nodes(i32::MAX, 0).unwrap_or_default() {
-            eval_node(&node.id, &node.tags, &node.node_type, &node.content);
+        u64::try_from(store.live_node_ids_with_tag("episode-failure").len()).unwrap_or(u64::MAX)
+    });
+    if let Some(total_failures) = strata_total_failures {
+        drop(eval_node);
+        nf = total_failures.saturating_sub(ef);
+    } else {
+        for id in storage.resolve_handle(&file_tag).ids {
+            if let Ok(Some(node)) = storage.get_node(&id) {
+                eval_node(&node.id, &node.tags, &node.node_type, &node.content);
+            }
         }
     }
 

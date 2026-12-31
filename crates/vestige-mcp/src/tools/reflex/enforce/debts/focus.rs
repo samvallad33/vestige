@@ -54,59 +54,51 @@ pub(super) fn evaluate_stop_closure_gates(
             ));
         }
     }
-    if !inp.no_enforce
-        && !edited.is_empty()
-        && let Ok(inv) =
-            crate::cognitive_kernel::build_focusing_inventory(storage.as_ref(), None, 5)
-        && let Some(queue) = inv
-            .pointer("/expSummary/deepeningQueue")
-            .and_then(Value::as_array)
-    {
-        let edited_set: HashSet<String> = edited.iter().cloned().collect();
+    if !inp.no_enforce && !edited.is_empty() {
+        // O(k) tag-index lookup over edited files only (never O(N log N) build_focusing_inventory on Stop).
+        let mut seen_ids: HashSet<String> = HashSet::new();
         let mut risk_handles: Vec<String> = Vec::new();
-        for item in queue {
-            if !item
-                .get("prematureClosureRisk")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let Some(handle) = item.get("handle").and_then(Value::as_str) else {
-                continue;
-            };
-            if let Ok(Some(node)) = storage.get_node(handle) {
-                let is_pre_turn_risk = (turn_started_ms == 0
-                    || node.created_at.timestamp_millis() < turn_started_ms)
-                    && node.tags.iter().any(|t| {
-                        (t.starts_with("fail-")
-                            && !matches!(
-                                t.as_str(),
-                                "fail-loud"
-                                    | "fail-closed"
-                                    | "fail-safe"
-                                    | "fail-fast"
-                                    | "fail-open"
-                            ))
-                            || matches!(
-                                t.as_str(),
-                                "failure"
-                                    | "error"
-                                    | "bug"
-                                    | "incident"
-                                    | "postmortem"
-                                    | "tangle"
-                                    | "regression"
-                                    | "focus-risk"
-                            )
-                    });
-                let touches_edited = node.tags.iter().any(|t| {
-                    t.strip_prefix("file:")
-                        .is_some_and(|p| edited_set.contains(p))
-                });
-                if is_pre_turn_risk && touches_edited && !held.iter().any(|h| h == handle) {
-                    risk_handles.push(handle.to_string());
+        for path in edited {
+            let file_tag = format!("file:{path}");
+            for handle in storage.resolve_handle(&file_tag).ids.into_iter().take(16) {
+                if !seen_ids.insert(handle.clone()) || held.iter().any(|h| h == &handle) {
+                    continue;
                 }
+                if let Ok(Some(node)) = storage.get_node(&handle) {
+                    let is_pre_turn_risk = (turn_started_ms == 0
+                        || node.created_at.timestamp_millis() < turn_started_ms)
+                        && node.tags.iter().any(|t| {
+                            (t.starts_with("fail-")
+                                && !matches!(
+                                    t.as_str(),
+                                    "fail-loud"
+                                        | "fail-closed"
+                                        | "fail-safe"
+                                        | "fail-fast"
+                                        | "fail-open"
+                                ))
+                                || matches!(
+                                    t.as_str(),
+                                    "failure"
+                                        | "error"
+                                        | "bug"
+                                        | "incident"
+                                        | "postmortem"
+                                        | "tangle"
+                                        | "regression"
+                                        | "focus-risk"
+                                )
+                        });
+                    if is_pre_turn_risk {
+                        risk_handles.push(handle);
+                        if risk_handles.len() >= 5 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if risk_handles.len() >= 5 {
+                break;
             }
         }
         if !risk_handles.is_empty() {

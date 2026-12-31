@@ -702,6 +702,27 @@ impl MemoryStoreSend for StrataMemory {
             return unknown();
         }
         let store = self.lock();
+        // O(1) fast-path: known tag prefixes go straight to tag_index without BTreeMap prefix scan.
+        if query.starts_with("file:")
+            || query.starts_with("symbol:")
+            || query.starts_with("commit:")
+            || query.starts_with("scope:")
+            || query.starts_with("has:")
+            || query.starts_with("conflict:")
+            || query.starts_with("closes:")
+        {
+            let tagged = store.live_node_ids_with_tag(query);
+            if !tagged.is_empty() {
+                return HandleResolution {
+                    kind: HandleKind::Tag,
+                    ids: tagged,
+                    exact: true,
+                    candidates: Vec::new(),
+                    handle_required: None,
+                };
+            }
+            return unknown();
+        }
         if let Some(record) = store.node_record(query)
             && retrievable(record)
         {
@@ -786,7 +807,7 @@ impl MemoryStoreSend for StrataMemory {
     }
 
     fn get_last_consolidation(&self) -> Result<Option<DateTime<Utc>>, StorageError> {
-        Ok(None)
+        Ok(self.maintenance_stamp("consolidation"))
     }
 
     fn run_consolidation(&self) -> Result<ConsolidationResult, StorageError> {
@@ -812,6 +833,9 @@ impl MemoryStoreSend for StrataMemory {
         }
         let receipts_after =
             i64::try_from(self.lock().backfill_receipts().len()).unwrap_or(i64::MAX);
+        if let Err(err) = self.record_maintenance_stamp("consolidation", Utc::now()) {
+            tracing::warn!(error = %err, "failed recording consolidation maintenance stamp");
+        }
         Ok(ConsolidationResult {
             nodes_processed,
             activations_computed: receipts_after.saturating_sub(receipts_before),

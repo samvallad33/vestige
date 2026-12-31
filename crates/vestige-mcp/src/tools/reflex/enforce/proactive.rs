@@ -6,7 +6,7 @@
 
 use super::*;
 
-const MAX_PROACTIVE_LINES: usize = 3;
+const MAX_PROACTIVE_LINES: usize = 6;
 const MAX_REJECTED_SHOWN: usize = 3;
 const MAX_INVARIANT_CHARS: usize = 220;
 const MAX_REJECTED_CHARS: usize = 140;
@@ -93,6 +93,14 @@ fn classify_node(
         if !rejected_alternatives.is_empty() {
             let _ = write!(summary, " Rejected: {}.", rejected_alternatives.join("; ")); // SILENT-OK: fmt::Write for String is infallible
         }
+        let omitted = dw
+            .rejected_alternatives
+            .len()
+            .saturating_sub(rejected_alternatives.len());
+        if omitted > 0 {
+            let _ = // SILENT-OK: fmt::Write for String is infallible
+                write!(summary, " (+{omitted} more; recall(handle=\"{display_handle}\"))");
+        }
         return Some((
             1,
             ProactiveInjection {
@@ -128,14 +136,28 @@ fn classify_node(
                 },
             ));
         }
+        if direct_handle {
+            let snippet = compact_trim(&node.content, MAX_SNIPPET_CHARS);
+            let summary = format!(
+                "Vestige Reflex: [{display_handle}] ({}) Faded failure (>14d): {snippet}",
+                node.id
+            );
+            return Some((
+                2,
+                ProactiveInjection {
+                    handle: display_handle.to_string(),
+                    memory_id: node.id.clone(),
+                    kind: "faded_failure".to_string(),
+                    invariant: String::new(),
+                    rejected_alternatives: Vec::new(),
+                    summary,
+                },
+            ));
+        }
         return None;
     }
 
-    let is_standing_authority = node.node_type == "rule"
-        || node
-            .tags
-            .iter()
-            .any(|t| matches!(t.as_str(), "owner-directive" | "pinned"));
+    let is_standing_authority = node.node_type == "rule";
     let is_lesson = node
         .tags
         .iter()
@@ -149,7 +171,7 @@ fn classify_node(
         } else {
             "lesson"
         };
-        let prio = if is_standing_authority { 0 } else { 2 };
+        let prio = 2;
         let summary = format!("Vestige Reflex: [{display_handle}] ({}) {snippet}", node.id);
         return Some((
             prio,
@@ -280,106 +302,21 @@ pub(super) fn proactive_handle_lines(
         }
     }
 
-    // Standing owner/hardware constraints: fire even when the prompt names no `file:` handle,
-    // scoped to the active git root while preserving global directives without a `git-root:` tag.
-    let active_git_root = find_git_root_for(&inp.cwd);
-    let retired = match storage.superseded_node_ids() {
-        Ok(set) => set,
-        Err(err) => {
-            tracing::warn!(error = %err, "proactive standing lookup failed loading superseded ids");
-            HashSet::new()
-        }
-    };
-    for standing_tag in ["owner-directive", "pinned"] {
-        for id in storage.resolve_handle(standing_tag).ids {
-            if retired.contains(&id) || held.contains(&id) || !seen_ids.insert(id.clone()) {
-                continue;
-            }
-            let Ok(Some(node)) = storage.get_node(&id) else {
-                continue;
-            };
-            if node.suppression_count > 0 || !node.is_currently_valid() {
-                continue;
-            }
-            if let Some(ref root) = active_git_root {
-                let mut has_git_root_tag = false;
-                let mut matches_root = false;
-                for tag in &node.tags {
-                    if let Some(tr) = tag.strip_prefix("git-root:") {
-                        has_git_root_tag = true;
-                        let norm_tr = tr.replace('\\', "/");
-                        if norm_tr
-                            .trim_end_matches('/')
-                            .eq_ignore_ascii_case(root.trim_end_matches('/'))
-                        {
-                            matches_root = true;
-                            break;
-                        }
-                    }
-                }
-                if has_git_root_tag && !matches_root {
-                    continue;
-                }
-            }
-            if let Some(entry) = classify_node(&node, standing_tag, false, now_ts) {
-                candidates.push(entry);
-            }
-        }
-    }
-
-    // Proactive RSB surface: inject top RSB-boosted causes even without a `file:` handle.
-    let mut rsb_receipts = match storage.salience_receipts() {
-        Ok(v) => v,
-        Err(err) => {
-            tracing::warn!(error = %err, "proactive RSB lookup failed loading salience receipts");
-            Vec::new()
-        }
-    };
-    rsb_receipts.sort_by_key(|r| {
-        std::cmp::Reverse(r.get("timestamp_ms").and_then(Value::as_i64).unwrap_or(0))
-    });
-    for r in &rsb_receipts {
-        let (Some(new_q), Some(old_q)) = (
-            r.get("new_stability_q").and_then(Value::as_i64),
-            r.get("old_stability_q").and_then(Value::as_i64),
-        ) else {
-            continue;
-        };
-        if new_q <= old_q {
-            continue;
-        }
-        let Some(id) = r.get("memory_id").and_then(Value::as_str) else {
-            continue;
-        };
-        if retired.contains(id) || held.contains(id) || !seen_ids.insert(id.to_string()) {
-            continue;
-        }
-        let Ok(Some(node)) = storage.get_node(id) else {
-            continue;
-        };
-        if node.suppression_count > 0 || !node.is_currently_valid() {
-            continue;
-        }
-        let snippet = compact_trim(&node.content, MAX_SNIPPET_CHARS);
-        let reason = compact_trim(r.get("reason").and_then(Value::as_str).unwrap_or(""), 120);
-        candidates.push((
-            0,
-            ProactiveInjection {
-                handle: "rsb-cause".to_string(),
-                memory_id: node.id.clone(),
-                kind: "rsb_boosted".to_string(),
-                invariant: snippet.clone(),
-                rejected_alternatives: Vec::new(),
-                summary: format!(
-                    "Vestige Reflex [RSB] ({}): {snippet} (boosted: {reason})",
-                    node.id
-                ),
-            },
-        ));
-    }
-
     candidates.sort_by_key(|(prio, _)| *prio);
-    candidates.truncate(MAX_PROACTIVE_LINES);
+    if candidates.len() > MAX_PROACTIVE_LINES {
+        let mut kept = Vec::with_capacity(MAX_PROACTIVE_LINES);
+        let mut rest = Vec::new();
+        for item in candidates {
+            if item.0 <= 1 && kept.len() < MAX_PROACTIVE_LINES {
+                kept.push(item);
+            } else {
+                rest.push(item);
+            }
+        }
+        let slots = MAX_PROACTIVE_LINES.saturating_sub(kept.len());
+        kept.extend(rest.into_iter().take(slots));
+        candidates = kept;
+    }
     if candidates.is_empty() {
         return Vec::new();
     }
@@ -400,6 +337,13 @@ pub(super) fn proactive_handle_lines(
         records.push(rec);
     }
     s.ledger.last_proactive_injections.extend(records);
+    let rsb_receipts = match storage.salience_receipts() {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(error = %err, "proactive RSB lookup failed loading salience receipts");
+            Vec::new()
+        }
+    };
     lines.extend(rsb_receipt_lines_from(&rsb_receipts, &matched_ids, 2));
     lines
 }
@@ -576,6 +520,44 @@ mod tests {
         assert_eq!(
             saved.get(1).map(|s| s.kind.as_str()),
             Some("recent_failure")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn faded_failure_and_omitted_rejected_alternatives_surface_on_direct_handle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_td, mut g, storage) = mk_store()?;
+        let dw_node = storage.ingest(vestige_core::IngestInput {
+            node_type: "decision".into(),
+            content: "Guard retries.\n\n[DECISION-WHY]\nRoot Cause: flake.\nInvariant: Cap retries at 2.\nRejected Alternatives:\n- `opt1` => REJECTED: slow.\n- `opt2` => REJECTED: racy.\n- `opt3` => REJECTED: leaks.\n- `opt4` => REJECTED: breaks windows.\nVerification: cargo test.".into(),
+            tags: vec!["file:crates/foo/bar.rs".into(), "has:decision-why".into()],
+            ..vestige_core::IngestInput::default()
+        })?;
+        let mut old_fail = storage.ingest(vestige_core::IngestInput {
+            node_type: "event".into(),
+            content: "TOOL FAILURE: old linker error on windows".into(),
+            tags: vec!["reflex-failure".into()],
+            ..vestige_core::IngestInput::default()
+        })?;
+        old_fail.created_at = Utc::now() - chrono::Duration::days(30);
+        let faded = classify_node(&old_fail, &old_fail.id, true, Utc::now().timestamp())
+            .ok_or("expected faded_failure on direct handle")?;
+        assert_eq!(faded.0, 2);
+        assert_eq!(faded.1.kind, "faded_failure");
+        assert!(faded.1.summary.contains("Faded failure (>14d)"));
+
+        let inp = Input {
+            event: "UserPromptSubmit".into(),
+            session: "s-omitted".into(),
+            prompt: format!("Inspect {} and crates/foo/bar.rs", dw_node.id),
+            cwd: r"C:\repo".into(),
+            ..Input::default()
+        };
+        let lines = proactive_handle_lines(&mut g, &inp, &storage);
+        assert!(
+            lines.iter().any(|l| l.contains("(+1 more; recall(handle=")),
+            "expected omitted rejected count, got {lines:?}"
         );
         Ok(())
     }

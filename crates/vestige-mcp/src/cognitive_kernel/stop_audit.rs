@@ -67,15 +67,7 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
     let mut overruled = retired;
     overruled.extend(labile_memory_ids(storage));
 
-    let prompt_terms = crate::circuit_index::tokenize_query_terms(last_prompt);
-    let premises_covered = !held_ids.is_empty()
-        && !prompt_terms.is_empty()
-        && held_ids.iter().any(|id| {
-            storage.get_node(id).ok().flatten().is_some_and(|n| {
-                let low = n.content.to_ascii_lowercase();
-                prompt_terms.iter().any(|t| low.contains(t))
-            })
-        });
+    let _ = (last_prompt, held_ids); // SILENT-OK: intentionally unused parameters after removing O(H) scan
 
     let contains_token_bounded = |haystack: &str, needle: &str| -> bool {
         if needle.is_empty() {
@@ -97,7 +89,6 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
         false
     };
 
-    let _ = premises_covered;
     match verify_post_generation(draft_answer, false, &overruled) {
         ReflexPostVerdict::Valid | ReflexPostVerdict::FalseAbstentionRejected => {}
         ReflexPostVerdict::OverruledCitationRejected(id) => {

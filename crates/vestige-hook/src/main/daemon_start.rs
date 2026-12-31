@@ -155,6 +155,13 @@ pub(super) fn exit_fail_closed(rt_lower: &str, is_stop: bool, msg: &str) -> ! {
     std::process::exit(2);
 }
 
+pub(super) fn resolve_watchdog_timeout_ms(raw: Option<&str>) -> u64 {
+    match raw.map(str::trim).map(str::parse::<u64>) {
+        Some(Ok(v)) if v > 0 => v.clamp(1_000, vestige_hook::HOOK_WATCHDOG_MS),
+        _ => vestige_hook::HOOK_WATCHDOG_MS,
+    }
+}
+
 pub(super) fn arm_hook_watchdog() {
     let argv: Vec<String> = std::env::args().map(|a| a.to_ascii_lowercase()).collect();
     let mut rt_lower = String::new();
@@ -190,18 +197,24 @@ pub(super) fn arm_hook_watchdog() {
         }
     }
     let is_stop = event_lower.ends_with("stop");
-    let ms = std::env::var("VESTIGE_HOOK_TIMEOUT_MS")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(vestige_hook::HOOK_WATCHDOG_MS)
-        .min(vestige_hook::HOOK_WATCHDOG_MS);
+    let raw_timeout = match std::env::var("VESTIGE_HOOK_TIMEOUT_MS") {
+        Ok(v) => Some(v),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(err) => {
+            eprintln!("vestige-hook: invalid VESTIGE_HOOK_TIMEOUT_MS ({err}); using default");
+            None
+        }
+    };
+    let ms = resolve_watchdog_timeout_ms(raw_timeout.as_deref());
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(ms));
-        if !is_stop {
-            emit_dispatch_allow(&rt_lower, None);
-        }
-        std::process::exit(0);
+        exit_fail_closed(
+            &rt_lower,
+            is_stop,
+            &format!(
+                "Vestige gate (OP-HOOK-TIMEOUT): vestige-hook watchdog timeout after {ms}ms blocked fail-closed."
+            ),
+        );
     });
 }
 

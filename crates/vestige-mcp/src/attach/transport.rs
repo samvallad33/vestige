@@ -97,11 +97,15 @@ impl Listener {
             }
             #[cfg(windows)]
             Self::Pipe { name, server } => {
-                server.connect().await?;
+                let connect_res = server.connect().await;
                 let next = tokio::net::windows::named_pipe::ServerOptions::new()
                     .reject_remote_clients(true)
                     .create(&*name)?;
                 let connected = std::mem::replace(server, next);
+                if let Err(err) = connect_res {
+                    debug!("named pipe client disconnected before accept completed: {err}");
+                    return Ok(None);
+                }
                 let (read, write) = tokio::io::split(connected);
                 Ok(Some((Box::new(read), Box::new(write))))
             }

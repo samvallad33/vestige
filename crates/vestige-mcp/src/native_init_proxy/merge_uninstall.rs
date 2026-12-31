@@ -126,7 +126,16 @@ pub(super) fn merge_hooks_into_json(
                 // Events where a failed hook can still stop the action. Stop
                 // events are left out: blocking there keeps the agent running.
                 let can_block = is_pre || matches!(ev, "UserPromptSubmit" | "PreCompact");
-                if rt.id == "codex" {
+                if rt.id == "codex"
+                    && matches!(
+                        ev,
+                        "SessionStart"
+                            | "SubagentStart"
+                            | "UserPromptSubmit"
+                            | "PreToolUse"
+                            | "PostToolUse"
+                    )
+                {
                     handler.insert("additionalContextLimit".into(), json!(0));
                 }
                 if can_block && !is_ms && rt.id != "codex" {

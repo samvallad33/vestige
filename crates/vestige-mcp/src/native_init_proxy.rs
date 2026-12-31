@@ -129,10 +129,12 @@ const HOOK_HOST_TIMEOUT_MS: u64 = HOOK_HOST_TIMEOUT_SECS * 1000;
 
 const CLINE_EVENTS: &[&str] = &[
     "TaskStart",
+    "TaskResume",
     "UserPromptSubmit",
     "PreToolUse",
     "PostToolUse",
     "PreCompact",
+    "TaskCancel",
     "TaskComplete",
 ];
 

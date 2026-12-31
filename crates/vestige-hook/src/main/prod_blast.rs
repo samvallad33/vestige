@@ -145,6 +145,31 @@ fn is_prod_env_value(raw: &str) -> bool {
     })
 }
 
+fn looks_like_sql_statement(low: &str) -> bool {
+    let trimmed = low.trim_start();
+    [
+        "select ",
+        "delete ",
+        "update ",
+        "insert ",
+        "drop ",
+        "truncate ",
+        "alter ",
+        "create ",
+        "replace ",
+        "merge ",
+        "begin",
+        "commit",
+        "pragma ",
+    ]
+    .iter()
+    .any(|kw| trimmed.starts_with(kw))
+        || trimmed.contains(" where ")
+        || trimmed.contains(" from ")
+        || trimmed.contains("--")
+        || trimmed.contains("/*")
+}
+
 fn is_local_or_memory_sql_target(seg: &ParsedSeg) -> bool {
     let mut skip_next = false;
     let mut target_parts = Vec::new();
@@ -159,6 +184,9 @@ fn is_local_or_memory_sql_target(seg: &ParsedSeg) -> bool {
             continue;
         }
         if low.starts_with("--command=") || low.starts_with("--execute=") {
+            continue;
+        }
+        if looks_like_sql_statement(&low) {
             continue;
         }
         target_parts.push(low);

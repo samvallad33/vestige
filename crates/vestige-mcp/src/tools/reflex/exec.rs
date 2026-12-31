@@ -243,10 +243,11 @@ pub async fn execute_with(
         } else {
             enforce::observe(&mut g, &inp, storage, &probes)
         };
-        let lead: Vec<String> = ghost
+        let lead: Vec<String> = paired
+            .tell
             .into_iter()
+            .chain(ghost)
             .chain(restored)
-            .chain(paired.tell)
             .chain(witnessed.tell)
             .chain(lead_extra)
             .collect();
@@ -316,16 +317,7 @@ pub async fn execute_with(
             .any(|w| w.get("new").and_then(Value::as_bool) == Some(true))
             || matches!(
                 inp.event.as_str(),
-                "Stop"
-                    | "SubagentStop"
-                    | "PreCompact"
-                    | "PostCompact"
-                    | "SessionStart"
-                    | "SessionEnd"
-                    | "PostToolUse"
-                    | "PostToolUseFailure"
-                    | "UserPromptSubmit"
-                    | "PostToolBatch"
+                "Stop" | "SubagentStop" | "PreCompact" | "PostCompact" | "SessionEnd"
             );
         g.dirty = g.dirty || !wrote.is_empty() || overdue.is_some();
         let persist_snap = g.take_persist_snapshot(force || overdue.is_some());

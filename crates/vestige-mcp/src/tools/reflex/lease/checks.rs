@@ -185,11 +185,27 @@ pub(super) fn check_fail_loop(
     })
 }
 
+const DEFAULT_MAX_IDENTICAL_FAILURES: u32 = 5;
+
 pub fn check_pre_tool(ctx: &PreToolCheck<'_>) -> LeaseVerdict {
     let now = Utc::now().timestamp();
     let lease = match evaluate_common_gates(ctx.data_dir, ctx.session, now) {
         Ok(Some(l)) => l,
-        Ok(None) => return LeaseVerdict::default(),
+        Ok(None) => {
+            if ctx.consecutive_same_fail >= DEFAULT_MAX_IDENTICAL_FAILURES
+                && !ctx.last_fail_key.is_empty()
+                && ctx.last_fail_key == ctx.current_fail_key
+            {
+                return LeaseVerdict::deny(
+                    format!(
+                        "Vestige Execution Lease [CIRCUIT-BREAKER default]: `{}` failed {} consecutive times without an intervening edit; halting spin loop.",
+                        ctx.last_fail_key, ctx.consecutive_same_fail
+                    ),
+                    true,
+                );
+            }
+            return LeaseVerdict::default();
+        }
         Err(v) => return v,
     };
     if let Some(v) = check_turn_budget(

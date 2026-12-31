@@ -41,7 +41,7 @@ fn spawn_consolidation_loop(storage: Arc<vestige_core::Storage>) {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(6);
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_secs(90)).await;
 
         loop {
             let should_run = match storage.get_last_consolidation() {
@@ -69,8 +69,9 @@ fn spawn_consolidation_loop(storage: Arc<vestige_core::Storage>) {
             };
 
             if should_run {
-                match storage.run_consolidation() {
-                    Ok(result) => info!(
+                let s_consol = Arc::clone(&storage);
+                match tokio::task::spawn_blocking(move || s_consol.run_consolidation()).await {
+                    Ok(Ok(result)) => info!(
                         nodes_processed = result.nodes_processed,
                         decay_applied = result.decay_applied,
                         embeddings_generated = result.embeddings_generated,
@@ -79,17 +80,20 @@ fn spawn_consolidation_loop(storage: Arc<vestige_core::Storage>) {
                         duration_ms = result.duration_ms,
                         "Periodic auto-consolidation complete"
                     ),
-                    Err(e) => warn!("Periodic auto-consolidation failed: {e}"),
+                    Ok(Err(e)) => warn!("Periodic auto-consolidation failed: {e}"),
+                    Err(e) => warn!("Periodic auto-consolidation join error: {e}"),
                 }
 
-                match storage.run_rac1_cascade_sweep() {
-                    Ok((seeds, affected)) if seeds > 0 || affected > 0 => info!(
+                let s_rac1 = Arc::clone(&storage);
+                match tokio::task::spawn_blocking(move || s_rac1.run_rac1_cascade_sweep()).await {
+                    Ok(Ok((seeds, affected))) if seeds > 0 || affected > 0 => info!(
                         suppressed_seeds = seeds,
                         neighbors_affected = affected,
                         "Rac1 cascade sweep complete"
                     ),
-                    Ok(_) => {}
-                    Err(e) => warn!("Rac1 cascade sweep failed: {e}"),
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => warn!("Rac1 cascade sweep failed: {e}"),
+                    Err(e) => warn!("Rac1 cascade sweep join error: {e}"),
                 }
             }
 

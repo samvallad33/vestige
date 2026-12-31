@@ -1,8 +1,8 @@
 use super::{
-    BTreeMap, BTreeSet, HashMap, HashSet, InducedLawProposal, Path, SecretPolicy, Storage, Utc,
-    collect_active_conflict_holds, evaluate_titration_threshold, galois_attribute_closure,
-    has_episode_failure_tag, make_edge, ochiai_failure_spectrum, simulate_edit_blast_radius,
-    with_kernel,
+    BTreeMap, BTreeSet, BlastRadiusReport, HashMap, HashSet, InducedLawProposal, Path,
+    SecretPolicy, Storage, Utc, collect_active_conflict_holds, evaluate_titration_threshold,
+    galois_attribute_closure, has_episode_failure_tag, make_edge, ochiai_failure_spectrum,
+    simulate_edit_blast_radius, with_kernel,
 };
 
 /// Sleep Compiler — Galois Lattice FCA + Ochiai Failure Spectrum + Titration (`k >= 3`).
@@ -220,11 +220,23 @@ pub fn evaluate_danger_costimulation(
     cwd: Option<&Path>,
     has_open_danger_signal: bool,
 ) -> Option<String> {
-    use vestige_core::cognitive::v11_activity::{DangerCoStimulator, DangerSignals};
     if !has_open_danger_signal {
         return None;
     }
     let blast = simulate_edit_blast_radius(storage, target_file, cwd);
+    evaluate_danger_costimulation_with_blast(storage, target_file, &blast, has_open_danger_signal)
+}
+
+pub fn evaluate_danger_costimulation_with_blast(
+    storage: &Storage,
+    target_file: &str,
+    blast: &BlastRadiusReport,
+    has_open_danger_signal: bool,
+) -> Option<String> {
+    use vestige_core::cognitive::v11_activity::{DangerCoStimulator, DangerSignals};
+    if !has_open_danger_signal {
+        return None;
+    }
     let retired: BTreeSet<String> = match storage.superseded_node_ids() {
         Ok(ids) => ids.into_iter().collect(),
         Err(err) => {

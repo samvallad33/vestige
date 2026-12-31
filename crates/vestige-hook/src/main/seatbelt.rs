@@ -85,15 +85,21 @@ pub(super) fn is_default_seatbelt_rule(rule_id: &str) -> bool {
             | "OP-PATH-HIJACK"
             | "OP-GHOST-SYMLINK"
             | "OP-WORKSPACE-BOUNDARY"
+            | "OP-HARNESS-TAMPER"
             // Explicit user policy
             | "OP-RULES-CORRUPT"
             | "OP-PASSPORT"
             | "OP-NO-PYTHON"
             | "MEM-RULE"
+            | "OP-CMD-RULE"
+            | "OP-CMD-MEMORY"
             | "OP-REJECTED-ALT"
             | "OP-CAUSAL-FIRST"
             | "OP-WALK-REQUIRED"
+            | "OP-LIFECYCLE-HOOK"
             | "OP-RESEARCH-REQUIRED"
+            | "OP-AMNESIA-LOCK"
+            | "OP-PARSE-FAIL"
     )
 }
 

@@ -68,6 +68,8 @@ mod prompt_memory;
 mod protected_paths;
 #[path = "main/ps_inert.rs"]
 mod ps_inert;
+#[path = "main/read_ctx.rs"]
+mod read_ctx;
 #[path = "main/readonly.rs"]
 mod readonly;
 #[path = "main/readonly_inline.rs"]
@@ -162,6 +164,7 @@ use protected_paths::{
     looks_like_secret_dotfile_glob,
 };
 use ps_inert::ps_inert_values;
+use read_ctx::{drain_pending_read_ctx, offline_read_receipts_for_paths, queue_pending_read_ctx};
 use readonly::{
     extract_search_tool_file_operands, is_rg_pre_flag, is_strictly_readonly_shell_in_cwd,
     strip_shell_comment_for_dialect,
@@ -1632,22 +1635,47 @@ fn run_dispatch_cmd(args: &[String]) {
             .or_else(|| parsed.pointer("/preInvocation/invocationNum"))
             .or_else(|| parsed.pointer("/preInvocation/invocation_num"))
             .and_then(Value::as_u64);
-        // Antigravity fires PreInvocation before every model call; only turn entry (0) resets stop_blocks and injects turn context.
-        if ev_lower == "preinvocation" && invocation_num.is_some_and(|n| n > 0) {
-            return;
+        let initial_num_steps = parsed
+            .get("initialNumSteps")
+            .or_else(|| parsed.get("initial_num_steps"))
+            .or_else(|| parsed.pointer("/preInvocation/initialNumSteps"))
+            .or_else(|| parsed.pointer("/preInvocation/initial_num_steps"))
+            .and_then(Value::as_u64);
+        let agy_compacted = ev_lower == "preinvocation"
+            && initial_num_steps
+                .is_some_and(|n| read_ctx::detect_agy_compaction_reset(&data_dir, &session_id, n));
+        let is_mid_turn_preinvocation =
+            ev_lower == "preinvocation" && invocation_num.is_some_and(|n| n > 0);
+        // Only turn entry (0) resets stop_blocks and injects full offline rules fallback.
+        if !is_mid_turn_preinvocation {
+            reset_stop_rule_blocks(&data_dir, &session_id);
         }
-        reset_stop_rule_blocks(&data_dir, &session_id);
         let prompt = extract_prompt_text(&parsed);
         if with_reflex {
             let mut ctx_parts: Vec<String> = Vec::new();
             let mut sys_msgs: Vec<String> = Vec::new();
             let mut daemon_answered = false;
+            if agy_compacted {
+                ctx_parts.push(
+                    "Vestige Reflex [COMPACT-DETECT]: Antigravity trajectory reset detected; OP-AMNESIA-LOCK armed. Call recall or causal_walk once to re-ground active constraints before reading or editing files."
+                        .to_string(),
+                );
+            }
+            if (is_mid_turn_preinvocation || matches!(rt_lower.as_str(), "gemini" | "gemini-cli"))
+                && let Some(queued_read) = drain_pending_read_ctx(&data_dir, &session_id)
+            {
+                ctx_parts.push(queued_read);
+            }
             let has_extra_stores = match resolve_extra_rule_dirs(&data_dir) {
                 Ok(dirs) => !dirs.is_empty(),
                 Err(broken) => !broken.dirs.is_empty(),
             };
+            let prompt_started = Instant::now();
+            let prompt_budget_ms: u64 = if rt_lower == "cursor" { 4_000 } else { 9_500 };
+            let shared_deadline = prompt_started + Duration::from_millis(prompt_budget_ms);
             let has_store_to_query = data_dir.join("log").is_dir() || has_extra_stores;
-            if !session_id.is_empty()
+            if !is_mid_turn_preinvocation
+                && !session_id.is_empty()
                 && has_store_to_query
                 && !data_dir.join(".serve.endpoint").is_file()
                 && let Err(err) = try_autostart_daemon(&data_dir)
@@ -1655,7 +1683,6 @@ fn run_dispatch_cmd(args: &[String]) {
                 eprintln!("vestige-hook: daemon autostart failed on UserPromptSubmit: {err}");
             }
             if !session_id.is_empty() && data_dir.join(".serve.endpoint").is_file() {
-                let shared_deadline = Instant::now() + Duration::from_millis(8_000);
                 let remaining_ms = || -> u64 {
                     u64::try_from(
                         shared_deadline
@@ -1663,16 +1690,81 @@ fn run_dispatch_cmd(args: &[String]) {
                             .as_millis(),
                     )
                     .unwrap_or(0)
-                    .min(8_000)
+                    .min(prompt_budget_ms)
+                };
+                if agy_compacted {
+                    let rem_pre = remaining_ms().min(1_500);
+                    if rem_pre > 0 {
+                        let pre_compact = json!({
+                            "event": "PreCompact",
+                            "session": session_id,
+                            "trigger": "antigravity_step_drop",
+                            "cwd": cwd,
+                            "host": runtime,
+                            "agent": req.agent_id.as_deref().unwrap_or(""),
+                        });
+                        match try_daemon_reflex_detailed(&data_dir, &pre_compact, rem_pre, 0) {
+                            DaemonRpcResult::Ok(_) => {}
+                            DaemonRpcResult::ErrorReply(msg)
+                            | DaemonRpcResult::Unreachable(msg)
+                            | DaemonRpcResult::Timeout(msg)
+                            | DaemonRpcResult::BadReply(msg) => {
+                                eprintln!(
+                                    "vestige-hook: synthetic PreCompact on step reset failed: {msg}"
+                                );
+                            }
+                        }
+                    }
+                    let rem_c = remaining_ms().min(1_500);
+                    if rem_c > 0 {
+                        let compact_ev = json!({
+                            "event": "SessionStart",
+                            "source": "compact",
+                            "session": session_id,
+                            "cwd": cwd,
+                            "host": runtime,
+                            "agent": req.agent_id.as_deref().unwrap_or(""),
+                        });
+                        if let DaemonRpcResult::Ok(crfx) =
+                            try_daemon_reflex_detailed(&data_dir, &compact_ev, rem_c, 0)
+                        {
+                            daemon_answered = true;
+                            if let Some(sm) = crfx
+                                .get("systemMessage")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                sys_msgs.push(sm.to_string());
+                            }
+                            if let Some(cctx) = crfx
+                                .pointer("/hookSpecificOutput/additionalContext")
+                                .or_else(|| crfx.get("context"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                ctx_parts.push(cctx.to_string());
+                            }
+                        }
+                    }
+                }
+                let (rfx_event, rfx_call) = if is_mid_turn_preinvocation {
+                    (
+                        "PreInvocation",
+                        format!("inv-{}", invocation_num.unwrap_or(1)),
+                    )
+                } else {
+                    ("UserPromptSubmit", call_id.to_string())
                 };
                 let rfx_params = json!({
-                    "event": "UserPromptSubmit",
+                    "event": rfx_event,
                     "session": session_id,
-                    "call": call_id,
+                    "call": rfx_call,
                     "prompt": prompt,
                     "cwd": cwd,
                     "host": runtime,
-                    "agent": req.agent_id.unwrap_or_default(),
+                    "agent": req.agent_id.as_deref().unwrap_or(""),
                 });
                 let rem1 = remaining_ms();
                 let rfx_ctx = if rem1 > 0 {
@@ -1703,7 +1795,8 @@ fn run_dispatch_cmd(args: &[String]) {
                     ctx_parts.push(rc);
                 }
                 let rem2 = remaining_ms();
-                if rem2 > 0
+                if !is_mid_turn_preinvocation
+                    && rem2 > 0
                     && let Ok((mem_opt, mem_sys)) = try_daemon_prompt_memory(
                         &data_dir,
                         &session_id,
@@ -1725,7 +1818,7 @@ fn run_dispatch_cmd(args: &[String]) {
                     }
                 }
             }
-            if !daemon_answered {
+            if !daemon_answered && !is_mid_turn_preinvocation {
                 let (off_ctx, off_sys) = render_offline_rules_fallback(&data_dir, &cwd);
                 if let Some(oc) = off_ctx {
                     ctx_parts.push(oc);
@@ -1734,12 +1827,29 @@ fn run_dispatch_cmd(args: &[String]) {
                     sys_msgs.push(os);
                 }
             }
+            if is_mid_turn_preinvocation && ctx_parts.is_empty() && sys_msgs.is_empty() {
+                return;
+            }
             if no_enforce {
                 sys_msgs.push(ENFORCEMENT_OFF_MSG.to_string());
             }
             let combined = ctx_parts.join("\n\n");
-            let ctx_out = format_dispatch_context(&rt_lower, "UserPromptSubmit", &combined);
-            if ctx_out.is_none() && !daemon_answered && !combined.trim().is_empty() {
+            if matches!(rt_lower.as_str(), "cursor" | "copilot")
+                && !combined.trim().is_empty()
+                && !session_id.is_empty()
+            {
+                queue_pending_read_ctx(&data_dir, &session_id, &combined);
+            }
+            let ctx_out = if rt_lower == "cursor" {
+                Some(json!({ "continue": true }))
+            } else {
+                format_dispatch_context(&rt_lower, "UserPromptSubmit", &combined)
+            };
+            if ctx_out.is_none()
+                && !daemon_answered
+                && !combined.trim().is_empty()
+                && rt_lower != "copilot"
+            {
                 sys_msgs.push(combined);
             }
             let sys_combined = (!sys_msgs.is_empty()).then(|| sys_msgs.join(" "));
@@ -1844,7 +1954,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 )
                 .unwrap_or(0)
                 .min(2_500);
-                let replay_res = replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0);
+                let mut replay_res = replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0);
                 if replay_res.is_err() && !no_enforce {
                     if let Err(err) = try_autostart_daemon(&data_dir) {
                         eprintln!("vestige-hook: daemon autostart failed: {err}");
@@ -1856,11 +1966,19 @@ fn run_dispatch_cmd(args: &[String]) {
                     )
                     .unwrap_or(0)
                     .min(2_500);
-                    if retry_ms > 0
-                        && replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500).is_err()
-                    {
-                        // Lines remain queued on disk until the next replay.
+                    if retry_ms > 0 {
+                        replay_res =
+                            replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500);
                     }
+                }
+                if let Err(replay_err) = replay_res
+                    && !no_enforce
+                {
+                    emit_dispatch_output(format_dispatch_stop_block(
+                        &rt_lower,
+                        &format!("Vestige gate (OP-SPOOL-REPLAY-FAIL): {replay_err}"),
+                    ));
+                    return;
                 }
             }
             let rfx_params = json!({
@@ -1988,7 +2106,16 @@ fn run_dispatch_cmd(args: &[String]) {
                     }
                     return;
                 }
-                DaemonRpcResult::Timeout(_msg) => {
+                DaemonRpcResult::Timeout(msg) => {
+                    if !no_enforce {
+                        exit_fail_closed(
+                            &rt_lower,
+                            true,
+                            &format!(
+                                "Vestige gate (OP-HOOK-TIMEOUT): Reflex server timed out on Stop ({msg}); blocked fail-closed."
+                            ),
+                        );
+                    }
                     if no_enforce
                         && let Some(out) = attach_system_message_for_dialect(
                             &rt_lower,
@@ -2047,6 +2174,8 @@ fn run_dispatch_cmd(args: &[String]) {
         "notification"
             | "taskstart"
             | "task_start"
+            | "taskcancel"
+            | "task_cancel"
             | "agentspawn"
             | "agent_spawn"
             | "erroroccurred"
@@ -2105,6 +2234,8 @@ fn run_dispatch_cmd(args: &[String]) {
         ev_lower.as_str(),
         "sessionstart"
             | "session_start"
+            | "taskresume"
+            | "task_resume"
             | "subagentstart"
             | "subagent_start"
             | "subagentstop"
@@ -2130,7 +2261,7 @@ fn run_dispatch_cmd(args: &[String]) {
             | "aftershellexecution"
     ) {
         let canonical_ev = match ev_lower.as_str() {
-            "sessionstart" | "session_start" => "SessionStart",
+            "sessionstart" | "session_start" | "taskresume" | "task_resume" => "SessionStart",
             "subagentstart" | "subagent_start" => "SubagentStart",
             "subagentstop" | "subagent_stop" => "SubagentStop",
             "posttoolusefailure" => "PostToolUseFailure",
@@ -2243,6 +2374,12 @@ fn run_dispatch_cmd(args: &[String]) {
                 })
                 .or_else(|| {
                     parsed
+                        .pointer("/tool_response/llmContent")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| {
+                    parsed
                         .pointer("/toolResponse/stdout")
                         .and_then(Value::as_str)
                         .filter(|s| !s.trim().is_empty())
@@ -2333,7 +2470,8 @@ fn run_dispatch_cmd(args: &[String]) {
                     )
                     .unwrap_or(0)
                     .min(2_500);
-                    let replay_res = replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0);
+                    let mut replay_res =
+                        replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0);
                     if replay_res.is_err() && !no_enforce {
                         if let Err(err) = try_autostart_daemon(&data_dir) {
                             eprintln!("vestige-hook: daemon autostart failed: {err}");
@@ -2345,12 +2483,19 @@ fn run_dispatch_cmd(args: &[String]) {
                         )
                         .unwrap_or(0)
                         .min(2_500);
-                        if retry_ms > 0
-                            && replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500)
-                                .is_err()
-                        {
-                            // Lines remain queued on disk until the next replay.
+                        if retry_ms > 0 {
+                            replay_res =
+                                replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500);
                         }
+                    }
+                    if let Err(replay_err) = replay_res
+                        && !no_enforce
+                    {
+                        emit_dispatch_output(format_dispatch_stop_block(
+                            &rt_lower,
+                            &format!("Vestige gate (OP-SPOOL-REPLAY-FAIL): {replay_err}"),
+                        ));
+                        return;
                     }
                 }
                 let fwd_tool_input = sanitize_tool_input_for_ipc(&forward_subagent_tool_input(
@@ -2421,7 +2566,17 @@ fn run_dispatch_cmd(args: &[String]) {
                             println!("{out}");
                         }
                     }
-                    DaemonRpcResult::Timeout(_msg) => {}
+                    DaemonRpcResult::Timeout(msg) => {
+                        if !no_enforce {
+                            exit_fail_closed(
+                                &rt_lower,
+                                true,
+                                &format!(
+                                    "Vestige gate (OP-HOOK-TIMEOUT): Reflex server timed out on SubagentStop ({msg}); blocked fail-closed."
+                                ),
+                            );
+                        }
+                    }
                     DaemonRpcResult::Unreachable(_)
                     | DaemonRpcResult::ErrorReply(_)
                     | DaemonRpcResult::BadReply(_) => {
@@ -2453,7 +2608,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 "file": req.file_path.as_deref().unwrap_or(""),
                 "cwd": cwd,
                 "host": runtime,
-                "agent": req.agent_id.unwrap_or_default(),
+                "agent": req.agent_id.as_deref().unwrap_or(""),
                 "source": hook_source,
                 "trigger": hook_trigger,
                 "tool_input": fwd_tool_input,
@@ -2463,7 +2618,27 @@ fn run_dispatch_cmd(args: &[String]) {
                 "error": fwd_error_str,
                 "exit_code": exit_code_val,
             });
-            match try_daemon_reflex_detailed(&data_dir, &rfx_params, 3_500, 0) {
+            let event_budget_ms: u64 = if canonical_ev == "PreCompact" {
+                if rt_lower == "cursor" { 3_800 } else { 6_000 }
+            } else {
+                3_500
+            };
+            let event_deadline = Instant::now() + Duration::from_millis(event_budget_ms);
+            let event_rem_ms = || -> u64 {
+                u64::try_from(
+                    event_deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis(),
+                )
+                .unwrap_or(0)
+                .min(event_budget_ms)
+            };
+            let first_rpc_ms = if canonical_ev == "PreCompact" && rt_lower == "cursor" {
+                event_rem_ms().min(1_800)
+            } else {
+                event_rem_ms().min(3_500)
+            };
+            match try_daemon_reflex_detailed(&data_dir, &rfx_params, first_rpc_ms, 0) {
                 DaemonRpcResult::Ok(rfx) => {
                     if matches!(forward_ev, "PostToolUse" | "PostToolUseFailure") {
                         record_ablate_post_tool_use_with_input(
@@ -2478,13 +2653,110 @@ fn run_dispatch_cmd(args: &[String]) {
                     let eff_sys = (no_enforce && canonical_ev == "SessionStart")
                         .then(|| append_system_message(base_sys, ENFORCEMENT_OFF_MSG));
                     let sys_msg = eff_sys.as_deref().or(base_sys);
-                    let ctx_text = rfx
+                    let mut restored_compact_ctx = String::new();
+                    if canonical_ev == "PreCompact"
+                        && !session_id.is_empty()
+                        && matches!(
+                            rt_lower.as_str(),
+                            "opencode" | "cursor" | "copilot" | "gemini" | "gemini-cli" | "cline"
+                        )
+                    {
+                        let rem_ss = event_rem_ms().min(1_200);
+                        if rem_ss > 0 {
+                            let ss_compact = json!({
+                                "event": "SessionStart",
+                                "source": "compact",
+                                "session": session_id,
+                                "cwd": cwd,
+                                "host": runtime,
+                                "agent": req.agent_id.as_deref().unwrap_or(""),
+                            });
+                            match try_daemon_reflex_detailed(&data_dir, &ss_compact, rem_ss, 0) {
+                                DaemonRpcResult::Ok(_) => {}
+                                DaemonRpcResult::ErrorReply(msg)
+                                | DaemonRpcResult::Unreachable(msg)
+                                | DaemonRpcResult::Timeout(msg)
+                                | DaemonRpcResult::BadReply(msg) => {
+                                    eprintln!(
+                                        "vestige-hook: synthetic SessionStart(compact) on PreCompact failed: {msg}"
+                                    );
+                                }
+                            }
+                        }
+                        let rem_pull = event_rem_ms().min(1_200);
+                        if rem_pull > 0
+                            && matches!(
+                                rt_lower.as_str(),
+                                "opencode"
+                                    | "cline"
+                                    | "cursor"
+                                    | "copilot"
+                                    | "gemini"
+                                    | "gemini-cli"
+                            )
+                        {
+                            let pull_restore = json!({
+                                "event": "UserPromptSubmit",
+                                "session": session_id,
+                                "call": format!("compact-restore-{call_id}"),
+                                "prompt": "",
+                                "cwd": cwd,
+                                "host": runtime,
+                                "agent": req.agent_id.as_deref().unwrap_or(""),
+                            });
+                            if let DaemonRpcResult::Ok(pull_rfx) =
+                                try_daemon_reflex_detailed(&data_dir, &pull_restore, rem_pull, 0)
+                                && let Some(ac) = pull_rfx
+                                    .pointer("/hookSpecificOutput/additionalContext")
+                                    .or_else(|| pull_rfx.get("context"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            {
+                                restored_compact_ctx = ac.to_string();
+                                if matches!(
+                                    rt_lower.as_str(),
+                                    "cursor" | "copilot" | "gemini" | "gemini-cli"
+                                ) {
+                                    queue_pending_read_ctx(
+                                        &data_dir,
+                                        &session_id,
+                                        &restored_compact_ctx,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let base_ctx = rfx
                         .pointer("/hookSpecificOutput/additionalContext")
                         .and_then(Value::as_str)
                         .unwrap_or("");
+                    let copilot_post_merged = if rt_lower == "copilot"
+                        && canonical_ev == "PostToolUse"
+                        && !session_id.is_empty()
+                    {
+                        drain_pending_read_ctx(&data_dir, &session_id).map(|queued| {
+                            if base_ctx.trim().is_empty() {
+                                queued
+                            } else {
+                                format!("{queued}\n\n{base_ctx}")
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let ctx_text = if !restored_compact_ctx.is_empty() {
+                        restored_compact_ctx.as_str()
+                    } else if let Some(merged) = copilot_post_merged.as_deref() {
+                        merged
+                    } else {
+                        base_ctx
+                    };
                     let is_claude_default = !matches!(
                         rt_lower.as_str(),
                         "cline"
+                            | "codex"
+                            | "opencode"
                             | "copilot"
                             | "cursor"
                             | "grok"
@@ -2657,7 +2929,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 )
                 .unwrap_or(0)
                 .min(2_500);
-                let replay_res = replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0);
+                let mut replay_res = replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0);
                 if replay_res.is_err() && !no_enforce {
                     if let Err(err) = try_autostart_daemon(&data_dir) {
                         eprintln!("vestige-hook: daemon autostart failed: {err}");
@@ -2669,11 +2941,20 @@ fn run_dispatch_cmd(args: &[String]) {
                     )
                     .unwrap_or(0)
                     .min(2_500);
-                    if retry_ms > 0
-                        && replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500).is_err()
-                    {
-                        // Lines remain queued on disk until the next replay.
+                    if retry_ms > 0 {
+                        replay_res =
+                            replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500);
                     }
+                }
+                if let Err(replay_err) = replay_res
+                    && !no_enforce
+                {
+                    emit_dispatch_output(format_dispatch_pretool_deny(
+                        &rt_lower,
+                        "OP-SPOOL-REPLAY-FAIL",
+                        &replay_err,
+                    ));
+                    return;
                 }
             }
             {
@@ -2783,8 +3064,35 @@ fn run_dispatch_cmd(args: &[String]) {
                     gate_latency_us,
                     allow_receipt.as_ref(),
                 );
-                let ctx_out =
-                    context.and_then(|ctx| format_dispatch_context(&rt_lower, "PreToolUse", &ctx));
+                let read_ctx = context.or_else(|| {
+                    exempt_read
+                        .then(|| {
+                            let mut paths = req.extra_paths.clone();
+                            if let Some(ref fp) = req.file_path {
+                                paths.push(fp.clone());
+                            }
+                            offline_read_receipts_for_paths(&data_dir, &paths)
+                        })
+                        .flatten()
+                });
+                let merged_read_ctx = if rt_lower == "cursor" && !session_id.is_empty() {
+                    match (drain_pending_read_ctx(&data_dir, &session_id), read_ctx) {
+                        (Some(q), Some(c)) => Some(format!("{q}\n\n{c}")),
+                        (Some(q), None) => Some(q),
+                        (None, c) => c,
+                    }
+                } else {
+                    read_ctx
+                };
+                let ctx_out = merged_read_ctx.and_then(|ctx| {
+                    if matches!(
+                        rt_lower.as_str(),
+                        "antigravity" | "agy" | "gemini" | "gemini-cli"
+                    ) {
+                        queue_pending_read_ctx(&data_dir, &session_id, &ctx);
+                    }
+                    format_dispatch_context(&rt_lower, "PreToolUse", &ctx)
+                });
                 emit_dispatch_allow(&rt_lower, ctx_out);
             }
             ReflexPreToolVerdict::Deny { reason } => {
@@ -2815,10 +3123,19 @@ fn run_dispatch_cmd(args: &[String]) {
                     gate_latency_us,
                     stop_receipt.as_ref(),
                 );
-                if no_enforce
-                    || (!strict_profile && !seatbelt::is_default_seatbelt_rule(&rule_code))
-                {
+                if no_enforce {
                     emit_dispatch_allow(&rt_lower, None);
+                } else if !strict_profile && !seatbelt::is_default_seatbelt_rule(&rule_code) {
+                    let demoted_ctx = format_dispatch_context(&rt_lower, "PreToolUse", &reason);
+                    if demoted_ctx.is_none()
+                        && matches!(
+                            rt_lower.as_str(),
+                            "antigravity" | "agy" | "gemini" | "gemini-cli"
+                        )
+                    {
+                        queue_pending_read_ctx(&data_dir, &session_id, &reason);
+                    }
+                    emit_dispatch_allow(&rt_lower, demoted_ctx);
                 } else {
                     emit_dispatch_output(format_dispatch_pretool_deny(
                         &rt_lower, &rule_code, &reason,
@@ -2826,10 +3143,32 @@ fn run_dispatch_cmd(args: &[String]) {
                 }
             }
             ReflexPreToolVerdict::CouldNotCheck { reason, is_timeout } => {
-                if is_timeout {
-                    emit_dispatch_allow(&rt_lower, None);
+                if is_timeout && (no_enforce || exempt_read) {
+                    let read_ctx = exempt_read
+                        .then(|| {
+                            let mut paths = req.extra_paths.clone();
+                            if let Some(ref fp) = req.file_path {
+                                paths.push(fp.clone());
+                            }
+                            offline_read_receipts_for_paths(&data_dir, &paths)
+                        })
+                        .flatten();
+                    let ctx_out = read_ctx.and_then(|ctx| {
+                        if matches!(
+                            rt_lower.as_str(),
+                            "antigravity" | "agy" | "gemini" | "gemini-cli"
+                        ) {
+                            queue_pending_read_ctx(&data_dir, &session_id, &ctx);
+                        }
+                        format_dispatch_context(&rt_lower, "PreToolUse", &ctx)
+                    });
+                    emit_dispatch_allow(&rt_lower, ctx_out);
                 } else if !no_enforce && !exempt_read {
-                    let rule_code = "OP-DAEMON-UNREACHABLE";
+                    let rule_code = if is_timeout {
+                        "OP-HOOK-TIMEOUT"
+                    } else {
+                        "OP-DAEMON-UNREACHABLE"
+                    };
                     let fail_verdict = EvalVerdict {
                         deny: true,
                         rule_id: Some(rule_code.into()),
@@ -2856,6 +3195,13 @@ fn run_dispatch_cmd(args: &[String]) {
                         gate_latency_us,
                         stop_receipt.as_ref(),
                     );
+                    if is_timeout {
+                        exit_fail_closed(
+                            &rt_lower,
+                            false,
+                            &format!("Vestige gate (OP-HOOK-TIMEOUT): {reason}"),
+                        );
+                    }
                     emit_dispatch_pretool_deny_with_sys(
                         &rt_lower,
                         "OP-DAEMON-UNREACHABLE",
@@ -2876,7 +3222,25 @@ fn run_dispatch_cmd(args: &[String]) {
                         gate_latency_us,
                         allow_receipt.as_ref(),
                     );
-                    emit_dispatch_allow(&rt_lower, None);
+                    let read_ctx = exempt_read
+                        .then(|| {
+                            let mut paths = req.extra_paths.clone();
+                            if let Some(ref fp) = req.file_path {
+                                paths.push(fp.clone());
+                            }
+                            offline_read_receipts_for_paths(&data_dir, &paths)
+                        })
+                        .flatten();
+                    let ctx_out = read_ctx.and_then(|ctx| {
+                        if matches!(
+                            rt_lower.as_str(),
+                            "antigravity" | "agy" | "gemini" | "gemini-cli"
+                        ) {
+                            queue_pending_read_ctx(&data_dir, &session_id, &ctx);
+                        }
+                        format_dispatch_context(&rt_lower, "PreToolUse", &ctx)
+                    });
+                    emit_dispatch_allow(&rt_lower, ctx_out);
                 }
             }
         }

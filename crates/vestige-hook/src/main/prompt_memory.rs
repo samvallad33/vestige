@@ -207,11 +207,7 @@ pub(super) fn render_offline_rules_fallback(
                             node_type: "rule".to_string(),
                             content: r.summary,
                             enforced: true,
-                            tags: if r.explicit_owner {
-                                vec!["owner-directive".to_string()]
-                            } else {
-                                Vec::new()
-                            },
+                            tags: Vec::new(),
                             repo_roots: Vec::new(),
                         })
                         .collect();
@@ -267,6 +263,15 @@ pub(super) fn attach_system_message_for_dialect(
     let Some(sm) = sys_msg.map(str::trim).filter(|s| !s.is_empty()) else {
         return out_val;
     };
+    if (rt_lower == "copilot"
+        && matches!(
+            canonical_ev,
+            "UserPromptSubmit" | "PreCompact" | "PostCompact"
+        ))
+        || (rt_lower == "cursor" && matches!(canonical_ev, "PreCompact" | "PostCompact"))
+    {
+        return out_val;
+    }
     if matches!(rt_lower, "antigravity" | "agy") {
         if matches!(
             canonical_ev,

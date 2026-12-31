@@ -70,6 +70,9 @@ pub(in crate::tools::reflex) fn observe(
             ));
         }
         "SessionStart" => {
+            if inp.source == "compact" {
+                g.session(&inp.session).ledger.amnesia_guard = true;
+            }
             ensure_compiled_rules_bootstrapped(storage.as_ref());
             let cwd_opt = (!inp.cwd.is_empty()).then_some(inp.cwd.as_str());
             if let Some(rendered) = crate::rules_hook::render_authoritative_context(
@@ -157,7 +160,7 @@ pub(in crate::tools::reflex) fn observe(
         "PreCompact" | "PostCompact" => {
             g.session(&inp.session).ledger.amnesia_guard = true;
             lines.push(
-                "Vestige [OP-AMNESIA-LOCK]: context compacted; call `recall` or `causal_walk` once to re-ground active invariants before mutating files."
+                "Vestige [OP-AMNESIA-LOCK]: context compacted; call `recall` or `causal_walk` once to re-ground active invariants before reading or editing files."
                     .to_string(),
             );
         }
@@ -301,10 +304,13 @@ pub(super) fn observe_post_tool_use(
             s.ledger.research_required_before_edit = false;
         }
         if is_recall_or_walk(inp) && !mcp_has_error {
-            s.ledger.amnesia_guard = false;
-            s.ledger.repeated_failure.investigated();
-            s.ledger.spiral_stage = 0;
-            s.ledger.spiral_sig.clear();
+            let empty_lookup = causal_walk_response_is_empty(&inp.tool_response);
+            if !empty_lookup {
+                s.ledger.amnesia_guard = false;
+                s.ledger.repeated_failure.investigated();
+                s.ledger.spiral_stage = 0;
+                s.ledger.spiral_sig.clear();
+            }
             let turn = s.turn;
             let req_ids = super::super::inject::named_ids(Some(&inp.tool_input));
             let nested_args = inp

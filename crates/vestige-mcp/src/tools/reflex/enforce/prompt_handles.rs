@@ -118,7 +118,36 @@ fn is_bare_code_filename(tok: &str) -> bool {
                 | "ps1"
                 | "sh"
                 | "ftl"
+                | "lock"
+                | "css"
+                | "html"
+                | "tf"
+                | "proto"
+                | "zig"
+                | "swift"
+                | "php"
+                | "lua"
+                | "nix"
+                | "xml"
+                | "txt"
+                | "env"
         )
+}
+
+fn looks_like_repo_path(s: &str) -> bool {
+    if !s.contains('/') {
+        return false;
+    }
+    let parts: Vec<&str> = s.split('/').filter(|p| !p.is_empty()).collect();
+    let Some(last) = parts.last().copied() else {
+        return false;
+    };
+    let first_dot = parts.first().is_some_and(|p| p.starts_with('.'));
+    parts.len() >= 3
+        || is_bare_code_filename(last)
+        || last.contains('.')
+        || last.contains('_')
+        || first_dot
 }
 
 pub(super) fn prompt_handles(prompt: &str) -> Vec<String> {
@@ -172,11 +201,20 @@ pub(super) fn prompt_handles(prompt: &str) -> Vec<String> {
             push_unique(&mut out, &format!("op-rule-{trimmed}"));
             continue;
         }
-        let cleaned = strip_file_line_col_suffix(trimmed).replace('\\', "/");
+        let candidate = if let Some((lhs, rhs)) = trimmed.rsplit_once('=')
+            && !lhs.is_empty()
+            && !rhs.is_empty()
+            && (rhs.contains('/') || rhs.contains('\\') || is_bare_code_filename(rhs))
+        {
+            rhs
+        } else {
+            trimmed
+        };
+        let cleaned = strip_file_line_col_suffix(candidate).replace('\\', "/");
         if cleaned.is_empty() {
             continue;
         }
-        if cleaned.contains('/') || is_bare_code_filename(&cleaned) {
+        if looks_like_repo_path(&cleaned) || is_bare_code_filename(&cleaned) {
             push_unique(&mut out, &cleaned);
         }
     }
@@ -522,5 +560,30 @@ pub(super) fn list_or_none(items: &[String]) -> String {
         "none".into()
     } else {
         items.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_handles_strips_key_eq_and_filters_prose_slashes() {
+        let handles = prompt_handles(
+            "Check and/or read/write CI/CD then fix --file=crates/foo/bar.rs and path=Cargo.lock",
+        );
+        assert!(
+            handles.iter().any(|h| h == "crates/foo/bar.rs"),
+            "got: {handles:?}"
+        );
+        assert!(
+            handles.iter().any(|h| h == "Cargo.lock"),
+            "got: {handles:?}"
+        );
+        assert!(
+            !handles
+                .iter()
+                .any(|h| h == "and/or" || h == "read/write" || h == "CI/CD")
+        );
     }
 }

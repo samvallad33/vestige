@@ -138,16 +138,27 @@ pub(super) fn extract_mutating_command_targets(
                     && (clean == "-i"
                         || clean == "--in-place"
                         || clean.starts_with("-i")
-                        || clean.starts_with("--in-place="))
+                        || clean.starts_with("--in-place=")
+                        || (clean.starts_with('-')
+                            && !clean.starts_with("--")
+                            && !clean.starts_with("-e")
+                            && !clean.starts_with("-f")
+                            && clean.chars().skip(1).any(|c| c == 'i')))
                 {
                     in_place = true;
                     continue;
                 }
                 if !after_dashdash
-                    && matches!(clean.as_str(), "-e" | "-f" | "--expression" | "--file")
+                    && (matches!(clean.as_str(), "-e" | "-f" | "--expression" | "--file")
+                        || clean.starts_with("--expression=")
+                        || clean.starts_with("--file=")
+                        || (clean.starts_with("-e") && clean.len() > 2)
+                        || (clean.starts_with("-f") && clean.len() > 2))
                 {
                     has_expr_flag = true;
-                    skip_next = true;
+                    if matches!(clean.as_str(), "-e" | "-f" | "--expression" | "--file") {
+                        skip_next = true;
+                    }
                     continue;
                 }
                 if !after_dashdash && clean.starts_with('-') {

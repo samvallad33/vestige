@@ -9,6 +9,12 @@ pub(in crate::tools::reflex) fn decide(
 ) -> HostDecision {
     let mut d = HostDecision::default();
     if inp.session.is_empty() {
+        if inp.event == "PreToolUse" && !inp.no_enforce {
+            let pre_t0 = Instant::now();
+            pre_tool_decision(g, inp, storage, &mut d);
+            emit_reflex_pre_tool_telemetry(inp, storage.data_dir(), &d, pre_t0.elapsed());
+            d.ledger = pre_tool_ledger_entry(&d);
+        }
         return d;
     }
     if inp.event == "UserPromptSubmit" {

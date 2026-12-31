@@ -42,15 +42,22 @@ pub fn reflex_line(storage: &Storage, event: &str) -> Option<String> {
 pub(super) fn unclosed_reflex_line(storage: &Storage) -> Option<String> {
     let memory = live_memory(storage)?;
     let store = memory.lock();
-    let nodes = store.get_all_nodes_in_scope(vestige_core::DEFAULT_MEMORY_SCOPE);
-    let closed: HashSet<&str> = nodes
+    // O(H) lookup via tag_index instead of scanning all N nodes in scope on every Stop.
+    let hyp_ids = store.live_node_ids_with_tag(HYPOTHESIS_TAG);
+    if hyp_ids.is_empty() {
+        return None;
+    }
+    let open = hyp_ids
         .iter()
-        .flat_map(|n| n.tags.iter())
-        .filter_map(|t| t.strip_prefix("closes:"))
-        .collect();
-    let open = nodes
-        .iter()
-        .filter(|n| n.is_live() && hypothesis_record(n) && !closed.contains(n.id.as_str()))
+        .filter_map(|id| store.node_record(id))
+        .filter(|n| {
+            n.scope == vestige_core::DEFAULT_MEMORY_SCOPE
+                && n.is_live()
+                && hypothesis_record(n)
+                && store
+                    .live_node_ids_with_tag(&format!("closes:{}", n.id))
+                    .is_empty()
+        })
         .max_by_key(|n| n.created_at_ms)?;
     let id = &open.id;
     Some(format!(

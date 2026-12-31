@@ -54,19 +54,24 @@ pub(super) fn pre_tool_decision(
             return;
         }
     }
-    if let Some(reason) = fence::cmd_rule_deny_reason(g, inp, storage.as_ref()) {
+    if let Some(reason) = fence::cmd_rule_deny_reason(inp, storage.as_ref()) {
         d.deny_pre_tool(reason);
         return;
     }
+    let is_workspace_tool = !inp.tool.trim().is_empty()
+        && !is_vestige_tool_name(&inp.tool)
+        && !is_non_code_ui_tool(&inp.tool);
     if !inp.no_enforce
         && fence::strict_workflow_enabled(inp)
-        && is_mutating_edit_or_write
+        && (is_mutating_edit_or_write
+            || fence::is_blind_file_read_tool(&inp.tool)
+            || is_workspace_tool)
         && g.sessions
             .get(&inp.session)
             .is_some_and(|s| s.ledger.amnesia_guard)
     {
         d.deny_pre_tool(
-            "Vestige Amnesia Lock [OP-AMNESIA-LOCK]: context compacted this session. Call `recall` or `causal_walk` once to re-ground active constraints before editing files or running mutating shell commands.",
+            "Vestige Amnesia Lock [OP-AMNESIA-LOCK]: context compacted this session. Call `recall` or `causal_walk` once to re-ground active constraints before inspecting, searching, or editing files.",
         );
         return;
     }
@@ -434,6 +439,19 @@ pub(super) fn pre_tool_decision(
             let file_cwd = target_repo_cwd(&candidate, &inp.cwd);
             let file_cwd_path = (!file_cwd.is_empty()).then(|| Path::new(&file_cwd));
             let norm_file = normalize_repo_path(&candidate, &file_cwd);
+            if is_real_file_edit
+                && let Some(rejected_deny) = check_counterfactual_rejected_alternatives(
+                    storage.as_ref(),
+                    &norm_file,
+                    &candidate,
+                    old_write_text.as_deref(),
+                    new_write_text.as_deref(),
+                    &file_cwd,
+                )
+            {
+                d.deny_pre_tool(rejected_deny);
+                return;
+            }
             let required_sigs = match compute_file_fence_sigs(
                 storage.as_ref(),
                 &norm_file,
@@ -462,20 +480,22 @@ pub(super) fn pre_tool_decision(
                 }
             });
             if !already_fenced {
-                if let Some(danger_deny) = crate::cognitive_kernel::evaluate_danger_costimulation(
-                    storage.as_ref(),
-                    &norm_file,
-                    file_cwd_path,
-                    has_open_danger,
-                ) {
-                    d.deny_pre_tool(danger_deny);
-                    return;
-                }
                 let report = crate::cognitive_kernel::simulate_edit_blast_radius(
                     storage.as_ref(),
                     &norm_file,
                     file_cwd_path,
                 );
+                if let Some(danger_deny) =
+                    crate::cognitive_kernel::evaluate_danger_costimulation_with_blast(
+                        storage.as_ref(),
+                        &norm_file,
+                        &report,
+                        has_open_danger,
+                    )
+                {
+                    d.deny_pre_tool(danger_deny);
+                    return;
+                }
                 let owner_fence_line = classify_repo_rel_fence(
                     storage.as_ref(),
                     &norm_file,
@@ -543,19 +563,6 @@ pub(super) fn pre_tool_decision(
                     ));
                     return;
                 }
-            }
-            if is_real_file_edit
-                && let Some(rejected_deny) = check_counterfactual_rejected_alternatives(
-                    storage.as_ref(),
-                    &norm_file,
-                    &candidate,
-                    old_write_text.as_deref(),
-                    new_write_text.as_deref(),
-                    &file_cwd,
-                )
-            {
-                d.deny_pre_tool(rejected_deny);
-                return;
             }
             // One changed line can complete a rejected fix whose rest is already in the file, so the
             // file is checked as it would be.

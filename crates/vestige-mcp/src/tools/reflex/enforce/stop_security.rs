@@ -61,7 +61,14 @@ pub(super) fn stop_decision(
             push_unique(&mut s.ledger.subagent_stopped_with_debt, &inp.agent);
         }
     }
-    let (reason, next, _overdue) = apply_valve(blocks, &reasons);
+    let (mut reason, next, overdue) = apply_valve(blocks, &reasons);
+    if overdue && let Some(ref mut text) = reason {
+        let _ = // SILENT-OK: fmt::Write for String is infallible
+            write!(
+                text,
+                "\n[STOP-ESCALATION] Repeated Stop block #{next}: resolve the listed open debt directly or ask the owner before attempting to stop again."
+            );
+    }
     {
         let s = g.session(&inp.session);
         s.ledger.agent_stop_blocks.insert(agent_key, next);
@@ -247,14 +254,7 @@ pub(super) fn find_real_link_id(
             }
         }
     }
-    if let Ok(nodes) = storage.get_all_nodes(20, 0) {
-        if let Some(n) = nodes.iter().find(|n| is_usable(&n.id, true)) {
-            return Some(n.id.clone());
-        }
-        if let Some(n) = nodes.iter().find(|n| is_usable(&n.id, false)) {
-            return Some(n.id.clone());
-        }
-    }
+    // O(1) stop path: do not scan/sort all N nodes when commit:/file: handles miss.
     None
 }
 

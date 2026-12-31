@@ -63,11 +63,14 @@ pub(super) fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
             .map(|s| s.trim().trim_matches('"'))
             .filter(|s| !s.is_empty())
     {
-        let srv = json_str(&input, &["ServerName", "server_name"]).unwrap_or("");
+        let srv = json_str(&input, &["ServerName", "server_name"])
+            .unwrap_or("")
+            .trim();
         tool_name = if srv.to_ascii_lowercase().contains("vestige") {
             format!("mcp__vestige__{raw_leaf}")
         } else {
-            raw_leaf.to_string()
+            let clean_srv = if srv.is_empty() { "external" } else { srv };
+            format!("mcp__{clean_srv}__{raw_leaf}")
         };
         let inner_args = json_val(&input, &["Arguments", "arguments", "args"])
             .cloned()
@@ -122,7 +125,16 @@ pub(super) fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
         ],
     )
     .or_else(|| v.get("command"));
-    let command = raw_cmd_val.and_then(Value::as_str).map(str::to_string);
+    let command = raw_cmd_val.and_then(|val| {
+        if let Some(s) = val.as_str() {
+            Some(s.to_string())
+        } else if let Some(arr) = val.as_array() {
+            let parts: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+            (!parts.is_empty()).then(|| parts.join(" "))
+        } else {
+            None
+        }
+    });
 
     let mut file_path = extract_primary_path_val(&input)
         .or_else(|| v.get("file_path"))
@@ -222,7 +234,16 @@ pub(super) fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
         tool_input: input,
         old_text,
         new_text,
-        cwd: json_str(&v, &["cwd", "/workspacePaths/0", "/workspace_roots/0"]).map(str::to_string),
+        cwd: json_str(
+            &v,
+            &[
+                "cwd",
+                "/workspacePaths/0",
+                "/workspace_roots/0",
+                "/workspaceRoots/0",
+            ],
+        )
+        .map(str::to_string),
         session_id: json_str(
             &v,
             &[

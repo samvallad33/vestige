@@ -14,7 +14,7 @@ pub(in crate::tools::reflex) fn apply_valve(
             std::fmt::Write::write_fmt(&mut out, format_args!("\n{}. {}", idx + 1, reason.trim()));
     }
     out.push_str("\nTake the next step now.");
-    (Some(out), next, false)
+    (Some(out), next, next >= 3)
 }
 
 pub(super) fn citation_reasons(
@@ -239,13 +239,11 @@ impl SupersessionIndex {
             format!("supersession_pairs: {err}")
         })?;
         let mut next_by_old = HashMap::with_capacity(pairs.len());
+        let mut superseded = HashSet::with_capacity(pairs.len());
         for (old, new) in pairs {
+            superseded.insert(old.clone());
             next_by_old.entry(old).or_insert(new);
         }
-        let superseded = storage.superseded_node_ids().map_err(|err| {
-            tracing::error!(error = %err, "SupersessionIndex::load failed on superseded_node_ids");
-            format!("superseded_node_ids: {err}")
-        })?;
         Ok(Self {
             next_by_old,
             superseded,

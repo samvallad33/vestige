@@ -81,7 +81,10 @@ fn is_allowed_readonly_system_path(abs_norm: &str) -> bool {
         "/etc/resolv.conf",
         "/etc/ssl/",
         "/etc/pki/",
-        "/proc/self/",
+        "/proc/self/stat",
+        "/proc/self/status",
+        "/proc/self/exe",
+        "/proc/self/maps",
     ]
     .iter()
     .any(|p| low == p.trim_end_matches('/') || low.starts_with(p))
