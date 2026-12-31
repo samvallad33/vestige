@@ -199,9 +199,16 @@ pub async fn execute_with(
         }
         take_jobs(&mut g, &inp.session)
     };
-    let (urgent, background): (Vec<Job>, Vec<Job>) = jobs
-        .into_iter()
-        .partition(|j| !inp.session.is_empty() && job_row(j).session == inp.session);
+    let is_hot_tool_hook = matches!(
+        inp.event.as_str(),
+        "PreToolUse" | "PostToolUse" | "PostToolUseFailure"
+    );
+    let (urgent, background): (Vec<Job>, Vec<Job>) = if is_hot_tool_hook {
+        (Vec::new(), jobs)
+    } else {
+        jobs.into_iter()
+            .partition(|j| !inp.session.is_empty() && job_row(j).session == inp.session)
+    };
     let ctx = Ctx {
         storage,
         cognitive,
@@ -331,16 +338,30 @@ pub async fn execute_with(
     if let Err(err) = flush_ledger_write(&pending_ledger) {
         tracing::error!(error = %err, "reflex ledger write failed");
     }
-    if let Some(snap) = persist_snap
-        && let Err(err) = write_persist_snapshot(&snap)
-    {
-        tracing::error!(error = %err, "reflex persist snapshot write failed; restoring dirty flag");
-        if let Ok(mut g) = global.lock() {
-            g.dirty = true;
+    if let Some(snap) = persist_snap {
+        if is_hot_tool_hook && tokio::runtime::Handle::try_current().is_ok() {
+            let global_bg = Arc::clone(&global);
+            tokio::task::spawn_blocking(move || {
+                if let Err(err) = write_persist_snapshot(&snap) {
+                    tracing::error!(error = %err, "reflex async persist snapshot write failed; restoring dirty flag");
+                    if let Ok(mut g) = global_bg.lock() {
+                        g.dirty = true;
+                    }
+                }
+            });
+        } else if let Err(err) = write_persist_snapshot(&snap) {
+            tracing::error!(error = %err, "reflex persist snapshot write failed; restoring dirty flag");
+            if let Ok(mut g) = global.lock() {
+                g.dirty = true;
+            }
         }
     }
     if let Some((dir, now)) = hb {
-        write_heartbeat_disk(&dir, now);
+        if is_hot_tool_hook && tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::spawn_blocking(move || write_heartbeat_disk(&dir, now));
+        } else {
+            write_heartbeat_disk(&dir, now);
+        }
     }
     if let Some(item) = overdue {
         match ingest(&ctx, item).await {

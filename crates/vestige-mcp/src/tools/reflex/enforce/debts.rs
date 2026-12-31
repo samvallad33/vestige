@@ -393,24 +393,58 @@ pub(super) fn debts(
                     }
                     let on_disk = Path::new(root).join(path).exists();
                     if !on_disk && Path::new(root).join(".git").exists() {
-                        let has_head = std::process::Command::new("git")
-                            .args(["-C", root, "rev-parse", "--verify", "HEAD"])
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .status()
-                            .is_ok_and(|st| st.success()); // SILENT-OK: missing git HEAD skips created-then-deleted exemption
-                        if has_head {
-                            let in_head = std::process::Command::new("git")
-                                .args(["-C", root, "cat-file", "-e", &format!("HEAD:{path}")])
-                                .stdin(std::process::Stdio::null())
-                                .stdout(std::process::Stdio::null())
-                                .stderr(std::process::Stdio::null())
-                                .status()
-                                .is_ok_and(|st| st.success()); // SILENT-OK: absent HEAD file proves untracked create-then-delete
-                            if !in_head {
-                                return false;
+                        static GIT_HEAD_FILE_CACHE: std::sync::OnceLock<
+                            std::sync::Mutex<std::collections::HashMap<(String, String), (std::time::Instant, bool)>>,
+                        > = std::sync::OnceLock::new();
+                        let cache = GIT_HEAD_FILE_CACHE.get_or_init(Default::default);
+                        let key = (root.to_string(), path.to_string());
+                        let cached = cache.lock().ok().and_then(|map| {
+                            map.get(&key)
+                                .filter(|(ts, _)| ts.elapsed().as_secs() < 15)
+                                .map(|(_, exempt)| *exempt)
+                        });
+                        let exempt_deleted = match cached {
+                            Some(v) => v,
+                            None => {
+                                let mut cmd_head = std::process::Command::new("git");
+                                cmd_head
+                                    .args(["-C", root, "rev-parse", "--verify", "HEAD"])
+                                    .stdin(std::process::Stdio::null())
+                                    .stdout(std::process::Stdio::null())
+                                    .stderr(std::process::Stdio::null());
+                                #[cfg(windows)]
+                                {
+                                    use std::os::windows::process::CommandExt;
+                                    cmd_head.creation_flags(0x0800_0000);
+                                }
+                                let has_head = cmd_head.status().is_ok_and(|st| st.success());
+                                let exempt = if has_head {
+                                    let mut cmd_cat = std::process::Command::new("git");
+                                    cmd_cat
+                                        .args(["-C", root, "cat-file", "-e", &format!("HEAD:{path}")])
+                                        .stdin(std::process::Stdio::null())
+                                        .stdout(std::process::Stdio::null())
+                                        .stderr(std::process::Stdio::null());
+                                    #[cfg(windows)]
+                                    {
+                                        use std::os::windows::process::CommandExt;
+                                        cmd_cat.creation_flags(0x0800_0000);
+                                    }
+                                    !cmd_cat.status().is_ok_and(|st| st.success())
+                                } else {
+                                    false
+                                };
+                                if let Ok(mut map) = cache.lock() {
+                                    if map.len() > 256 {
+                                        map.clear();
+                                    }
+                                    map.insert(key, (std::time::Instant::now(), exempt));
+                                }
+                                exempt
                             }
+                        };
+                        if exempt_deleted {
+                            return false;
                         }
                     }
                 }

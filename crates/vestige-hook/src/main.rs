@@ -1953,32 +1953,11 @@ fn run_dispatch_cmd(args: &[String]) {
                         .as_millis(),
                 )
                 .unwrap_or(0)
-                .min(2_500);
-                let mut replay_res = replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0);
-                if replay_res.is_err() && !no_enforce {
-                    if let Err(err) = try_autostart_daemon(&data_dir) {
-                        eprintln!("vestige-hook: daemon autostart failed: {err}");
-                    }
-                    let retry_ms = u64::try_from(
-                        stop_deadline
-                            .saturating_duration_since(Instant::now())
-                            .as_millis(),
-                    )
-                    .unwrap_or(0)
-                    .min(2_500);
-                    if retry_ms > 0 {
-                        replay_res =
-                            replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500);
-                    }
-                }
-                if let Err(replay_err) = replay_res
-                    && !no_enforce
+                .min(800);
+                if let Err(replay_err) =
+                    replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0)
                 {
-                    emit_dispatch_output(format_dispatch_stop_block(
-                        &rt_lower,
-                        &format!("Vestige gate (OP-SPOOL-REPLAY-FAIL): {replay_err}"),
-                    ));
-                    return;
+                    eprintln!("vestige-hook: Stop spool replay deferred: {replay_err}");
                 }
             }
             let rfx_params = json!({
@@ -2473,33 +2452,11 @@ fn run_dispatch_cmd(args: &[String]) {
                             .as_millis(),
                     )
                     .unwrap_or(0)
-                    .min(2_500);
-                    let mut replay_res =
-                        replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0);
-                    if replay_res.is_err() && !no_enforce {
-                        if let Err(err) = try_autostart_daemon(&data_dir) {
-                            eprintln!("vestige-hook: daemon autostart failed: {err}");
-                        }
-                        let retry_ms = u64::try_from(
-                            sub_deadline
-                                .saturating_duration_since(Instant::now())
-                                .as_millis(),
-                        )
-                        .unwrap_or(0)
-                        .min(2_500);
-                        if retry_ms > 0 {
-                            replay_res =
-                                replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500);
-                        }
-                    }
-                    if let Err(replay_err) = replay_res
-                        && !no_enforce
+                    .min(800);
+                    if let Err(replay_err) =
+                        replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0)
                     {
-                        emit_dispatch_output(format_dispatch_stop_block(
-                            &rt_lower,
-                            &format!("Vestige gate (OP-SPOOL-REPLAY-FAIL): {replay_err}"),
-                        ));
-                        return;
+                        eprintln!("vestige-hook: SubagentStop spool replay deferred: {replay_err}");
                     }
                 }
                 let fwd_tool_input = sanitize_tool_input_for_ipc(&forward_subagent_tool_input(
@@ -2851,10 +2808,10 @@ fn run_dispatch_cmd(args: &[String]) {
                         }
                     }
                 }
-                DaemonRpcResult::Timeout(_)
+                ref err_res @ (DaemonRpcResult::Timeout(_)
                 | DaemonRpcResult::Unreachable(_)
                 | DaemonRpcResult::ErrorReply(_)
-                | DaemonRpcResult::BadReply(_) => {
+                | DaemonRpcResult::BadReply(_)) => {
                     if matches!(forward_ev, "PostToolUse" | "PostToolUseFailure") {
                         record_ablate_post_tool_use_with_input(
                             &cwd,
@@ -2863,7 +2820,12 @@ fn run_dispatch_cmd(args: &[String]) {
                             req.file_path.as_deref().unwrap_or(""),
                             Some(&fwd_tool_input),
                         );
-                        spool_pending_post(&data_dir, &session_id, &rfx_params);
+                        if matches!(
+                            err_res,
+                            DaemonRpcResult::Timeout(_) | DaemonRpcResult::Unreachable(_)
+                        ) {
+                            spool_pending_post(&data_dir, &session_id, &rfx_params);
+                        }
                     } else if with_reflex
                         && matches!(canonical_ev, "SessionStart" | "SubagentStart")
                     {
@@ -2971,33 +2933,11 @@ fn run_dispatch_cmd(args: &[String]) {
                         .as_millis(),
                 )
                 .unwrap_or(0)
-                .min(2_500);
-                let mut replay_res = replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0);
-                if replay_res.is_err() && !no_enforce {
-                    if let Err(err) = try_autostart_daemon(&data_dir) {
-                        eprintln!("vestige-hook: daemon autostart failed: {err}");
-                    }
-                    let retry_ms = u64::try_from(
-                        cold_deadline
-                            .saturating_duration_since(Instant::now())
-                            .as_millis(),
-                    )
-                    .unwrap_or(0)
-                    .min(2_500);
-                    if retry_ms > 0 {
-                        replay_res =
-                            replay_pending_post_spool_with_timeout(&data_dir, retry_ms, 500);
-                    }
-                }
-                if let Err(replay_err) = replay_res
-                    && !no_enforce
+                .min(800);
+                if let Err(replay_err) =
+                    replay_pending_post_spool_with_timeout(&data_dir, left_ms, 0)
                 {
-                    emit_dispatch_output(format_dispatch_pretool_deny(
-                        &rt_lower,
-                        "OP-SPOOL-REPLAY-FAIL",
-                        &replay_err,
-                    ));
-                    return;
+                    eprintln!("vestige-hook: PreToolUse spool replay deferred: {replay_err}");
                 }
             }
             {
@@ -3186,7 +3126,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 }
             }
             ReflexPreToolVerdict::CouldNotCheck { reason, is_timeout } => {
-                if is_timeout && (no_enforce || exempt_read) {
+                if is_timeout && (no_enforce || exempt_read || !strict_profile) {
                     let read_ctx = exempt_read
                         .then(|| {
                             let mut paths = req.extra_paths.clone();

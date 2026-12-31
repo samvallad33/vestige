@@ -382,8 +382,9 @@ pub(super) fn replay_pending_post_spool_with_timeout(
                     Some("spool replay budget exhausted; deferred remaining entries".into());
                 break;
             }
-            let per_call_retry = startup_retry_ms.min(rem_ms);
-            match try_daemon_reflex_detailed(data_dir, &val, rem_ms, per_call_retry) {
+            let per_line_ms = rem_ms.min(600);
+            let per_call_retry = startup_retry_ms.min(per_line_ms);
+            match try_daemon_reflex_detailed(data_dir, &val, per_line_ms, per_call_retry) {
                 DaemonRpcResult::Ok(_) => {}
                 DaemonRpcResult::ErrorReply(msg) | DaemonRpcResult::BadReply(msg) => {
                     quarantine_poison_line(&dir, &src_name, line, &msg);
