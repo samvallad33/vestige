@@ -304,3 +304,204 @@ fn contract_hints_reach_commands_and_every_way_of_writing_a_file() -> TestResult
     );
     Ok(())
 }
+
+#[test]
+fn remote_url_normalization_handles_uppercase_ipv6_query_and_rejects_local() {
+    assert_eq!(
+        normalize_git_remote_url("HTTPS://GitHub.com/Org/Repo.GIT?ref=main#top"),
+        Some((
+            "github.com/org/repo".to_string(),
+            Some("github.com/org".to_string())
+        ))
+    );
+    assert_eq!(
+        normalize_git_remote_url("ssh://git@[2001:db8::1]:2222/org/repo.git"),
+        Some((
+            "[2001:db8::1]/org/repo".to_string(),
+            Some("[2001:db8::1]/org".to_string())
+        ))
+    );
+    assert_eq!(
+        normalize_git_remote_url("https://[::1]/org/repo.git"),
+        Some(("[::1]/org/repo".to_string(), Some("[::1]/org".to_string())))
+    );
+    assert_eq!(
+        normalize_git_remote_url("https://user:p@ss@github.com/org/repo@v2.git"),
+        Some((
+            "github.com/org/repo@v2".to_string(),
+            Some("github.com/org".to_string())
+        ))
+    );
+    for local in [
+        "file:///home/alice/repos/payments.git",
+        "FILE:///C:/repos/payments.git",
+        "/srv/git/payments.git",
+        "../sibling-repo.git",
+        "./local-repo.git",
+    ] {
+        assert_eq!(normalize_git_remote_url(local), None, "local={local}");
+    }
+}
+
+#[test]
+fn relative_gitdir_worktree_resolves_parent_origin() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let main_repo = td.path().join("main");
+    let wt_repo = td.path().join("wt1");
+    std::fs::create_dir_all(main_repo.join(".git").join("worktrees").join("wt1")).expect("git");
+    std::fs::write(
+        main_repo.join(".git").join("config"),
+        "[remote \"origin\"]\n\turl = https://github.com/samvallad33/payments.git\n",
+    )
+    .expect("cfg");
+    std::fs::create_dir_all(&wt_repo).expect("wt");
+    std::fs::write(wt_repo.join(".git"), "gitdir: ../main/.git/worktrees/wt1\n").expect("dotgit");
+    let scope = RepoScope::new(&wt_repo.to_string_lossy());
+    assert_eq!(
+        scope.canonical_repo(),
+        Some("github.com/samvallad33/payments")
+    );
+    assert_eq!(scope.canonical_org(), Some("github.com/samvallad33"));
+}
+
+#[test]
+fn failure_rsb_and_causal_walk_stay_inside_their_own_repo() -> TestResult {
+    let mut b = Bench::new()?;
+    let api_id = b.save(
+        "api",
+        "API checkout failure lesson",
+        &["file:src/checkout.js"],
+    )?;
+    let web_id = b.save(
+        "web",
+        "Web checkout failure lesson",
+        &["file:src/checkout.js"],
+    )?;
+    let api_cwd = b.path("api");
+    let causes = collect_rsb_cause_ids(
+        &b.storage,
+        "src/checkout.js",
+        "npm test",
+        "Error in src/checkout.js:12",
+        &api_cwd,
+        &["src/checkout.js".to_string()],
+        25,
+    );
+    assert!(causes.contains(&api_id), "api cause missing: {causes:?}");
+    assert!(!causes.contains(&web_id), "web cause leaked: {causes:?}");
+
+    let mut inp = Input::default();
+    inp.session = "s-fail".to_string();
+    inp.agent = "main".to_string();
+    inp.cwd = api_cwd;
+    inp.file = "src/checkout.js".to_string();
+    inp.command = "npm test".to_string();
+    inp.error = "Error in src/checkout.js:12".to_string();
+    let lines = failure_causal_walk_lines(&mut b.g, &inp, &b.storage);
+    assert!(
+        lines.iter().all(|l| !l.contains(&web_id)),
+        "web note leaked into failure walk: {lines:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn normalizes_https_ssh_and_scp_git_remotes_to_canonical_repo_and_org() {
+    let cases = [
+        "https://github.com/SamVallad33/payment-clearinghouse.git",
+        "git@github.com:samvallad33/payment-clearinghouse.git",
+        "ssh://git@github.com/samvallad33/payment-clearinghouse",
+        "https://token@github.com/samvallad33/payment-clearinghouse/",
+    ];
+    for url in cases {
+        let parsed = normalize_git_remote_url(url);
+        assert_eq!(
+            parsed,
+            Some((
+                "github.com/samvallad33/payment-clearinghouse".to_string(),
+                Some("github.com/samvallad33".to_string()),
+            )),
+            "url={url}"
+        );
+    }
+}
+
+#[test]
+fn canonical_repo_matches_across_different_clones_and_isolates_other_repos() {
+    let td1 = tempfile::tempdir().expect("tempdir 1");
+    let td2 = tempfile::tempdir().expect("tempdir 2");
+    let td_other = tempfile::tempdir().expect("tempdir other");
+
+    std::fs::create_dir_all(td1.path().join(".git")).expect("git1");
+    std::fs::write(
+        td1.path().join(".git").join("config"),
+        r#"[remote "origin"]
+	url = git@github.com:samvallad33/payments.git
+"#,
+    )
+    .expect("cfg1");
+
+    std::fs::create_dir_all(td2.path().join(".git")).expect("git2");
+    std::fs::write(
+        td2.path().join(".git").join("config"),
+        r#"[remote "origin"]
+	url = https://github.com/samvallad33/payments.git
+"#,
+    )
+    .expect("cfg2");
+
+    std::fs::create_dir_all(td_other.path().join(".git")).expect("git other");
+    std::fs::write(
+        td_other.path().join(".git").join("config"),
+        r#"[remote "origin"]
+	url = https://github.com/samvallad33/storefront.git
+"#,
+    )
+    .expect("cfg other");
+
+    let scope_clone2 = RepoScope::new(&td2.path().to_string_lossy());
+    let scope_other = RepoScope::new(&td_other.path().to_string_lossy());
+
+    let record_tags = vec![
+        format!("git-root:{}", td1.path().to_string_lossy()),
+        "repo:github.com/samvallad33/payments".to_string(),
+        "org:github.com/samvallad33".to_string(),
+    ];
+    assert!(
+        scope_clone2.matches(&record_tags),
+        "second clone with matching canonical remote must match"
+    );
+    assert!(
+        !scope_other.matches(&record_tags),
+        "different repo in same org must not inherit repo-scoped locks"
+    );
+
+    let org_tags = vec![
+        "scope:org:github.com/samvallad33".to_string(),
+        "repo:github.com/samvallad33/payments".to_string(),
+    ];
+    assert!(
+        scope_other.matches(&org_tags),
+        "explicit scope:org tag must match sibling repos in same org"
+    );
+
+    let global_tags = vec![
+        "scope:user".to_string(),
+        "repo:github.com/other/unrelated".to_string(),
+    ];
+    assert!(scope_other.matches(&global_tags));
+}
+
+#[test]
+fn extracts_api_contract_tags_without_static_assets() {
+    let tags = extract_contract_tags(
+        "POST /api/fx/settle?dry=1 calls /v1/checkout and ignores /api/bundle.js",
+    );
+    assert_eq!(
+        tags,
+        vec![
+            "contract:/api/fx/settle".to_string(),
+            "contract:/v1/checkout".to_string(),
+        ]
+    );
+}

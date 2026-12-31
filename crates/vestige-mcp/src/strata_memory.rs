@@ -710,6 +710,7 @@ impl MemoryStoreSend for StrataMemory {
             || query.starts_with("has:")
             || query.starts_with("conflict:")
             || query.starts_with("closes:")
+            || query.starts_with("contract:")
         {
             let tagged = store.live_node_ids_with_tag(query);
             if !tagged.is_empty() {

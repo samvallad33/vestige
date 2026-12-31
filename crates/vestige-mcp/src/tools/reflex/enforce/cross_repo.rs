@@ -60,13 +60,16 @@ pub(crate) fn extract_contract_tags(text: &str) -> Vec<String> {
                 '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';'
             )
     }) {
-        let candidate = route_path(
-            raw_tok
-                .split(['?', '#'])
-                .next()
-                .unwrap_or("")
-                .trim_end_matches(['.', ':', '!']),
-        );
+        let no_query = raw_tok
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(['.', ':', '!']);
+        let tok = match no_query.split_once('=') {
+            Some((k, v)) if !k.contains(['/', ':']) && !v.is_empty() => v,
+            _ => no_query,
+        };
+        let candidate = route_path(tok);
         let is_api_prefix = candidate.starts_with("/api/")
             || candidate.starts_with("/v1/")
             || candidate.starts_with("/v2/")
@@ -233,14 +236,14 @@ pub(super) fn attach_cross_repo_contract_walk(
         "ReplacementContent",
         &NEW_TEXT_KEYS,
     );
-    let mut scan = inp.command.clone();
-    if let Some(body) = payload {
-        if !scan.is_empty() {
-            scan.push('\n');
+    let mut contracts = extract_contract_tags(&inp.command);
+    if let Some(body) = payload.as_deref() {
+        for tag in extract_contract_tags(body) {
+            if !contracts.contains(&tag) && contracts.len() < 8 {
+                contracts.push(tag);
+            }
         }
-        scan.push_str(&body);
     }
-    let contracts = extract_contract_tags(&scan);
     if contracts.is_empty() {
         return;
     }
@@ -257,9 +260,8 @@ pub(super) fn attach_cross_repo_contract_walk(
         }
     };
     for contract in contracts.into_iter().take(CONTRACTS_PER_CALL) {
-        let mut hits = Vec::new();
-        // Ids rise in write order, so the last one is the newest.
-        for id in storage.resolve_handle(&contract).ids.into_iter().rev() {
+        let mut ranked = Vec::new();
+        for id in storage.resolve_handle(&contract).ids {
             if retired.contains(&id) {
                 continue;
             }
@@ -278,15 +280,19 @@ pub(super) fn attach_cross_repo_contract_walk(
                 .tags
                 .iter()
                 .find_map(|t| t.strip_prefix("repo:"))
-                .unwrap_or("other-repo");
+                .unwrap_or("other-repo")
+                .to_string();
             let clipped = compact_trim(&node.content, 140);
             if !clipped.is_empty() {
-                hits.push(format!("{id} [{origin_repo}]: {clipped}"));
-            }
-            if hits.len() >= NOTES_PER_CONTRACT {
-                break;
+                ranked.push((node.created_at, id, origin_repo, clipped));
             }
         }
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let hits: Vec<String> = ranked
+            .into_iter()
+            .take(NOTES_PER_CONTRACT)
+            .map(|(_, id, origin_repo, clipped)| format!("{id} [{origin_repo}]: {clipped}"))
+            .collect();
         if !hits.is_empty() {
             d.rewrite_notes.push(format!(
                 "Vestige Cross-Repo Contract [{contract}]: {}",
@@ -325,6 +331,7 @@ mod tests {
             "http://[::1]:4173/api/fx/settle",
             "curl -s localhost:4173/api/fx/settle",
             "curl --url=http://localhost:4173/api/fx/settle",
+            "url=/api/fx/settle",
             r#"fetch("http://localhost:4173/api/fx/settle", { method: "POST" })"#,
             "See <http://localhost:4173/api/fx/settle>.",
             "See [settle](http://localhost:4173/api/fx/settle).",

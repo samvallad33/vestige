@@ -174,7 +174,17 @@ pub(super) fn worktree_parent_root(repo_root: &str) -> Option<String> {
         let Some(rest) = line.trim().strip_prefix("gitdir:") else {
             continue;
         };
-        let norm = normalize_repo_tag_path(rest);
+        let trimmed_rest = rest.trim();
+        let resolved_gitdir = if Path::new(trimmed_rest).is_absolute()
+            || has_win_drive_prefix(&trimmed_rest.replace('\\', "/"))
+        {
+            trimmed_rest.to_string()
+        } else {
+            canonicalize_deepest_path(&lexical_collapse_slashes(
+                &Path::new(repo_root).join(trimmed_rest).to_string_lossy(),
+            ))
+        };
+        let norm = normalize_repo_tag_path(&resolved_gitdir);
         if let Some((parent_root, _)) = norm.split_once("/.git/worktrees/") {
             let trimmed = parent_root.trim_end_matches('/');
             if !trimmed.is_empty() {
@@ -195,30 +205,63 @@ pub(crate) struct RepoScope {
 /// Normalize any git remote URL (`https://`, `ssh://`, `git@host:org/repo.git`) into
 /// a canonical lowercase `host/org/repo` identifier plus optional parent `org` (`host/org`).
 pub(crate) fn normalize_git_remote_url(raw: &str) -> Option<(String, Option<String>)> {
-    let mut s = raw.trim();
-    if s.is_empty() {
+    let trimmed = raw.trim().split(['?', '#']).next().unwrap_or("").trim();
+    if trimmed.is_empty() {
         return None;
     }
+    let low = trimmed.to_ascii_lowercase();
+    // Reject file:// and local/relative filesystem remotes.
+    if low.starts_with("file://")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with('~')
+        || has_win_drive_prefix(&trimmed.replace('\\', "/"))
+    {
+        return None;
+    }
+    let mut s = low.as_str();
+    let mut had_scheme = false;
     for scheme in ["https://", "http://", "ssh://", "git://"] {
         if let Some(rest) = s.strip_prefix(scheme) {
             s = rest;
+            had_scheme = true;
             break;
         }
     }
-    if let Some((_, after_at)) = s.split_once('@')
-        && !after_at.is_empty()
-    {
-        s = after_at;
+    if !had_scheme && s.contains("://") {
+        return None;
     }
-    // Convert SCP-style `github.com:org/repo.git` to `github.com/org/repo.git`.
-    let normalized = if let Some((host, path)) = s.split_once(':') {
+    // Strip userinfo (`user:pass@`) only within the authority (before the first `/`).
+    let auth_end = s.find('/').unwrap_or(s.len());
+    if let Some((auth, rest)) = s.split_at_checked(auth_end)
+        && let Some((_, host_part)) = auth.rsplit_once('@')
+        && !host_part.is_empty()
+    {
+        s = &s[auth.len() - host_part.len()..];
+        let _ = rest;
+    }
+    // Handle bracketed IPv6 (`[::1]:2222/org/repo`) and SCP/port syntax (`host:org/repo`, `host:443/org/repo`).
+    let normalized = if let Some(after_open) = s.strip_prefix('[') {
+        let (v6_host, rest) = after_open.split_once(']')?;
+        let path = if let Some(after_colon) = rest.strip_prefix(':') {
+            if let Some((port, tail)) = after_colon.split_once('/')
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+            {
+                tail
+            } else {
+                after_colon.trim_start_matches('/')
+            }
+        } else {
+            rest.trim_start_matches('/')
+        };
+        format!("[{v6_host}]/{path}")
+    } else if let Some((host, path)) = s.split_once(':') {
         if !host.is_empty() && !host.contains('/') && !path.is_empty() {
-            // Skip explicit port numbers like `github.com:443/org/repo`.
-            if let Some((_, after_port)) = path.split_once('/')
-                && path
-                    .split('/')
-                    .next()
-                    .is_some_and(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+            if let Some((port, after_port)) = path.split_once('/')
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
             {
                 format!("{host}/{after_port}")
             } else {
@@ -230,10 +273,7 @@ pub(crate) fn normalize_git_remote_url(raw: &str) -> Option<(String, Option<Stri
     } else {
         s.to_string()
     };
-    let cleaned = normalized
-        .replace('\\', "/")
-        .trim_matches('/')
-        .to_ascii_lowercase();
+    let cleaned = normalized.replace('\\', "/").trim_matches('/').to_string();
     let without_git = cleaned
         .strip_suffix(".git")
         .unwrap_or(&cleaned)
@@ -253,6 +293,10 @@ pub(crate) fn normalize_git_remote_url(raw: &str) -> Option<(String, Option<Stri
 pub(crate) fn canonical_git_remote_for_root(repo_root: &str) -> Option<(String, Option<String>)> {
     let config_root = worktree_parent_root(repo_root).unwrap_or_else(|| repo_root.to_string());
     let config_path = Path::new(&config_root).join(".git").join("config");
+    let meta = std::fs::symlink_metadata(&config_path).ok()?; // SILENT-OK: non-git dirs or unreadable .git/config fall back to local root
+    if !meta.file_type().is_file() || meta.len() > 262_144 {
+        return None;
+    }
     let text = std::fs::read_to_string(&config_path).ok()?; // SILENT-OK: non-git dirs or unreadable .git/config fall back to local root
     let mut in_origin = false;
     for raw_line in text.lines() {
@@ -268,8 +312,9 @@ pub(crate) fn canonical_git_remote_for_root(repo_root: &str) -> Option<(String, 
         if in_origin
             && let Some((key, val)) = line.split_once('=')
             && key.trim().eq_ignore_ascii_case("url")
+            && let Some(parsed) = normalize_git_remote_url(val)
         {
-            return normalize_git_remote_url(val);
+            return Some(parsed);
         }
     }
     None
@@ -381,16 +426,16 @@ impl RepoScope {
         let mut git_roots = Vec::new();
         let mut named_repos = Vec::new();
         let mut scope_orgs = Vec::new();
+        let mut is_owner = false;
         for tag in tags {
             let low = tag.trim().to_ascii_lowercase();
-            if matches!(
-                low.as_str(),
-                "scope:user" | "scope:global" | "owner-rule" | "owner-directive"
-            ) {
+            if matches!(low.as_str(), "scope:user" | "scope:global") {
                 return true;
             }
-            if let Some(v) = low.strip_prefix("scope:org:") {
-                let norm = v.trim().trim_matches('/').to_string();
+            if matches!(low.as_str(), "owner-rule" | "owner-directive") {
+                is_owner = true;
+            } else if let Some(v) = low.strip_prefix("scope:org:") {
+                let norm = v.trim().replace('\\', "/").trim_matches('/').to_string();
                 if !norm.is_empty() {
                     scope_orgs.push(norm);
                 }
@@ -404,11 +449,16 @@ impl RepoScope {
                 .or_else(|| tag.strip_prefix("project:"))
                 .or_else(|| tag.strip_prefix("codebase:"))
             {
-                let norm = normalize_repo_tag_path(v);
+                let norm = normalize_git_remote_url(v)
+                    .map(|(canon, _)| canon)
+                    .unwrap_or_else(|| normalize_repo_tag_path(v));
                 if !norm.is_empty() {
                     named_repos.push(norm);
                 }
             }
+        }
+        if is_owner && scope_orgs.is_empty() && git_roots.is_empty() && named_repos.is_empty() {
+            return true;
         }
         if !scope_orgs.is_empty()
             && let Some(ref cur_org) = here.canonical_org
@@ -429,10 +479,13 @@ impl RepoScope {
         }
         if !named_repos.is_empty() {
             return named_repos.iter().any(|r| {
-                is_here(r) || (!r.contains('/') && !here.leaf.is_empty() && *r == here.leaf)
+                is_here(r)
+                    || (!r.contains('/')
+                        && !here.leaf.is_empty()
+                        && r.eq_ignore_ascii_case(&here.leaf))
             });
         }
-        true
+        scope_orgs.is_empty()
     }
 }
 
@@ -452,110 +505,4 @@ pub(super) fn check_counterfactual_rejected_alternatives(
     check_counterfactual_rejected_alternatives_with_scope(
         storage, norm_file, candidate, old_text, new_body, &repo, None,
     )
-}
-
-#[cfg(test)]
-mod cross_repo_scope_tests {
-    use super::*;
-
-    #[test]
-    fn normalizes_https_ssh_and_scp_git_remotes_to_canonical_repo_and_org() {
-        let cases = [
-            "https://github.com/SamVallad33/payment-clearinghouse.git",
-            "git@github.com:samvallad33/payment-clearinghouse.git",
-            "ssh://git@github.com/samvallad33/payment-clearinghouse",
-            "https://token@github.com/samvallad33/payment-clearinghouse/",
-        ];
-        for url in cases {
-            let parsed = normalize_git_remote_url(url);
-            assert_eq!(
-                parsed,
-                Some((
-                    "github.com/samvallad33/payment-clearinghouse".to_string(),
-                    Some("github.com/samvallad33".to_string()),
-                )),
-                "url={url}"
-            );
-        }
-    }
-
-    #[test]
-    fn canonical_repo_matches_across_different_clones_and_isolates_other_repos() {
-        let td1 = tempfile::tempdir().expect("tempdir 1");
-        let td2 = tempfile::tempdir().expect("tempdir 2");
-        let td_other = tempfile::tempdir().expect("tempdir other");
-
-        std::fs::create_dir_all(td1.path().join(".git")).expect("git1");
-        std::fs::write(
-            td1.path().join(".git").join("config"),
-            r#"[remote "origin"]
-	url = git@github.com:samvallad33/payments.git
-"#,
-        )
-        .expect("cfg1");
-
-        std::fs::create_dir_all(td2.path().join(".git")).expect("git2");
-        std::fs::write(
-            td2.path().join(".git").join("config"),
-            r#"[remote "origin"]
-	url = https://github.com/samvallad33/payments.git
-"#,
-        )
-        .expect("cfg2");
-
-        std::fs::create_dir_all(td_other.path().join(".git")).expect("git other");
-        std::fs::write(
-            td_other.path().join(".git").join("config"),
-            r#"[remote "origin"]
-	url = https://github.com/samvallad33/storefront.git
-"#,
-        )
-        .expect("cfg other");
-
-        let scope_clone2 = RepoScope::new(&td2.path().to_string_lossy());
-        let scope_other = RepoScope::new(&td_other.path().to_string_lossy());
-
-        let record_tags = vec![
-            format!("git-root:{}", td1.path().to_string_lossy()),
-            "repo:github.com/samvallad33/payments".to_string(),
-            "org:github.com/samvallad33".to_string(),
-        ];
-        assert!(
-            scope_clone2.matches(&record_tags),
-            "second clone with matching canonical remote must match"
-        );
-        assert!(
-            !scope_other.matches(&record_tags),
-            "different repo in same org must not inherit repo-scoped locks"
-        );
-
-        let org_tags = vec![
-            "scope:org:github.com/samvallad33".to_string(),
-            "repo:github.com/samvallad33/payments".to_string(),
-        ];
-        assert!(
-            scope_other.matches(&org_tags),
-            "explicit scope:org tag must match sibling repos in same org"
-        );
-
-        let global_tags = vec![
-            "scope:user".to_string(),
-            "repo:github.com/other/unrelated".to_string(),
-        ];
-        assert!(scope_other.matches(&global_tags));
-    }
-
-    #[test]
-    fn extracts_api_contract_tags_without_static_assets() {
-        let tags = extract_contract_tags(
-            "POST /api/fx/settle?dry=1 calls /v1/checkout and ignores /api/bundle.js",
-        );
-        assert_eq!(
-            tags,
-            vec![
-                "contract:/api/fx/settle".to_string(),
-                "contract:/v1/checkout".to_string(),
-            ]
-        );
-    }
 }

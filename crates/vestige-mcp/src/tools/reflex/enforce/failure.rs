@@ -10,6 +10,7 @@ pub(super) fn collect_rsb_cause_ids(
     scan_limit: usize,
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let repo_scope = RepoScope::new(cwd);
     let retired = storage.superseded_node_ids().unwrap_or_default(); // SILENT-OK: on error old lessons stay in force, which is stricter
     let mut push_live = |id: &str| {
         if !retired.contains(id)
@@ -17,6 +18,7 @@ pub(super) fn collect_rsb_cause_ids(
             && let Ok(Some(node)) = storage.get_node(id)
             && node.suppression_count == 0
             && node.is_currently_valid()
+            && repo_scope.matches(&node.tags)
             && !node.tags.iter().any(|t| {
                 t == crate::commit_receipt::AUTO_TAG
                     || t == crate::commit_receipt::RECEIPT_TAG
@@ -56,13 +58,18 @@ pub(super) fn collect_rsb_cause_ids(
     let mut start_points: Vec<Value> = Vec::new();
     let mut seen_sp: HashSet<String> = HashSet::new();
     let mut push_sp = |sp: &mut Vec<Value>, handle: &str, limit: usize| {
-        for id in storage
-            .resolve_handle(handle)
-            .ids
-            .into_iter()
-            .rev()
-            .take(limit)
-        {
+        let mut added = 0usize;
+        for id in storage.resolve_handle(handle).ids.into_iter().rev() {
+            if added >= limit {
+                break;
+            }
+            let Ok(Some(node)) = storage.get_node(&id) else {
+                continue;
+            };
+            if !repo_scope.matches(&node.tags) {
+                continue;
+            }
+            added += 1;
             if seen_sp.insert(id.clone()) && sp.len() < 16 {
                 sp.push(json!({"kind": "logged_write", "node_id": id}));
             }
@@ -346,16 +353,22 @@ pub(super) fn failure_causal_walk_lines(
         .replace('\\', "/")
         .trim_end_matches('/')
         .to_string();
+    let repo_scope = RepoScope::new(&inp.cwd);
     let mut start_points: Vec<Value> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut push_resolved = |out: &mut Vec<Value>, handle: &str, limit: usize| {
-        for id in storage
-            .resolve_handle(handle)
-            .ids
-            .into_iter()
-            .rev()
-            .take(limit)
-        {
+        let mut added = 0usize;
+        for id in storage.resolve_handle(handle).ids.into_iter().rev() {
+            if added >= limit {
+                break;
+            }
+            let Ok(Some(node)) = storage.get_node(&id) else {
+                continue;
+            };
+            if !repo_scope.matches(&node.tags) {
+                continue;
+            }
+            added += 1;
             if seen_ids.insert(id.clone()) && out.len() < 12 {
                 out.push(json!({"kind": "logged_write", "node_id": id}));
             }
@@ -394,6 +407,11 @@ pub(super) fn failure_causal_walk_lines(
                 continue;
             };
             if held.contains(id) {
+                continue;
+            }
+            if let Ok(Some(node)) = storage.get_node(id)
+                && !repo_scope.matches(&node.tags)
+            {
                 continue;
             }
             let snippet = v_str(cause, &["content_preview", "content"])
