@@ -1842,7 +1842,10 @@ fn run_dispatch_cmd(args: &[String]) {
             } else {
                 format_dispatch_context(&rt_lower, "UserPromptSubmit", &combined)
             };
-            if ctx_out.is_none() && !daemon_answered && !combined.trim().is_empty() {
+            if (ctx_out.is_none() || rt_lower == "cursor")
+                && !daemon_answered
+                && !combined.trim().is_empty()
+            {
                 sys_msgs.push(combined);
             }
             let sys_combined = (!sys_msgs.is_empty()).then(|| sys_msgs.join(" "));
