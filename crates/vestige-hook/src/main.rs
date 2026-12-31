@@ -2174,6 +2174,8 @@ fn run_dispatch_cmd(args: &[String]) {
         "notification"
             | "taskstart"
             | "task_start"
+            | "taskcancel"
+            | "task_cancel"
             | "agentspawn"
             | "agent_spawn"
             | "erroroccurred"
@@ -2232,6 +2234,8 @@ fn run_dispatch_cmd(args: &[String]) {
         ev_lower.as_str(),
         "sessionstart"
             | "session_start"
+            | "taskresume"
+            | "task_resume"
             | "subagentstart"
             | "subagent_start"
             | "subagentstop"
@@ -2257,7 +2261,7 @@ fn run_dispatch_cmd(args: &[String]) {
             | "aftershellexecution"
     ) {
         let canonical_ev = match ev_lower.as_str() {
-            "sessionstart" | "session_start" => "SessionStart",
+            "sessionstart" | "session_start" | "taskresume" | "task_resume" => "SessionStart",
             "subagentstart" | "subagent_start" => "SubagentStart",
             "subagentstop" | "subagent_stop" => "SubagentStop",
             "posttoolusefailure" => "PostToolUseFailure",
@@ -3123,6 +3127,14 @@ fn run_dispatch_cmd(args: &[String]) {
                     emit_dispatch_allow(&rt_lower, None);
                 } else if !strict_profile && !seatbelt::is_default_seatbelt_rule(&rule_code) {
                     let demoted_ctx = format_dispatch_context(&rt_lower, "PreToolUse", &reason);
+                    if demoted_ctx.is_none()
+                        && matches!(
+                            rt_lower.as_str(),
+                            "antigravity" | "agy" | "gemini" | "gemini-cli"
+                        )
+                    {
+                        queue_pending_read_ctx(&data_dir, &session_id, &reason);
+                    }
                     emit_dispatch_allow(&rt_lower, demoted_ctx);
                 } else {
                     emit_dispatch_output(format_dispatch_pretool_deny(

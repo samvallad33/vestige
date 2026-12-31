@@ -204,6 +204,46 @@ pub fn scan_scope(
     scope: &str,
     wanted: &BTreeSet<Identity>,
 ) -> Result<ScopeScan, String> {
+    let references_wanted = wanted.iter().any(|id| id.kind != IdentityKind::Tag);
+    if !references_wanted
+        && let Some(scan) = crate::strata_memory::read_store(storage, |store| {
+            let mut candidate_ids: BTreeSet<String> = BTreeSet::new();
+            for ident in wanted {
+                for id in store.live_node_ids_with_tag(&ident.value) {
+                    candidate_ids.insert(id);
+                }
+            }
+            let mut holders = Vec::new();
+            for id in candidate_ids {
+                if let Some(rec) = store.node_record(&id)
+                    && rec.scope == scope
+                    && rec.is_live()
+                    && rec.superseded_by.is_none()
+                {
+                    let identities: Vec<Identity> = extract_identities("", &rec.tags)
+                        .into_iter()
+                        .filter(|ident| wanted.contains(ident))
+                        .collect();
+                    if !identities.is_empty() {
+                        let created_at = chrono::DateTime::from_timestamp_millis(rec.created_at_ms)
+                            .unwrap_or_else(chrono::Utc::now);
+                        holders.push(Holder {
+                            id: rec.id.clone(),
+                            created_at,
+                            identities,
+                        });
+                    }
+                }
+            }
+            holders.sort_by(|a, b| a.id.cmp(&b.id));
+            ScopeScan {
+                scope_size: store.node_count(),
+                holders,
+            }
+        })
+    {
+        return Ok(scan);
+    }
     let nodes = storage
         .get_all_nodes_in_scope(scope, i32::MAX, 0)
         .map_err(|err| format!("could not read scope '{scope}': {err}"))?;
@@ -211,7 +251,6 @@ pub fn scan_scope(
         scope_size: nodes.len(),
         holders: Vec::new(),
     };
-    let references_wanted = wanted.iter().any(|id| id.kind != IdentityKind::Tag);
     for node in nodes {
         let content = if references_wanted {
             node.content.as_str()

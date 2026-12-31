@@ -348,5 +348,14 @@ impl TurnLedger {
             || !self.researched.is_empty()
             || self.research_saved
             || !self.touched_repo_roots.is_empty()
+            || self.amnesia_guard
+            || !self.omitted_rule_ids.is_empty()
+            || self.storage_error_pending.is_some()
+            || !self.labile_anchors.is_empty()
+            || !self.reads_without_walk_by_target.is_empty()
+            || self.unwalked_reads_total > 0
+            || !self.walked_targets.is_empty()
+            || !self.active_file_leases.is_empty()
+            || self.external_fails_without_research > 0
     }
 }

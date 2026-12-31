@@ -125,7 +125,16 @@ pub(super) fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
         ],
     )
     .or_else(|| v.get("command"));
-    let command = raw_cmd_val.and_then(Value::as_str).map(str::to_string);
+    let command = raw_cmd_val.and_then(|val| {
+        if let Some(s) = val.as_str() {
+            Some(s.to_string())
+        } else if let Some(arr) = val.as_array() {
+            let parts: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+            (!parts.is_empty()).then(|| parts.join(" "))
+        } else {
+            None
+        }
+    });
 
     let mut file_path = extract_primary_path_val(&input)
         .or_else(|| v.get("file_path"))

@@ -241,7 +241,13 @@ pub(super) fn check_encoded_pipe_exec_ast(segs: &[ParsedSeg]) -> bool {
 }
 
 fn extract_host_from_arg(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim().trim_matches(['"', '\'']);
+    let mut trimmed = raw.trim().trim_matches(['"', '\'']);
+    if let Some(rest) = trimmed
+        .strip_prefix("--url=")
+        .or_else(|| trimmed.strip_prefix("--URL="))
+    {
+        trimmed = rest.trim().trim_matches(['"', '\'']);
+    }
     if trimmed.is_empty() || trimmed.starts_with('-') {
         return None;
     }
@@ -254,10 +260,10 @@ fn extract_host_from_arg(raw: &str) -> Option<&str> {
     let authority = if let Some(rest) = after_scheme {
         rest.split(['/', '?', '#']).next().unwrap_or(rest)
     } else {
-        if trimmed.contains('/') || trimmed.contains('=') {
+        if trimmed.starts_with('/') || trimmed.starts_with('.') || trimmed.contains('=') {
             return None;
         }
-        trimmed
+        trimmed.split(['/', '?', '#']).next().unwrap_or(trimmed)
     };
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
     if let Some(bracket_rest) = host_port.strip_prefix('[') {

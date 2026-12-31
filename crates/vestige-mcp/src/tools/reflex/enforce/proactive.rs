@@ -302,17 +302,6 @@ pub(super) fn proactive_handle_lines(
         }
     }
 
-    let mut rsb_receipts = match storage.salience_receipts() {
-        Ok(v) => v,
-        Err(err) => {
-            tracing::warn!(error = %err, "proactive RSB lookup failed loading salience receipts");
-            Vec::new()
-        }
-    };
-    rsb_receipts.sort_by_key(|r| {
-        std::cmp::Reverse(r.get("timestamp_ms").and_then(Value::as_i64).unwrap_or(0))
-    });
-
     candidates.sort_by_key(|(prio, _)| *prio);
     if candidates.len() > MAX_PROACTIVE_LINES {
         let mut kept = Vec::with_capacity(MAX_PROACTIVE_LINES);
@@ -348,6 +337,13 @@ pub(super) fn proactive_handle_lines(
         records.push(rec);
     }
     s.ledger.last_proactive_injections.extend(records);
+    let rsb_receipts = match storage.salience_receipts() {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(error = %err, "proactive RSB lookup failed loading salience receipts");
+            Vec::new()
+        }
+    };
     lines.extend(rsb_receipt_lines_from(&rsb_receipts, &matched_ids, 2));
     lines
 }

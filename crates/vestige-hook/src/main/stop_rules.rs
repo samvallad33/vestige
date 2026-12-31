@@ -266,6 +266,8 @@ fn quarantine_poison_line(dir: &Path, src_name: &str, raw_line: &str, reason: &s
     }
 }
 
+const MAX_SPOOL_ATTEMPTS: u64 = 3;
+
 pub(super) fn replay_pending_post_spool_with_timeout(
     data_dir: &Path,
     timeout_ms: u64,
@@ -282,7 +284,29 @@ pub(super) fn replay_pending_post_spool_with_timeout(
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
         .collect();
+    if files.is_empty() {
+        return Ok(());
+    }
     files.sort();
+    // Non-blocking lockfile prevents concurrent hook bursts from stampeding the same spool file.
+    let _lock_guard = match fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(".replay.lock"))
+    {
+        Ok(fh) => {
+            if fh.try_lock().is_err() {
+                return Ok(());
+            }
+            Some(fh)
+        }
+        Err(err) => {
+            eprintln!("vestige-hook: could not open spool replay lock: {err}");
+            None
+        }
+    };
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     for path in files {
         let src_name = path
@@ -290,18 +314,32 @@ pub(super) fn replay_pending_post_spool_with_timeout(
             .and_then(|s| s.to_str())
             .unwrap_or("spool")
             .to_string();
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| format!("read `{}` failed: {e}", path.display()))?;
-        let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+        let raw = match fs::read_to_string(&path) {
+            Ok(r) => r,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("read `{}` failed: {e}", path.display())),
+        };
+        let lines: Vec<String> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(ToString::to_string)
+            .collect();
         if lines.is_empty() {
             let _ = fs::remove_file(&path);
             continue;
         }
+        let mut deferred: Vec<String> = Vec::new();
+        let mut abort_err: Option<String> = None;
         for (idx, line) in lines.iter().enumerate() {
-            let Ok(val) = serde_json::from_str::<Value>(line) else {
+            let Ok(mut val) = serde_json::from_str::<Value>(line) else {
                 quarantine_poison_line(&dir, &src_name, line, "invalid_json");
                 continue;
             };
+            let attempts = val
+                .as_object_mut()
+                .and_then(|obj| obj.remove("_spool_attempts"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
             let rem_ms = u64::try_from(
                 deadline
                     .saturating_duration_since(Instant::now())
@@ -309,11 +347,10 @@ pub(super) fn replay_pending_post_spool_with_timeout(
             )
             .unwrap_or(0);
             if rem_ms == 0 {
-                let rem = lines.get(idx..).unwrap_or(&[]).join("\n");
-                if !rem.is_empty() {
-                    let _ = fs::write(&path, format!("{rem}\n")); // SILENT-OK: best-effort persist remaining spool lines before returning Err
-                }
-                return Err("spool replay budget exhausted; deferred remaining entries".into());
+                deferred.extend(lines.get(idx..).unwrap_or(&[]).iter().cloned());
+                abort_err =
+                    Some("spool replay budget exhausted; deferred remaining entries".into());
+                break;
             }
             let per_call_retry = startup_retry_ms.min(rem_ms);
             match try_daemon_reflex_detailed(data_dir, &val, rem_ms, per_call_retry) {
@@ -322,17 +359,39 @@ pub(super) fn replay_pending_post_spool_with_timeout(
                     quarantine_poison_line(&dir, &src_name, line, &msg);
                 }
                 DaemonRpcResult::Timeout(msg) | DaemonRpcResult::Unreachable(msg) => {
-                    let rem = lines.get(idx..).unwrap_or(&[]).join("\n");
-                    if !rem.is_empty() {
-                        let _ = fs::write(&path, format!("{rem}\n")); // SILENT-OK: best-effort persist remaining spool lines before returning Err
+                    let next_attempts = attempts.saturating_add(1);
+                    if next_attempts >= MAX_SPOOL_ATTEMPTS {
+                        quarantine_poison_line(
+                            &dir,
+                            &src_name,
+                            line,
+                            &format!("max_retries_exceeded({next_attempts}): {msg}"),
+                        );
+                        continue;
                     }
-                    return Err(format!(
-                        "failed replaying offline PostToolUse spool ({msg}); refusing stale state"
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("_spool_attempts".to_string(), Value::from(next_attempts));
+                    }
+                    if let Ok(updated) = serde_json::to_string(&val) {
+                        deferred.push(updated);
+                    }
+                    deferred.extend(lines.get(idx + 1..).unwrap_or(&[]).iter().cloned());
+                    abort_err = Some(format!(
+                        "failed replaying offline PostToolUse spool ({msg}); attempt {next_attempts}/{MAX_SPOOL_ATTEMPTS}"
                     ));
+                    break;
                 }
             }
         }
-        let _ = fs::remove_file(&path);
+        if deferred.is_empty() {
+            let _ = fs::remove_file(&path); // SILENT-OK: best-effort cleanup of drained spool file
+        } else {
+            let body = deferred.join("\n");
+            let _ = fs::write(&path, format!("{body}\n")); // SILENT-OK: persist remaining spool lines with updated retry counters
+        }
+        if let Some(err) = abort_err {
+            return Err(err);
+        }
     }
     Ok(())
 }

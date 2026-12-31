@@ -125,16 +125,30 @@ impl Input {
                 );
             }
         }
-        let cwd_top = field(
-            a,
-            &[
-                "cwd",
-                "Cwd",
-                "workdir",
-                "working_directory",
-                "workingDirectory",
-            ],
-        );
+        let cwd_top = {
+            let direct = field(
+                a,
+                &[
+                    "cwd",
+                    "Cwd",
+                    "workdir",
+                    "working_directory",
+                    "workingDirectory",
+                ],
+            );
+            if direct.is_empty() {
+                raw(
+                    a,
+                    &[
+                        "/workspace_roots/0",
+                        "/workspaceRoots/0",
+                        "/workspacePaths/0",
+                    ],
+                )
+            } else {
+                direct
+            }
+        };
         Input {
             action: if action.is_empty() {
                 "hook".into()

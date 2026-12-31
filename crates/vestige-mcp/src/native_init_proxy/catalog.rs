@@ -31,6 +31,8 @@ pub(super) fn build_catalog(home: &Path, explicit_home: bool) -> Vec<RuntimeSpec
         "preToolUse",
         "postToolUse",
         "postToolUseFailure",
+        "afterFileEdit",
+        "afterShellExecution",
         "subagentStart",
         "subagentStop",
         "preCompact",

@@ -331,7 +331,9 @@ pub(super) fn collect_active_conflict_holds_scoped(
     scope_filter: Option<&str>,
 ) -> Vec<(String, String)> {
     type PairSet = BTreeSet<(String, String)>;
-    let (mut pairs, untangled): (PairSet, PairSet) = with_kernel(storage, true, false, |_, k| {
+    // O(H) lookup directly from hydrated/incrementally-maintained KernelState.conflict_holds
+    // (hydrated once per store and updated on ingest/suppression — never full-scan N nodes on PreToolUse/Stop).
+    let (pairs, untangled): (PairSet, PairSet) = with_kernel(storage, true, false, |_, k| {
         let p = k
             .conflict_holds
             .iter()
@@ -343,53 +345,6 @@ pub(super) fn collect_active_conflict_holds_scoped(
             .collect();
         (p, k.untangled_pairs.clone())
     });
-
-    let nodes_res = match scope_filter.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(sc) => storage.get_all_nodes_in_scope(sc, i32::MAX, 0),
-        None => storage.get_all_nodes(i32::MAX, 0),
-    };
-    match nodes_res {
-        Ok(nodes) => {
-            let conns = match storage.get_all_connections() {
-                Ok(c) => c,
-                Err(err) => {
-                    tracing::error!(error = %err, "conflict hold scan failed to load connections");
-                    Vec::new()
-                }
-            };
-            let edge_index = build_edge_index(conns);
-            let non_tangle_ids: HashSet<String> = nodes
-                .iter()
-                .filter(|n| is_non_tangle_node(n, edges_of(&edge_index, &n.id)))
-                .map(|n| n.id.clone())
-                .collect();
-            for node in &nodes {
-                if retired.contains(&node.id) {
-                    continue;
-                }
-                for e in edges_of(&edge_index, &node.id) {
-                    if let Some(partner) = edge_tension_partner(&node.id, e, &non_tangle_ids)
-                        && !retired.contains(partner)
-                        && !untangled.contains(&canonical_pair(&node.id, partner))
-                    {
-                        pairs.insert((node.id.clone(), partner.to_string()));
-                    }
-                }
-                for tag in &node.tags {
-                    if let Some(partner) = tag.strip_prefix("conflict:")
-                        && !partner.is_empty()
-                        && !retired.contains(partner)
-                        && !untangled.contains(&canonical_pair(&node.id, partner))
-                    {
-                        pairs.insert((node.id.clone(), partner.to_string()));
-                    }
-                }
-            }
-        }
-        Err(err) => {
-            tracing::error!(error = %err, "conflict hold scan failed to load nodes; retaining persisted holds");
-        }
-    }
 
     let in_requested_scope = |id: &str| -> bool {
         match scope_filter.map(str::trim).filter(|s| !s.is_empty()) {

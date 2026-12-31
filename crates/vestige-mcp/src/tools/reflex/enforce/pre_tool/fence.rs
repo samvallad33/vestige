@@ -299,7 +299,6 @@ fn attach_kernel_auto_walk(
         if let Some(line) = summary {
             let s = g.session(&inp.session);
             push_unique(&mut s.ledger.walked_targets, &norm);
-            s.ledger.causal_walk_satisfied_this_turn = true;
             d.rewrite_notes.push(line);
         }
     }
@@ -348,27 +347,85 @@ pub(super) fn check_workflow_gates(g: &mut Global, inp: &Input, d: &mut HostDeci
     false
 }
 
+fn extract_cmd_rule_handles(command: &str) -> Vec<String> {
+    let mut handles: Vec<String> = Vec::new();
+    let mut push_h = |h: String| {
+        if !h.is_empty() && !handles.iter().any(|x| x == &h) {
+            handles.push(h);
+        }
+    };
+    // Split chained segments (`&&`, `||`, `;`, `|`, newlines) and strip quotes/wrappers (`env`, `FOO=1`, `bash -c`).
+    let normalized = command
+        .replace("&&", "\n")
+        .replace("||", "\n")
+        .replace([';', '|'], "\n");
+    for seg in normalized.lines() {
+        let raw_tokens: Vec<String> = seg
+            .split_whitespace()
+            .map(|t| t.trim_matches(['\"', '\'', '`', '(', ')']).to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if raw_tokens.is_empty() {
+            continue;
+        }
+        let mut idx = 0usize;
+        while let Some(tok) = raw_tokens.get(idx).map(String::as_str) {
+            let low = tok.to_ascii_lowercase();
+            let bare = low.rsplit(['/', '\\']).next().unwrap_or(low.as_str());
+            if bare.contains('=') && !bare.starts_with('-') {
+                idx += 1;
+                continue;
+            }
+            if matches!(bare, "env" | "command" | "exec" | "nohup" | "sudo" | "time") {
+                idx += 1;
+                while raw_tokens.get(idx).is_some_and(|t| t.starts_with('-')) {
+                    idx += 1;
+                }
+                continue;
+            }
+            if matches!(bare, "sh" | "bash" | "zsh" | "dash" | "ksh")
+                && raw_tokens
+                    .get(idx + 1)
+                    .is_some_and(|f| f == "-c" || f == "-lc")
+            {
+                let rest = raw_tokens.get(idx + 2..).unwrap_or(&[]).join(" ");
+                for sub in extract_cmd_rule_handles(&rest) {
+                    push_h(sub);
+                }
+                break;
+            }
+            if !bare.is_empty() {
+                push_h(format!("cmd:{bare}"));
+                push_h(bare.to_string());
+                if let Some(sub) = raw_tokens.get(idx + 1)
+                    && !sub.starts_with('-')
+                {
+                    let sub_low = sub.to_ascii_lowercase();
+                    push_h(format!("cmd:{bare} {sub_low}"));
+                }
+            }
+            break;
+        }
+        for pair in raw_tokens.windows(2) {
+            if let [flag, val] = pair
+                && matches!(flag.as_str(), "--profile" | "--target")
+            {
+                push_h(val.to_ascii_lowercase());
+            }
+        }
+        if raw_tokens.iter().any(|t| t == "--release") {
+            push_h("--release".to_string());
+        }
+    }
+    handles
+}
+
 pub(super) fn cmd_rule_deny_reason(inp: &Input, storage: &Storage) -> Option<String> {
     if inp.no_enforce || !pairing::is_shell(&inp.tool) || inp.command.trim().is_empty() {
         return None;
     }
-    let tokens: Vec<&str> = inp.command.split_whitespace().collect();
-    let mut cmd_handles: Vec<String> = Vec::new();
-    if let Some(bin) = tokens.first() {
-        let bare = bin.rsplit(['/', '\\']).next().unwrap_or(bin);
-        cmd_handles.push(format!("cmd:{bare}"));
-        cmd_handles.push(bare.to_string());
-    }
-    for pair in tokens.windows(2) {
-        if let [flag, val] = pair
-            && matches!(*flag, "--profile" | "--target")
-        {
-            cmd_handles.push((*val).to_string());
-        }
-    }
-    if tokens.contains(&"--release") {
-        cmd_handles.push("--release".to_string());
-    }
+    let scope = crate::tools::reflex::RepoScope::new(&inp.cwd);
+    let cmd_handles = extract_cmd_rule_handles(&inp.command);
     let retired = match storage.superseded_node_ids() {
         Ok(set) => set,
         Err(err) => {
@@ -384,6 +441,7 @@ pub(super) fn cmd_rule_deny_reason(inp: &Input, storage: &Storage) -> Option<Str
             if let Ok(Some(node)) = storage.get_node(&id)
                 && node.suppression_count == 0
                 && node.is_currently_valid()
+                && scope.matches(&node.tags)
             {
                 let is_authority = node.node_type == "rule"
                     || node

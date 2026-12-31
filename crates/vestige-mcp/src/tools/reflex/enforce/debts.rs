@@ -308,7 +308,7 @@ pub(super) fn debts(
     {
         let (reverted, disk_debts) = {
             let s = g.session(&inp.session);
-            let rev = verify_effect_snapshots(&mut s.ledger, storage.as_ref(), &inp.cwd, true);
+            let rev = verify_effect_snapshots(&mut s.ledger, storage.as_ref(), &inp.cwd, false);
             (rev, s.ledger.rejected_disk_debts.clone())
         };
         reasons.extend(reverted);

@@ -270,6 +270,43 @@ pub(super) fn process_unwrapped_command(
             return;
         };
         let exe = exe_basename(head);
+        if exe == "env" {
+            let mut j = 1usize;
+            while let Some(w) = unquoted.get(j) {
+                if w == "--" {
+                    break;
+                }
+                if matches!(w.as_str(), "-S" | "--split-string") {
+                    if let (Some(raw_arg), Some(clean_arg)) =
+                        (raw_slice.get(j + 1), unquoted.get(j + 1))
+                    {
+                        parse_script_word(raw_arg, clean_arg, depth, analysis);
+                    } else {
+                        analysis.has_dynamic_write = true;
+                    }
+                    j += 2;
+                    continue;
+                }
+                if let Some(clean_arg) = w.strip_prefix("--split-string=") {
+                    let raw_arg = raw_slice
+                        .get(j)
+                        .and_then(|r| r.strip_prefix("--split-string="))
+                        .unwrap_or(clean_arg);
+                    parse_script_word(raw_arg, clean_arg, depth, analysis);
+                    j += 1;
+                    continue;
+                }
+                if matches!(w.as_str(), "-C" | "--chdir") || w.starts_with("--chdir=") {
+                    analysis.has_dynamic_write = true;
+                    j += if w.starts_with("--chdir=") { 1 } else { 2 };
+                    continue;
+                }
+                if !w.starts_with('-') && !w.contains('=') {
+                    break;
+                }
+                j += 1;
+            }
+        }
         let skip = match exe.as_str() {
             "env" => unwrap_env(&unquoted, &mut env_assignments),
             "timeout" => unwrap_timeout(&unquoted),

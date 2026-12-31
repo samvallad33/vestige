@@ -317,16 +317,7 @@ pub async fn execute_with(
             .any(|w| w.get("new").and_then(Value::as_bool) == Some(true))
             || matches!(
                 inp.event.as_str(),
-                "Stop"
-                    | "SubagentStop"
-                    | "PreCompact"
-                    | "PostCompact"
-                    | "SessionStart"
-                    | "SessionEnd"
-                    | "PostToolUse"
-                    | "PostToolUseFailure"
-                    | "UserPromptSubmit"
-                    | "PostToolBatch"
+                "Stop" | "SubagentStop" | "PreCompact" | "PostCompact" | "SessionEnd"
             );
         g.dirty = g.dirty || !wrote.is_empty() || overdue.is_some();
         let persist_snap = g.take_persist_snapshot(force || overdue.is_some());

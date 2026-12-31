@@ -254,14 +254,7 @@ pub(super) fn find_real_link_id(
             }
         }
     }
-    if let Ok(nodes) = storage.get_all_nodes(20, 0) {
-        if let Some(n) = nodes.iter().find(|n| is_usable(&n.id, true)) {
-            return Some(n.id.clone());
-        }
-        if let Some(n) = nodes.iter().find(|n| is_usable(&n.id, false)) {
-            return Some(n.id.clone());
-        }
-    }
+    // O(1) stop path: do not scan/sort all N nodes when commit:/file: handles miss.
     None
 }
 
