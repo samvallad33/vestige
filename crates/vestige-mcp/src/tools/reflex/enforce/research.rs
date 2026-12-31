@@ -75,7 +75,7 @@ pub(super) fn swap_replaced(inp: &Input, storage: &Arc<Storage>) -> Option<(Valu
     let leaf = tool_leaf(&inp.tool);
     if !matches!(
         leaf,
-        "remember" | "curate" | "memory" | "smart_ingest" | "ghostlink"
+        "fossilize" | "curate" | "memory" | "smart_ingest" | "ghostlink"
     ) || !inp.tool_input.is_object()
     {
         return None;
@@ -117,7 +117,7 @@ pub(super) fn path_matches_covered(edited: &str, covered: &str) -> bool {
 pub(super) fn is_memory_write(inp: &Input) -> bool {
     let action = v_str(&inp.tool_input, &["action"]).unwrap_or("save");
     match tool_leaf(&inp.tool) {
-        "remember" => {
+        "fossilize" => {
             (action.is_empty() || action.eq_ignore_ascii_case("save"))
                 && receipt_present(&inp.tool_response)
         }
@@ -157,12 +157,12 @@ pub(super) fn memory_write_covers_research(tool_input: &Value) -> bool {
             })
 }
 
-/// The files a `remember` call names, each with the repo the call names it in.
+/// The files a `fossilize` call names, each with the repo the call names it in.
 pub(super) fn extract_remember_covered_files(
     tool_input: &Value,
     cwd: &str,
 ) -> Vec<(String, Option<String>)> {
-    // The directory `remember` anchors to, in the order it reads them.
+    // The directory `fossilize` anchors to, in the order it reads them.
     let named = v_str(tool_input, &["cwd", "repo_path", "repoPath"])
         .map(str::trim)
         .filter(|dir| !dir.is_empty())
@@ -242,12 +242,12 @@ pub(super) fn receipt_present(v: &Value) -> bool {
 }
 
 pub(super) fn is_prove(inp: &Input) -> bool {
-    matches!(tool_leaf(&inp.tool), "causal_walk" | "prove")
+    matches!(tool_leaf(&inp.tool), "retrotrace" | "prove")
         && v_str(&inp.tool_input, &["action"]) == Some("prove")
 }
 
 pub(super) fn is_causal_walk_fence(inp: &Input) -> bool {
-    if tool_leaf(&inp.tool) != "causal_walk" {
+    if tool_leaf(&inp.tool) != "retrotrace" {
         return false;
     }
     inp.tool_input
@@ -257,7 +257,7 @@ pub(super) fn is_causal_walk_fence(inp: &Input) -> bool {
 }
 
 pub(super) fn is_causal_walk_tool(inp: &Input) -> bool {
-    tool_leaf(&inp.tool).eq_ignore_ascii_case("causal_walk")
+    tool_leaf(&inp.tool).eq_ignore_ascii_case("retrotrace")
 }
 
 pub(super) fn causal_walk_response_is_empty(resp: &Value) -> bool {

@@ -174,7 +174,7 @@ pub(super) fn strip_dir_prefix_rel(full: &str, base: &str) -> Option<String> {
     None
 }
 
-/// True when `remember` can save a lesson for this file: it is inside the git repo being worked in.
+/// True when `fossilize` can save a lesson for this file: it is inside the git repo being worked in.
 pub(super) fn is_savable_repo_path(raw: &str, cwd: &str) -> bool {
     let norm = normalize_repo_path(raw, cwd);
     let is_abs = |p: &str| p.starts_with('/') || has_win_drive_prefix(p);

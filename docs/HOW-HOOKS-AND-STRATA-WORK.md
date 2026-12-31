@@ -33,7 +33,7 @@ At the start of every session and turn, Vestige loads your pinned rules, active 
 
 Two runtime mechanisms stop agents from repeating yesterday's mistakes:
 
-- **Chesterton's Fence before edits:** When an agent tries to modify lines guarded by a pinned decision or a past bug-fix commit, the pre-edit hook blocks the write until the agent runs `causal_walk` to inspect why those lines exist.
+- **Chesterton's Fence before edits:** When an agent tries to modify lines guarded by a pinned decision or a past bug-fix commit, the pre-edit hook blocks the write until the agent runs `retrotrace` to inspect why those lines exist.
 - **Anti-Spiral protection:** When commands or tool calls start failing repeatedly, the hook blocks blind trial-and-error edits and shell fishing, forcing the agent to trace the failure in Strata or inspect real documentation first.
 
 ## 4. No silent turn endings

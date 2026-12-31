@@ -311,7 +311,7 @@ fn a_hidden_sidecar_in_the_log_directory_does_not_stop_the_store_opening() {
     .unwrap();
 
     assert_eq!(node_count(seeded.path()), 3);
-    let recalled = vestige(seeded.path(), &["recall", "--handle", &seeded.alpha]);
+    let recalled = vestige(seeded.path(), &["exhume", "--handle", &seeded.alpha]);
     assert!(recalled.ok, "{}", recalled.text());
     assert!(
         recalled.stdout.contains("CLI_STRATA_ALPHA"),

@@ -111,7 +111,7 @@ async fn p1_tier0_tier1_hardening_regression_guards() {
             id: Some(json!(2)),
             method: "tools/call".to_string(),
             params: Some(json!({
-                "name": "remember",
+                "name": "fossilize",
                 "arguments": {
                     "content": "Attempted arbitrary cwd pin injection",
                     "tags": ["pinned"],
@@ -217,7 +217,7 @@ async fn p1_tier0_tier1_hardening_regression_guards() {
     }
     let poisoned_query = format!("{ansi_prefix}safe\u{202E}hidden\u{E0001}text");
     let fw_err = vestige_mcp::unicode_firewall::SanitizedArgs::parse_for_tool(
-        "recall",
+        "exhume",
         json!({ "query": poisoned_query }),
     )
     .expect_err("40 ANSI escapes must not exhaust MAX_HITS and bypass Bidi/Tag detection");

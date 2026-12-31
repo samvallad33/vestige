@@ -20,7 +20,7 @@ const CORE_SUBSYSTEMS = [
     extraTags: ['issue-874', 'op-rejected-alt'],
     anchors: [
       { path: 'crates/vestige-core/src/codebase/decision_why.rs', ranges: [[13, 445]] },
-      { path: 'crates/vestige-mcp/src/tools/remember_unified.rs', ranges: [[242, 338], [911, 947]] },
+      { path: 'crates/vestige-mcp/src/tools/fossilize.rs', ranges: [[242, 338], [911, 947]] },
       { path: 'crates/vestige-mcp/src/tools/reflex/enforce.rs', ranges: [[1921, 1935], [2718, 2761]] },
       { path: 'crates/vestige-mcp/src/native_gate.rs', ranges: [[1603, 1728]] },
     ],
@@ -326,7 +326,7 @@ function matchedFilesForNode(node, resolvedFiles) {
 async function recallAllByHandle(client, handle, scope, pageSize = 100) {
   const collected = [], seenIds = new Set();
   for (let page = 0, offset = 0; page < 50; page += 1) {
-    const res = await client.callTool('recall', { handle, detail_level: 'full', limit: pageSize, offset, scope });
+    const res = await client.callTool('exhume', { handle, detail_level: 'full', limit: pageSize, offset, scope });
     if (!res || res.error === 'handle_required' || !Array.isArray(res.nodes)) break;
     for (const n of res.nodes) if (n?.id && !seenIds.has(n.id)) { seenIds.add(n.id); collected.push(n); }
     if (typeof res.next?.offset !== 'number' || !res.nodes.length) break;
@@ -344,7 +344,7 @@ async function queryTimelineDecisions(client) {
 }
 
 async function findExistingSupersedingIds(client, targetId, scope) {
-  const res = await client.callTool('recall', { handle: targetId, detail_level: 'brief', limit: 1, scope });
+  const res = await client.callTool('exhume', { handle: targetId, detail_level: 'brief', limit: 1, scope });
   const ids = (Array.isArray(res?.neighbors) ? res.neighbors : [])
     .filter((e) => e?.link_type === 'supersedes' && e.to === targetId && e.from)
     .map((e) => e.from);
@@ -434,7 +434,7 @@ async function runPostBackfillReadiness(client, { repoDir, scope, activeSubsyste
   const fail = (msg) => { checks.allPassed = false; checks.failures.push(msg); };
   if (!anchoredTargets.length) { fail('No core subsystem files existed in --repo to anchor or verify.'); return checks; }
 
-  const fenceRes = await client.callTool('causal_walk', { action: 'fence', repoPath: repoDir, scope, targets: anchoredTargets });
+  const fenceRes = await client.callTool('retrotrace', { action: 'fence', repoPath: repoDir, scope, targets: anchoredTargets });
   const fenceList = Array.isArray(fenceRes?.fences) ? fenceRes.fences : [];
   const perFile = anchoredTargets.map((target) => {
     const row = fenceList.find((f) => f?.path === target);
@@ -450,14 +450,14 @@ async function runPostBackfillReadiness(client, { repoDir, scope, activeSubsyste
   checks.fence = { severity: fenceRes?.severity || 'NONE', blockedByZombie: Boolean(fenceRes?.blocked_by_zombie), targetsChecked: anchoredTargets.length, perFile };
 
   for (const { slug, nodeId } of activeNodeIds) {
-    const w = await client.callTool('causal_walk', { action: 'walk', from_handle: nodeId, scope });
+    const w = await client.callTool('retrotrace', { action: 'walk', from_handle: nodeId, scope });
     const causesCount = Array.isArray(w?.causes) ? w.causes.length : 0, needsReport = Boolean(w?.needs_report);
     const passed = !needsReport && (!hasCommits || causesCount > 0);
     checks.nodeWalks.push({ slug, fromHandle: nodeId, causesCount, needsReport, passed });
     if (!passed) fail(`Walk check failed for ${nodeId} [${slug}]: causes=${causesCount} needsReport=${needsReport}`);
   }
   for (const fromHandle of sampleSymbols) {
-    const w = await client.callTool('causal_walk', { action: 'walk', from_handle: fromHandle, scope });
+    const w = await client.callTool('retrotrace', { action: 'walk', from_handle: fromHandle, scope });
     const causesCount = Array.isArray(w?.causes) ? w.causes.length : 0, needsReport = Boolean(w?.needs_report);
     checks.symbolWalks.push({ fromHandle, causesCount, needsReport, passed: !needsReport });
     if (needsReport) fail(`Symbol walk check failed for ${fromHandle}: needsReport=${needsReport}`);
@@ -571,13 +571,13 @@ async function main() {
       let nodeId = existingNode?.id || null, status = existingNode ? 'already_present' : 'created';
       let autoSuperseded = new Set(), symbolAnchors = existingNode ? symbolTagsOf(existingNode) : [];
       if (!existingNode) {
-        const saveRes = await client.callTool('remember', {
+        const saveRes = await client.callTool('fossilize', {
           action: 'save', node_type: 'decision', scope: opts.scope, repo_path: opts.repo, files: resolvedFiles,
           content: `${spec.title}: ${spec.summary} Anchored frames: ${frames.map((f) => `\`${f}\``).join(', ')}.`,
           tags: ['pinned', 'v7.2.1', keyTag, ...spec.extraTags], decision_why: spec.decision_why,
         });
         nodeId = saveRes?.nodeId ? String(saveRes.nodeId) : null;
-        if (!nodeId) throw new Error(`remember(action="save") returned no nodeId for ${spec.slug}`);
+        if (!nodeId) throw new Error(`fossilize(action="save") returned no nodeId for ${spec.slug}`);
         autoSuperseded = collectAutoSupersededIds(saveRes);
         symbolAnchors = (saveRes?.causal_lineage?.extracted_symbol_anchors || []).map(String);
       }

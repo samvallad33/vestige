@@ -26,7 +26,7 @@ impl CausalWalkOptions {
                 causes: Vec::new(),
                 needs_report: Some(NeedsReport {
                     missing: vec![
-                        "no start point given; causal_walk never guesses a failure origin"
+                        "no start point given; retrotrace never guesses a failure origin"
                             .to_string(),
                     ],
                     required_start_points: REQUIRED_START_POINTS

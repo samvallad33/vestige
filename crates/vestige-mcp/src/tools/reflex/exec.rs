@@ -100,14 +100,18 @@ pub async fn execute_with(
             let now = Utc::now().timestamp();
             let s = g.session(&inp.session);
             let key = if matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
+                let agent_blocks = if inp.agent.is_empty() {
+                    s.ledger.stop_blocks
+                } else {
+                    s.ledger
+                        .agent_stop_blocks
+                        .get(&inp.agent)
+                        .copied()
+                        .unwrap_or(0)
+                };
                 format!(
                     "{}|{}|{}|{}|{}|{}",
-                    inp.event,
-                    inp.call,
-                    inp.agent,
-                    inp.source,
-                    inp.stop_hook_active,
-                    s.ledger.stop_blocks
+                    inp.event, inp.call, inp.agent, inp.source, inp.stop_hook_active, agent_blocks
                 )
             } else if matches!(inp.event.as_str(), "UserPromptSubmit" | "PreInvocation") {
                 let prompt_hash = sha256_prefix(&inp.prompt, 12);

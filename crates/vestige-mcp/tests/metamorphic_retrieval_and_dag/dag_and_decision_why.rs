@@ -117,7 +117,7 @@ async fn causal_dag_acyclicity_and_bounded_traversal_preserve_provenance() {
         );
     }
 
-    let walk_one = causal_walk::execute(
+    let walk_one = retrotrace::execute(
         &storage,
         Some(json!({
             "action": "walk",
@@ -128,7 +128,7 @@ async fn causal_dag_acyclicity_and_bounded_traversal_preserve_provenance() {
     .await
     .expect("first causal_walk from D must terminate cleanly");
 
-    let walk_two = causal_walk::execute(
+    let walk_two = retrotrace::execute(
         &storage,
         Some(json!({
             "action": "walk",
@@ -217,7 +217,7 @@ async fn causal_dag_acyclicity_and_bounded_traversal_preserve_provenance() {
     );
 
     // Also walk from A to confirm bounded termination from the back-edge origin.
-    let walk_from_a = causal_walk::execute(
+    let walk_from_a = retrotrace::execute(
         &storage,
         Some(json!({
             "action": "walk",
@@ -347,7 +347,7 @@ async fn decision_why_lossless_roundtrip_and_projection_preserve_long_payloads()
     let mut saved_ids = Vec::with_capacity(corpus.len());
 
     for case in &corpus {
-        let resp = remember_unified::execute(
+        let resp = fossilize::execute(
             &storage,
             &cognitive,
             Some(json!({

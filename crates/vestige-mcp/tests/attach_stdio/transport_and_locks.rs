@@ -38,7 +38,7 @@ fn promotion_keeps_a_half_read_request() {
     proxy.initialize();
 
     let request = json!({"jsonrpc": "2.0", "id": 99, "method": "tools/call",
-        "params": {"name": "recall", "arguments": {"handle": "attach-test"}}})
+        "params": {"name": "exhume", "arguments": {"handle": "attach-test"}}})
     .to_string();
     let (head, tail) = request.split_at(request.len() / 2);
     proxy.send_raw(head.as_bytes());

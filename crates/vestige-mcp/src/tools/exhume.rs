@@ -1,4 +1,4 @@
-//! Unified `recall` Tool — handle-based exact/prefix resolution and legacy lookup/reason/contradictions dispatch.
+//! Unified `exhume` Tool — handle-based exact/prefix resolution and legacy lookup/reason/contradictions dispatch.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -13,9 +13,9 @@ use vestige_core::{KnowledgeNode, OutputConfig, Storage};
 
 use crate::cognitive::CognitiveEngine;
 
-#[path = "recall/handle.rs"]
+#[path = "exhume/handle.rs"]
 mod handle;
-#[path = "recall/ranking.rs"]
+#[path = "exhume/ranking.rs"]
 mod ranking;
 use handle::{filter_resolution_scope, handle_flow};
 pub use ranking::*;
@@ -43,20 +43,65 @@ pub fn schema() -> Value {
     if let Some(obj) = schema.as_object_mut() {
         obj.insert(
             "description".to_string(),
-            json!("Requires an exact id or handle (a full memory id, unique 8+ char id prefix, or exact tag such as file:<path> or op-receipt-<digest>). Free-text search is not supported on Strata."),
+            json!("Deterministic memory exhume by exact id, handle, batch handles[], file path, tag_prefix, or recent=true. Zero vectors, zero hallucination."),
         );
         obj.remove("required");
         if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
+            // Strip dead legacy SQLite-only fields so agents don't burn tokens or trigger unsupported-field errors on Strata.
+            for legacy_key in [
+                "min_similarity",
+                "rank_native_fusion",
+                "concrete",
+                "context_topics",
+                "retrieval_mode",
+                "source_system",
+                "source_project",
+                "source_id",
+                "source_type",
+                "source_author",
+                "source_updated_after",
+                "source_updated_before",
+                "source_status",
+            ] {
+                props.remove(legacy_key);
+            }
             props.insert(
                 "id".into(),
                 json!({"type": "string", "description": "Exact memory id; alias for handle."}),
             );
-            props.insert("file".into(), json!({"type": "string", "description": "File path alias; resolves file:<path> handle."}));
+            props.insert(
+                "file".into(),
+                json!({"type": "string", "description": "File path alias (auto-strips ./, :line, #symbol); resolves file:<path> handle."}),
+            );
             props.insert(
                 "handle".into(),
                 json!({
                     "type": "string",
-                    "description": "[handle mode] Exact memory id or case-sensitive tag, including explicit person:Maya entities; a unique id prefix of 8+ characters also resolves. No fuzzy or lexical matching. Multi-memory results rank by updated salience, then recency, before limit, with recorded-edge neighbors."
+                    "description": "Exact memory id, unique 8+ char id prefix, or tag (e.g. file:src/auth.rs, symbol:verify, incident, vst:focusing)."
+                }),
+            );
+            props.insert(
+                "handles".into(),
+                json!({
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 16,
+                    "description": "Batch lookup of up to 16 exact handles/ids/files in a single O(1) MCP call."
+                }),
+            );
+            props.insert(
+                "recent".into(),
+                json!({
+                    "type": "boolean",
+                    "default": false,
+                    "description": "When true, returns the top-N live memories in scope ranked by salience and recency (fast post-compaction re-grounding)."
+                }),
+            );
+            props.insert(
+                "tag_prefix".into(),
+                json!({
+                    "type": "string",
+                    "description": "Exact tag prefix filter (e.g. 'file:crates/strata/' or 'incident') returning matching live memories in scope."
                 }),
             );
             props.insert(
@@ -166,7 +211,7 @@ pub async fn execute(
                     .collect();
                 if !wrong.is_empty() {
                     return Err(format!(
-                        "Unsupported recall lookup-mode field(s): {}.",
+                        "Unsupported exhume lookup-mode field(s): {}.",
                         wrong.join(", ")
                     ));
                 }
@@ -176,7 +221,7 @@ pub async fn execute(
         "reason" => super::cross_reference::execute(storage, cognitive, args).await,
         "contradictions" => super::contradictions::execute(storage, args).await,
         other => Err(format!(
-            "Unknown recall mode '{other}'. Use lookup|reason|contradictions."
+            "Unknown exhume mode '{other}'. Use lookup|reason|contradictions."
         )),
     }
 }

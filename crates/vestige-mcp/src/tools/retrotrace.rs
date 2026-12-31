@@ -1,5 +1,5 @@
-//! `causal_walk` MCP tool — bounded backward BFS over recorded causal edges,
-//! plus dispatch for `fence`, `prove`, `why_not`, and `ablate`.
+//! `retrotrace` MCP tool — bounded backward BFS over recorded causal edges,
+//! forward blast-radius projection, plus dispatch for `fence`, `prove`, `why_not`, and `ablate`.
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -16,19 +16,22 @@ use vestige_core::advanced::causal_walk::{
 };
 use vestige_core::{ConnectionRecord, IngestInput, KnowledgeNode, Storage};
 
-#[path = "causal_walk/authority.rs"]
+#[path = "retrotrace/authority.rs"]
 mod authority;
-#[path = "causal_walk/classify.rs"]
+#[path = "retrotrace/blast.rs"]
+mod blast;
+#[path = "retrotrace/classify.rs"]
 mod classify;
-#[path = "causal_walk/git_rank.rs"]
+#[path = "retrotrace/git_rank.rs"]
 mod git_rank;
-#[path = "causal_walk/payload.rs"]
+#[path = "retrotrace/payload.rs"]
 mod payload;
-#[path = "causal_walk/rank.rs"]
+#[path = "retrotrace/rank.rs"]
 mod rank;
-#[path = "causal_walk/scope.rs"]
+#[path = "retrotrace/scope.rs"]
 mod scope;
 pub use authority::*;
+use blast::execute_forward_blast;
 pub(crate) use classify::*;
 use git_rank::{
     apply_version_range, extend_revert_ancestry, git_admissible, git_rank, git_root_from_touchers,
@@ -77,8 +80,14 @@ pub fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "action": { "type": "string", "enum": ["walk", "fence", "prove"], "default": "walk", "description": "'walk' follows recorded causal edges backward. 'fence' runs forward Chesterton's Fence pre-edit blame+Strata guard check. 'prove' bundles signed Reflex test witnesses." },
-            "from_handle": { "type": "string", "description": "For walk/why_not: exact memory ID, or an exact handle such as commit:<sha>." },
+            "action": { "type": "string", "enum": ["walk", "blast", "fence", "why_not", "prove"], "default": "walk", "description": "'walk' follows recorded causal edges backward (zero-friction intake accepts file/files/symbol/target/raw_trace). 'blast' (or direction='forward') projects downstream incidents, owner directives, and contracts. 'fence' runs pre-edit Chesterton's Fence blame+Strata guard check. 'why_not' explains minimal graph obstructions. 'prove' bundles signed Reflex test witnesses." },
+            "direction": { "type": "string", "enum": ["backward", "forward"], "default": "backward", "description": "Use 'forward' on action='walk' to run forward blast-radius projection." },
+            "from_handle": { "type": "string", "description": "For walk/blast/why_not: exact memory ID, bare file path, or handle such as commit:<sha>." },
+            "file": { "type": "string", "description": "Shorthand file path (auto-strips ./, :line, #symbol) for walk/blast." },
+            "files": { "type": "array", "items": {"type": "string"}, "description": "Shorthand list of file paths for walk/blast." },
+            "symbol": { "type": "string", "description": "Shorthand symbol name for walk/blast." },
+            "target": { "type": "string", "description": "Shorthand file/symbol/handle target for walk/blast." },
+            "raw_trace": { "type": "string", "description": "Pasted compiler error or stack trace; deterministically extracts mem- ids and file paths for walk." },
             "expected_id": { "type": "string", "description": "For why_not: exact memory ID or handle that did not appear in the walk." },
             "targets": { "type": "array", "items": {"type": "string"}, "description": "For fence: repo-relative target paths or path:start-end ranges (e.g. ['src/auth.rs:10-40']) to check BEFORE editing." },
             "proposed_diff": { "type": "string", "description": "For fence: optional unified diff to hash with `git patch-id --stable` against reverted/rejected commit tombstones." },
@@ -169,6 +178,16 @@ struct Args {
     logged_write: Option<String>,
     #[serde(default, alias = "fromHandle")]
     from_handle: Option<String>,
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
+    files: Option<Vec<String>>,
+    #[serde(default)]
+    symbol: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default, alias = "rawTrace")]
+    raw_trace: Option<String>,
 }
 
 struct Reached {

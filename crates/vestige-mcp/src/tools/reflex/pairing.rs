@@ -287,7 +287,7 @@ fn failure_item(
     let mut content = format!(
         "TOOL FAILURE, recorded by Reflex. When: {} UTC. Session {}{}. Tool: {}. Ran: {}. \
          Error: {}. Exit code: {}. Working directory: {}. Git HEAD: {}. Call {}. Signature fail-{}: \
-         the same failure again carries the same tag, so recall(handle='fail-{}') lists every time it happened.",
+         the same failure again carries the same tag, so exhume(handle='fail-{}') lists every time it happened.",
         now_rfc3339_secs(),
         or_unknown(&short_sess),
         if inp.agent.is_empty() {
@@ -371,7 +371,7 @@ fn fix_item(inp: &Input, open: &OpenFailure) -> Value {
 }
 
 async fn stored_fix(ctx: &Ctx<'_>, sig: &str) -> Option<(String, String, String)> {
-    let out = super::super::recall::execute(
+    let out = super::super::exhume::execute(
         ctx.storage,
         ctx.cognitive,
         ctx.output_config,
@@ -428,7 +428,7 @@ fn spawn_lessons(
     let storage = Arc::clone(ctx.storage);
     tokio::spawn(async move {
         let started = Instant::now();
-        let walk = super::super::causal_walk::execute(
+        let walk = super::super::retrotrace::execute(
             &storage,
             Some(json!({
                 "start_points": [{"kind": "logged_write", "node_id": failure}],
@@ -462,7 +462,7 @@ fn spawn_lessons(
             for (id, pct, preview) in &faded {
                 s.notes.push(format!(
                     "Reflex: the failure {failure} is linked to a lesson that has faded to {pct:.0}%: {id}, {preview}. \
-                     recall(handle='{id}') reads it."
+                     exhume(handle='{id}') reads it."
                 ));
             }
             let inp = Input {

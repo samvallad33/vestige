@@ -434,7 +434,7 @@ pub(super) fn resolve_rule_tags(
         ));
         for tag in tags {
             let value = rt
-                .block_on(vestige_mcp::tools::recall::execute(
+                .block_on(vestige_mcp::tools::exhume::execute(
                     &storage,
                     &cognitive,
                     &vestige_core::OutputConfig::default(),
@@ -451,7 +451,7 @@ pub(super) fn resolve_rule_tags(
             let answer = rt.block_on(async {
                 tokio::time::timeout(
                     left,
-                    vestige_mcp::attach::call_tool(data_dir, "recall", json!({ "handle": tag })),
+                    vestige_mcp::attach::call_tool(data_dir, "exhume", json!({ "handle": tag })),
                 )
                 .await
             });

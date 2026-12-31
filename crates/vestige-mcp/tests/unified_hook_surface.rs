@@ -108,11 +108,11 @@ fn catalog_and_full_schemas_cover_hook_envelopes() {
     assert_eq!(
         names,
         [
-            "causal_walk",
+            "retrotrace",
             "curate",
             "precedent",
-            "recall",
-            "remember",
+            "exhume",
+            "fossilize",
             "session"
         ]
     );
@@ -148,7 +148,7 @@ fn catalog_and_full_schemas_cover_hook_envelopes() {
     }
     let remember_guide = s.tool(
         "session",
-        json!({"action":"status", "view":"tools", "tool":"remember"}),
+        json!({"action":"status", "view":"tools", "tool":"fossilize"}),
     );
     let props = &remember_guide["tools"][0]["inputSchema"]["properties"];
     assert!(
@@ -176,7 +176,7 @@ fn session_memory_packet_and_reflex_exposure_dedup_are_preserved() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = Server::open(dir.path(), "on");
     let saved = s.tool(
-        "remember",
+        "fossilize",
         json!({"content":"Maya takes the train", "node_type":"event", "entities":["person:Maya"]}),
     );
     let hook = json!({"action":"start", "memory_hook":{"prompt":"Maya travel", "limit":3,
@@ -226,20 +226,20 @@ fn backfill_receipts_proof_queries_and_native_links_use_six_names() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = Server::open(dir.path(), "on");
     let first = s.tool(
-        "remember",
+        "fossilize",
         json!({"content":"A logged observation", "tags":["symbol:hook:fixture"]}),
     );
     let second = s.tool(
-        "remember",
+        "fossilize",
         json!({"content":"A later logged observation", "tags":["symbol:hook:fixture"]}),
     );
     let receipts = s.tool(
-        "remember",
+        "fossilize",
         json!({"action":"backfill", "params":{"action":"receipts"}}),
     );
     assert!(receipts["receipts"].is_array());
     let preview = s.tool(
-        "remember",
+        "fossilize",
         json!({"action":"backfill", "params":{
         "action":"run", "trigger_id":second["nodeId"], "dry_run":true, "manual":true}}),
     );
@@ -268,7 +268,7 @@ fn backfill_receipts_proof_queries_and_native_links_use_six_names() {
         json!({"query":"receipt", "receipt_id":link["links"][0]["receiptId"]}),
     );
     assert!(edge_receipt.is_object());
-    let walk = s.tool("causal_walk", json!({"action":"walk", "start_points":[{"kind":"logged_write", "node_id":second["nodeId"]}], "promote":false}));
+    let walk = s.tool("retrotrace", json!({"action":"walk", "start_points":[{"kind":"logged_write", "node_id":second["nodeId"]}], "promote":false}));
     assert!(
         walk.to_string().contains(first["nodeId"].as_str().unwrap()),
         "{walk}"
@@ -296,7 +296,7 @@ fn delegated_hook_operations_keep_native_results_and_withholding() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = Server::open(dir.path(), "on");
     let saved = s.tool(
-        "remember",
+        "fossilize",
         json!({"content":"Hook route fixture", "tags":["hook-route"]}),
     );
     let got = s.tool(
@@ -323,7 +323,7 @@ fn delegated_hook_operations_keep_native_results_and_withholding() {
     assert!(map.is_object());
     let withheld = s.tool_error("curate", json!({"action":"memory", "params":{"action":"purge", "id":saved["nodeId"], "confirm":true}}));
     assert!(withheld.contains("unavailable"), "{withheld}");
-    let retained = s.tool("recall", json!({"id":saved["nodeId"]}));
+    let retained = s.tool("exhume", json!({"id":saved["nodeId"]}));
     assert_eq!(retained["nodes"][0]["id"], saved["nodeId"]);
     let withheld = s.tool_error(
         "curate",
@@ -337,7 +337,10 @@ fn reflex_fold_guidance_unfolds_full_bytes_through_recall() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = Server::open(dir.path(), "on");
     let body = "Native full body including all evidence. ".repeat(200);
-    let saved = s.tool("remember", json!({"content":body, "tags":["fold-fixture"]}));
+    let saved = s.tool(
+        "fossilize",
+        json!({"content":body, "tags":["fold-fixture"]}),
+    );
     s.tool(
         "session",
         json!({"action":"reflex", "params":{
@@ -362,11 +365,11 @@ fn reflex_fold_guidance_unfolds_full_bytes_through_recall() {
             "session",
             json!({"action":"reflex", "params":{
             "action":"hook", "event":"PreToolUse", "session":"fold-session", "host":"claude",
-            "tool":"mcp__vestige__recall", "call":call}}),
+            "tool":"mcp__vestige__exhume", "call":call}}),
         );
         let result = s.rpc(
             "tools/call",
-            json!({"name":"recall", "arguments":args,
+            json!({"name":"exhume", "arguments":args,
             "_meta":{"claudecode/toolUseId":call}}),
         );
         assert_ne!(result["isError"], true, "{result}");
@@ -386,15 +389,15 @@ fn unsupported_walk_actions_are_not_advertised_or_silently_executed() {
     let mut s = Server::open(dir.path(), "on");
     let guide = s.tool(
         "session",
-        json!({"action":"status", "view":"tools", "tool":"causal_walk"}),
+        json!({"action":"status", "view":"tools", "tool":"retrotrace"}),
     );
     assert_eq!(
         guide["tools"][0]["inputSchema"]["properties"]["action"]["enum"],
         json!(["walk", "fence", "prove"])
     );
     for action in ["ingest_repo", "verify", "typo"] {
-        let error = s.tool_error("causal_walk", json!({"action":action}));
-        assert!(error.contains("unknown causal_walk action"), "{error}");
+        let error = s.tool_error("retrotrace", json!({"action":action}));
+        assert!(error.contains("unknown retrotrace action"), "{error}");
         assert!(error.contains("session action='codebase'"), "{error}");
     }
 }
@@ -432,7 +435,7 @@ fn proof_returns_native_unwitnessed_result_and_rejects_unused_capabilities() {
         "fixture",
     ]);
     let proof = s.tool(
-        "causal_walk",
+        "retrotrace",
         json!({"action":"prove", "repoPath":repo.path(), "commit":"HEAD", "out":"none"}),
     );
     assert_eq!(proof["action"], "prove");
@@ -447,15 +450,12 @@ fn proof_returns_native_unwitnessed_result_and_rejects_unused_capabilities() {
     for field in ["github_issue", "good_ref", "bad_ref", "test_cmd"] {
         let mut args = json!({"action":"walk"});
         args[field] = json!("unused");
-        let error = s.tool_error("causal_walk", args);
-        assert!(
-            error.contains("unsupported causal_walk argument"),
-            "{error}"
-        );
+        let error = s.tool_error("retrotrace", args);
+        assert!(error.contains("unsupported retrotrace argument"), "{error}");
     }
     let guide = s.tool(
         "session",
-        json!({"action":"status", "view":"tools", "tool":"causal_walk"}),
+        json!({"action":"status", "view":"tools", "tool":"retrotrace"}),
     );
     let props = &guide["tools"][0]["inputSchema"]["properties"];
     for field in ["github_issue", "good_ref", "bad_ref", "test_cmd"] {
@@ -517,9 +517,9 @@ fn full_schemas_resolve_every_embedded_local_json_pointer() {
     let mut s = Server::open(dir.path(), "on");
     for tool in [
         "session",
-        "remember",
-        "recall",
-        "causal_walk",
+        "fossilize",
+        "exhume",
+        "retrotrace",
         "curate",
         "precedent",
     ] {

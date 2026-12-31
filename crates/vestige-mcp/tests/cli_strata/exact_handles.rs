@@ -85,7 +85,7 @@ fn recall_resolves_exact_handles_and_refuses_free_text() {
     let seeded = seed();
     let dir = seeded.path();
 
-    let by_id = vestige(dir, &["recall", "--handle", &seeded.alpha]);
+    let by_id = vestige(dir, &["exhume", "--handle", &seeded.alpha]);
     assert!(by_id.ok, "{}", by_id.text());
     assert!(
         by_id.stdout.contains("CLI_STRATA_ALPHA"),
@@ -95,13 +95,13 @@ fn recall_resolves_exact_handles_and_refuses_free_text() {
     assert!(by_id.stdout.contains("kind=memory"), "{}", by_id.text());
     assert!(by_id.stdout.contains("derived_from"), "{}", by_id.text());
 
-    let json = vestige(dir, &["recall", "--handle", &seeded.alpha, "--json"]);
+    let json = vestige(dir, &["exhume", "--handle", &seeded.alpha, "--json"]);
     assert!(json.ok, "{}", json.text());
     let value: Value = serde_json::from_str(&json.stdout).unwrap();
     assert_eq!(value["nodes"][0]["id"], seeded.alpha.as_str());
     assert_eq!(value["neighbors"][0]["to"], seeded.beta.as_str());
 
-    let by_tag = vestige(dir, &["recall", "--handle", "cli-tag"]);
+    let by_tag = vestige(dir, &["exhume", "--handle", "cli-tag"]);
     assert!(by_tag.ok, "{}", by_tag.text());
     assert!(by_tag.stdout.contains("kind=tag"), "{}", by_tag.text());
     assert!(
@@ -117,7 +117,7 @@ fn recall_resolves_exact_handles_and_refuses_free_text() {
 
     // Seeded ids share a long prefix: a prefix is never guessed between them.
     let prefix = &seeded.alpha[..8];
-    let ambiguous = vestige(dir, &["recall", "--handle", prefix]);
+    let ambiguous = vestige(dir, &["exhume", "--handle", prefix]);
     assert!(!ambiguous.ok);
     assert!(
         ambiguous.stderr.contains("ambiguous"),
@@ -125,7 +125,7 @@ fn recall_resolves_exact_handles_and_refuses_free_text() {
         ambiguous.text()
     );
 
-    let unknown = vestige(dir, &["recall", "--handle", "no_such_handle"]);
+    let unknown = vestige(dir, &["exhume", "--handle", "no_such_handle"]);
     assert!(!unknown.ok);
     assert!(
         unknown.stderr.contains("handle_required"),
@@ -133,7 +133,7 @@ fn recall_resolves_exact_handles_and_refuses_free_text() {
         unknown.text()
     );
 
-    let free = vestige(dir, &["recall", "what failed near cli-tag"]);
+    let free = vestige(dir, &["exhume", "what failed near cli-tag"]);
     assert!(!free.ok, "{}", free.text());
     assert!(free.stderr.contains("handle_required"), "{}", free.text());
 }
@@ -169,7 +169,7 @@ fn backfill_uses_the_strata_planner_and_requires_an_explicit_trigger() {
 fn causal_walk_on_strata_walks_recorded_edges_only_and_writes_nothing() {
     let dir = TempDir::new().unwrap();
     let (effect, cause, decoy) =
-        vestige_mcp::tools::causal_walk::seed_recorded_cause(dir.path()).expect("seed");
+        vestige_mcp::tools::retrotrace::seed_recorded_cause(dir.path()).expect("seed");
     let edges_before = edge_count(dir.path());
 
     let json = vestige(
@@ -222,7 +222,7 @@ fn causal_walk_on_strata_walks_recorded_edges_only_and_writes_nothing() {
 fn causal_walk_node_id_makes_a_named_start_point_walkable_on_strata() {
     let dir = TempDir::new().unwrap();
     let (effect, cause, decoy) =
-        vestige_mcp::tools::causal_walk::seed_recorded_cause(dir.path()).expect("seed");
+        vestige_mcp::tools::retrotrace::seed_recorded_cause(dir.path()).expect("seed");
     let edges_before = edge_count(dir.path());
 
     // --node-id names the recorded memory the stack frame describes

@@ -328,7 +328,7 @@ async fn focusing_tangle_survives_restart_and_resolves_via_three_tool_remember_s
     );
 
     let cog = Arc::new(Mutex::new(CognitiveEngine::new()));
-    let agent_resolution = vestige_mcp::tools::remember_unified::execute(
+    let agent_resolution = vestige_mcp::tools::fossilize::execute(
         &storage_arc,
         &cog,
         Some(json!({

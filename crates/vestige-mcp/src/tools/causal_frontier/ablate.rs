@@ -270,7 +270,7 @@ pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
             ],
         ) else {
             return Ok(json!({
-                "tool": "causal_walk",
+                "tool": "retrotrace",
                 "action": "ablate",
                 "status": "root_commit_unsupported",
                 "code": "ROOT_COMMIT_NO_PARENT",
@@ -286,7 +286,7 @@ pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
         let parent_passes = run_oracle(&guard.worktree, &oracle_argv, per_run_timeout, global_deadline)?;
         if parent_passes {
             return Ok(json!({
-                "tool": "causal_walk",
+                "tool": "retrotrace",
                 "action": "ablate",
                 "status": "rejected_tautology",
                 "code": "TAUTOLOGICAL_SELF_CONFIRMING_TEST",
@@ -302,7 +302,7 @@ pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
         let target_passes = run_oracle(&guard.worktree, &oracle_argv, per_run_timeout, global_deadline)?;
         if !target_passes {
             return Ok(json!({
-                "tool": "causal_walk",
+                "tool": "retrotrace",
                 "action": "ablate",
                 "status": "target_failed",
                 "code": "TARGET_NOT_GREEN",
@@ -327,7 +327,7 @@ pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
         let hunks = split_unified_diff_into_hunks(&diff);
         if hunks.is_empty() {
             return Ok(json!({
-                "tool": "causal_walk",
+                "tool": "retrotrace",
                 "action": "ablate",
                 "status": "no_text_hunks",
                 "code": "NO_TEXT_DIFF_HUNKS",
@@ -405,7 +405,7 @@ pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
         };
 
         Ok(json!({
-            "tool": "causal_walk",
+            "tool": "retrotrace",
             "action": "ablate",
             "status": "completed",
             "commit": target_sha,

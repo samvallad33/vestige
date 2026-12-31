@@ -1,6 +1,6 @@
 use super::{
-    Arc, CallToolRequest, CallToolResult, CognitiveEngine, JsonRpcError, McpServer, Ordering,
-    Value, audit_legacy_call, call_tool_error, call_tool_json, info, is_hook_scoped_operation,
+    Arc, CallToolRequest, CallToolResult, JsonRpcError, McpServer, Ordering, Value,
+    audit_legacy_call, call_tool_error, call_tool_json, info, is_hook_scoped_operation,
     is_hook_scoped_request, json, migration_runtime_status, record_canonical_tool_event,
     shown_memory, strata_withheld_call, tools, trace_enabled, unified_operation, warn,
 };
@@ -38,7 +38,7 @@ impl McpServer {
                 .as_ref()
                 .and_then(|a| a.get("action"))
                 .and_then(Value::as_str);
-            if request.name != "remember" || !matches!(action, None | Some("save")) {
+            if request.name != "fossilize" || !matches!(action, None | Some("save")) {
                 audit_legacy_call(self.storage.as_ref(), &request.name).await;
                 return call_tool_error(format!(
                     "TOOL_NOT_EXPOSED_TO_AGENT: tool '{}' (action {:?}) is disabled on this single-purpose remember channel.",
@@ -48,12 +48,12 @@ impl McpServer {
             }
         } else {
             let agent_request_allowed =
-                matches!(request.name.as_str(), "recall" | "causal_walk" | "remember")
+                matches!(request.name.as_str(), "exhume" | "retrotrace" | "fossilize")
                     || (self.is_hook_scoped() && is_hook_scoped_request(&request));
             if !self.is_control_plane() && !agent_request_allowed {
                 audit_legacy_call(self.storage.as_ref(), &request.name).await;
                 return call_tool_error(format!(
-                    "TOOL_NOT_EXPOSED_TO_AGENT: tool '{}' is disabled on the agent MCP surface. Vestige exposes strictly 3 tools to agents: 'recall' (read), 'causal_walk' (walk/fence/prove), and 'remember' (write, supersede via supersedes=[...], or close via closes=[...]).",
+                    "TOOL_NOT_EXPOSED_TO_AGENT: tool '{}' is disabled on the agent MCP surface. Vestige exposes strictly 3 tools to agents: 'exhume' (read), 'retrotrace' (walk/blast/fence/why_not/prove), and 'fossilize' (write, supersede via supersedes=[...], or close via closes=[...]).",
                     request.name
                 ));
             }
@@ -62,11 +62,11 @@ impl McpServer {
         let operation =
             unified_operation(&request).map_err(|e| JsonRpcError::invalid_params(&e))?;
         let agent_operation_allowed = if narrow_remember_only {
-            operation.name == "remember"
+            operation.name == "fossilize"
         } else {
             matches!(
                 operation.name.as_str(),
-                "recall" | "causal_walk" | "remember"
+                "exhume" | "retrotrace" | "fossilize"
             ) || (self.is_hook_scoped() && is_hook_scoped_operation(&operation))
         };
         if !self.is_control_plane() && !agent_operation_allowed {
@@ -214,17 +214,13 @@ impl McpServer {
                 .and_then(|c| c.get("success"))
                 .and_then(Value::as_bool)
                 == Some(true)
-        {
-            if let Some(sup_id) = operation_args
+            && let Some(sup_id) = operation_args
                 .as_ref()
                 .and_then(|a| a.get("id").or_else(|| a.get("handle")))
                 .and_then(Value::as_str)
-            {
-                crate::cognitive_kernel::on_node_suppressed(self.storage.as_ref(), sup_id);
-            }
-            let mut rebuilt = CognitiveEngine::new();
-            rebuilt.hydrate(&self.storage);
-            *self.cognitive.lock().await = rebuilt;
+        {
+            crate::cognitive_kernel::on_node_suppressed(self.storage.as_ref(), sup_id);
+            self.cognitive.lock().await.remove_node(sup_id);
         }
 
         if let Ok(ref mut content) = result {
@@ -434,7 +430,7 @@ impl McpServer {
                 );
                 if matches!(
                     operation_name.as_str(),
-                    "recall" | "causal_walk" | "remember"
+                    "exhume" | "retrotrace" | "fossilize"
                 ) {
                     let mut kernel_parts: Vec<String> = Vec::new();
                     if let Some(n) = content
@@ -460,22 +456,11 @@ impl McpServer {
                     {
                         kernel_parts.push(format!("due_intentions={n}"));
                     }
-                    if let Ok(inv) = crate::cognitive_kernel::build_focusing_inventory(
+                    let unres = crate::cognitive_kernel::focusing_unresolved_badge_count(
                         self.storage.as_ref(),
-                        None,
-                        1,
-                    ) {
-                        let sat = inv
-                            .pointer("/clearingSpace/space_saturated")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let unres = inv
-                            .pointer("/clearingSpace/total_unresolved")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        if sat || unres > 0 {
-                            kernel_parts.push(format!("focusing_unresolved={unres}"));
-                        }
+                    );
+                    if unres > 0 {
+                        kernel_parts.push(format!("focusing_unresolved={unres}"));
                     }
                     if !kernel_parts.is_empty() {
                         badge.push_str("\n[VESTIGE KERNEL] ");

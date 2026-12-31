@@ -57,7 +57,7 @@ pub(super) fn format_compact_memory_pointers(
             && !rows.is_empty()
         {
             let mut out = String::from(
-                "REFLEX — Vestige memory pointers (call recall(handle='<id>') for full text):",
+                "REFLEX — Vestige memory pointers (call exhume(handle='<id>') for full text):",
             );
             let mut added = 0usize;
             for row in rows {

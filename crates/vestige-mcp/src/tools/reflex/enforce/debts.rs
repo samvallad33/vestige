@@ -47,7 +47,7 @@ pub(super) fn debts(
                     let rule_full =
                         full_rule_text(storage.as_ref(), &v.source_memory_id, &v.summary);
                     reasons.push(format!(
-                        "Turn blocked [MEM-RULE {} / {}]: {} (matched: `{}`). Remediation: {} Causal context: recall(handle=\"{}\"). Rewrite before stopping. Only the owner can lift it.",
+                        "Turn blocked [MEM-RULE {} / {}]: {} (matched: `{}`). Remediation: {} Causal context: exhume(handle=\"{}\"). Rewrite before stopping. Only the owner can lift it.",
                         v.rule_id,
                         v.source_memory_id,
                         rule_full,
@@ -268,7 +268,7 @@ pub(super) fn debts(
                 &tags,
                 link_id.as_deref(),
             );
-            format!(" Call: remember({ready_json})")
+            format!(" Call: fossilize({ready_json})")
         };
         match gaps.iter().find(|(s, _)| s.eq_ignore_ascii_case(&sha)) {
             Some((_, missing)) => reasons.push(format!(
@@ -361,7 +361,7 @@ pub(super) fn debts(
             s.ledger.edited_roots.clone(),
         )
     };
-    if !inp.no_enforce && matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
+    if !inp.no_enforce && inp.event == "Stop" {
         let cwd_root = if inp.cwd.trim().is_empty() {
             ".".to_string()
         } else {
@@ -425,7 +425,7 @@ pub(super) fn debts(
         if !unsaved.is_empty() && !vestige_hook::rules::waivers::is_waived(&waivers, &[&joined_wid])
         {
             let wid = joined_wid;
-            // One call per repo: `remember` checks the files against its `repo_path`.
+            // One call per repo: `fossilize` checks the files against its `repo_path`.
             let mut by_root: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
             for path in &unsaved {
                 match edited_roots.get(*path) {
@@ -464,11 +464,11 @@ pub(super) fn debts(
                         &tags,
                         link_id.as_deref(),
                     );
-                    format!("remember({ready_json})")
+                    format!("fossilize({ready_json})")
                 })
                 .collect();
             reasons.push(format!(
-                "Turn blocked [UNSAVED-EDITS]: edited {} without a matching remember(...) receipt [waive:{wid}]. Call: {}",
+                "Turn blocked [UNSAVED-EDITS]: edited {} without a matching fossilize(...) receipt [waive:{wid}]. Call: {}",
                 unsaved.join(", "),
                 calls.join(" and ")
             ));
@@ -492,17 +492,17 @@ pub(super) fn debts(
                     }))
                     .unwrap_or_else(|_| "{}".to_string());
                     reasons.push(format!(
-                        "Turn blocked [UNSAVED-RESEARCH]: researched {joined} without saving what you learned via remember(...) [waive:{wid}]. Call: remember({ready_json})"
+                        "Turn blocked [UNSAVED-RESEARCH]: researched {joined} without saving what you learned via fossilize(...) [waive:{wid}]. Call: fossilize({ready_json})"
                     ));
                 }
             }
         }
     }
-    if matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
+    if inp.event == "Stop" {
         focus::evaluate_quarantined_subagents(g, inp, storage, &mut reasons);
     }
     let mut gates = gates;
-    if matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
+    if inp.event == "Stop" {
         evaluate_stop_closure_gates(
             g,
             inp,

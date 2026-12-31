@@ -16,7 +16,7 @@ Asking another LLM to police an AI coding agent adds latency, API spend, and pro
 | **ASI04: Agentic Supply Chain Compromise** | Malicious `postinstall` scripts, slopsquatting packages, or unverified PR code | `OP-SUPPLY-CHAIN` blocks untrusted package lifecycle scripts, plus offline Ed25519 `in-toto` Statement v1 DSSE Proof-Carrying PRs verified via `samvallad33/proof-carrying-pr-action@v1` |
 | **ASI05: Unexpected Code Execution** | Uncontrolled overwrites, hidden Unicode smuggling, or shell injection | `OP-NO-CLOBBER` blocks blind whole-file clobbering, Unicode TAG/Bidi concealment shields inspect diffs, and `OP-TRIFECTA-EGRESS` blocks exfiltration sinks |
 | **ASI06: Memory and Context Poisoning** | Silent corruption or overwriting of vector memory across sessions | Zero vector database or silent mutation: Strata is append-only, BLAKE3 hash-chained, exact-handle addressed, and enforces Chesterton Fence plus explicit `curate` supersession |
-| **ASI08: Cascading Failures** | Blind retry loops breaking unrelated modules after a failing test | Anti-Spiral Stage 1 and Stage 2 gates halt repeated failing commands and require backward root-cause inspection via `causal_walk` |
+| **ASI08: Cascading Failures** | Blind retry loops breaking unrelated modules after a failing test | Anti-Spiral Stage 1 and Stage 2 gates halt repeated failing commands and require backward root-cause inspection via `retrotrace` |
 | **ASI09: Human-Agent Trust Exploitation** | Fake green builds or unverified "tests passed" claims in pull requests | `OP-TEST-INTEGRITY` blocks `|| true` / `; exit 0` masking and Stop gates verify real passing runs before termination |
 
 ## Quick install

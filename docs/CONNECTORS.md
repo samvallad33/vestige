@@ -11,7 +11,7 @@ A connector turns the records of a long-lived external system (a ticket tracker,
 - **Off by default.** The HTTP client sits behind the `connectors` cargo feature. It is off in `vestige-mcp`, `vestige` and `vestige-core`, and no release build passes it. A default build does not advertise `source_sync`, and `tools/call` for that name is the normal unknown-tool protocol error (`-32602`). The release workflow rejects any target feature set that links `reqwest`.
 - **Network.** `source_sync` and `vestige sync --cloud` are the only calls that use the network, and neither is in a release build. Tokens are read from the environment only, never from tool arguments, and never logged.
 - **No Strata backend yet.** The sync driver calls `upsert_by_source`, `get_connector_cursor`, `save_connector_cursor` and `reconcile_source_tombstones`. The Strata backend does not override them, so they return the trait default, "is not implemented by this backend". A sync into a Strata log therefore fails, even in a build made with `--features connectors`. This is read from source, not from a run.
-- **No search.** The records in this design were indexed for search. 4.x has no search: a record is found by an exact handle, and the `source_*` filters on `recall` belonged to the v3 engine's search. The envelope fields below still describe provenance.
+- **No search.** The records in this design were indexed for search. 4.x has no search: a record is found by an exact handle, and the `source_*` filters on `exhume` belonged to the v3 engine's search. The envelope fields below still describe provenance.
 
 Building the feature anyway, for work on the connectors:
 

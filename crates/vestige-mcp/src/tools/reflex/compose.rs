@@ -200,7 +200,7 @@ pub(super) fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, 
                 for r in fresh {
                     lines.push((
                         format!(
-                            "- {} {}: {} -> recall(handle=\"op-receipt-{}\")",
+                            "- {} {}: {} -> exhume(handle=\"op-receipt-{}\")",
                             r.rule,
                             r.ts,
                             if r.preview.is_empty() {

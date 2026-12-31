@@ -36,7 +36,7 @@ Use Vestige as the durable log of decisions, corrections, facts and failures on 
 
 At session start, call `session_start` with include_intentions and include_status.
 In a repository, also pass context.codebase and context.repoPath for the checkout
-you are editing. Then call `recall` with handle set to the task's narrow topic tag.
+you are editing. Then call `exhume` with handle set to the task's narrow topic tag.
 `session_start` ignores `queries` and says so in its notices.
 
 Vestige finds a record only by an exact handle: a full id, a unique id prefix of 8
@@ -71,7 +71,7 @@ Nothing is erased. `suppress` hides a record from every read and cannot be undon
 |-----------|--------------------|
 | Discover all installed tools and actions, or inspect exact arguments | `memory_status(view="tools")`; add `tool` for a full schema |
 | Start a session with a bounded context packet | `session_start` |
-| Load the history of a topic, or fetch one record | `recall(handle=...)` with an exact tag or an id |
+| Load the history of a topic, or fetch one record | `exhume(handle=...)` with an exact tag or an id |
 | Save durable knowledge, singly or up to 20 at a time, with typed `links` | `smart_ingest` |
 | Fetch, inspect state, promote, demote or correct records | `memory` |
 | Remember source-linked patterns and decisions; check or replace anchors; turn commits into change records | `codebase` |
@@ -79,7 +79,7 @@ Nothing is erased. `suppress` hides a record from every read and cannot be undon
 | Inspect health, retention, timeline, audit trail, provenance, coverage and counts | `memory_status` |
 | List exact duplicates, undo a recorded write, preview a tag rename or merge | `dedup` |
 | Propose never-composed pairs with proofs, weave what a tested pair showed, inspect woven compositions | `ghostlink` |
-| Walk a failure backward over recorded edges | `causal_walk` from a record that holds the symptom, with `node_id` on each start point |
+| Walk a failure backward over recorded edges | `retrotrace` from a record that holds the symptom, with `node_id` on each start point |
 | Find faded fix or lesson records behind a failure | `forgotten_lesson` |
 | See what a write did, or replay it against the log | `receipt` |
 | Check that the walk finds a planted cause, on a throwaway copy | `selftest` |

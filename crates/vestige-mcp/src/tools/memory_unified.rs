@@ -275,9 +275,8 @@ async fn execute_purge(
         .purge_node(id, reason.as_deref())
         .map_err(|e| e.to_string())?;
     if report.deleted {
-        let mut rebuilt = CognitiveEngine::new();
-        rebuilt.hydrate(storage);
-        *cognitive.lock().await = rebuilt;
+        crate::cognitive_kernel::on_node_suppressed(storage.as_ref(), id);
+        cognitive.lock().await.remove_node(id);
     }
     Ok(match report.receipt_id {
         Some(receipt_id) => json!({

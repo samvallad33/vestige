@@ -20,6 +20,7 @@ pub(in crate::tools::reflex) fn observe(
             | "PreInvocation"
             | "PreToolUse"
             | "PostToolUse"
+            | "PostInvocation"
             | "PostToolBatch"
     ) {
         let (steer_lines, steer_halt) =
@@ -130,7 +131,9 @@ pub(in crate::tools::reflex) fn observe(
                 &inp.tool,
             ));
         }
-        "PostToolUse" => observe_post_tool_use(g, inp, storage, probes, &mut lines),
+        "PostToolUse" | "PostInvocation" => {
+            observe_post_tool_use(g, inp, storage, probes, &mut lines);
+        }
         "PostToolUseFailure" => observe_post_tool_failure(g, inp, storage, &mut lines),
         "PostModelSwitch" => {
             lines.extend(crate::cognitive_kernel::anchor_watch_lines(
@@ -160,7 +163,7 @@ pub(in crate::tools::reflex) fn observe(
         "PreCompact" | "PostCompact" => {
             g.session(&inp.session).ledger.amnesia_guard = true;
             lines.push(
-                "Vestige [OP-AMNESIA-LOCK]: context compacted; call `recall` or `causal_walk` once to re-ground active invariants before reading or editing files."
+                "Vestige [OP-AMNESIA-LOCK]: context compacted; call `exhume` or `retrotrace` once to re-ground active invariants before reading or editing files."
                     .to_string(),
             );
         }
@@ -303,10 +306,10 @@ pub(super) fn observe_post_tool_use(
             push_unique(&mut s.ledger.researched, &summary);
             s.ledger.research_required_before_edit = false;
         }
-        if is_recall_or_walk(inp) && !mcp_has_error {
+        if is_exhume_or_retrotrace(inp) && !mcp_has_error {
+            s.ledger.amnesia_guard = false;
             let empty_lookup = causal_walk_response_is_empty(&inp.tool_response);
             if !empty_lookup {
-                s.ledger.amnesia_guard = false;
                 s.ledger.repeated_failure.investigated();
                 s.ledger.spiral_stage = 0;
                 s.ledger.spiral_sig.clear();
@@ -322,7 +325,7 @@ pub(super) fn observe_post_tool_use(
             let ctx = s.context(&inp.agent);
             for mid in req_ids.into_iter().chain(nested_ids) {
                 cleared_ids.push(mid.clone());
-                ctx.hold(&mid, turn, "recall", None);
+                ctx.hold(&mid, turn, "exhume", None);
             }
             for raw_handle in [
                 v_str(&inp.tool_input, &["handle", "id", "from_handle"]),
@@ -334,7 +337,7 @@ pub(super) fn observe_post_tool_use(
                 let trimmed = raw_handle.trim();
                 if is_memory_id(trimmed) {
                     cleared_ids.push(trimmed.to_string());
-                    ctx.hold(trimmed, turn, "recall", None);
+                    ctx.hold(trimmed, turn, "exhume", None);
                 }
             }
             if !cleared_ids.is_empty() {
@@ -367,7 +370,7 @@ pub(super) fn observe_post_tool_use(
                 &a.decision_id,
             );
             lines.push(format!(
-                "Anchor Watch: `{}` changed on disk without a fresh receipt; anchored memory {} is now Labile. Re-verify or supersede with remember(supersedes=[\"<id>\"]).",
+                "Anchor Watch: `{}` changed on disk without a fresh receipt; anchored memory {} is now Labile. Re-verify or supersede with fossilize(supersedes=[\"<id>\"]).",
                 a.file_path, a.decision_id
             ));
         }
@@ -426,7 +429,7 @@ pub(super) fn clear_resolved_quarantine_on_post_tool(g: &mut Global, inp: &Input
                 s.ledger.quarantined_subagent_error = None;
             }
         }
-    } else if leaf == "remember" && receipt_present(&inp.tool_response) {
+    } else if leaf == "fossilize" && receipt_present(&inp.tool_response) {
         let mut cleared = Vec::new();
         for key in ["supersedes", "closes"] {
             match inp.tool_input.get(key) {
@@ -503,6 +506,7 @@ pub(super) fn observe_post_tool_failure(
     storage: &Arc<Storage>,
     lines: &mut Vec<String>,
 ) {
+    super::escalation::observe_read_post_tool(&mut g.session(&inp.session).ledger, inp, false);
     let spiral_eligible = spiral_counts_failure(inp);
     if spiral_eligible {
         note_failure(g, inp, storage);
@@ -513,7 +517,7 @@ pub(super) fn observe_post_tool_failure(
                 &a.decision_id,
             );
             lines.push(format!(
-                "Anchor Watch: `{}` failed after edit; anchored memory {} is now Labile (shunted in GhostCurrent). Re-verify or supersede with remember(supersedes=[\"<id>\"]).",
+                "Anchor Watch: `{}` failed after edit; anchored memory {} is now Labile (shunted in GhostCurrent). Re-verify or supersede with fossilize(supersedes=[\"<id>\"]).",
                 a.file_path, a.decision_id
             ));
         }

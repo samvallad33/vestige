@@ -169,7 +169,7 @@ fn current(id: &str, retired: &[stale::Retirement]) -> Option<String> {
 }
 
 async fn describe(ctx: &Ctx<'_>, id: &str) -> Option<(String, String)> {
-    let out = super::super::recall::execute(
+    let out = super::super::exhume::execute(
         ctx.storage,
         ctx.cognitive,
         ctx.output_config,
@@ -231,7 +231,7 @@ async fn restore_lines(
     let mut lines = Vec::new();
     if !back.is_empty() {
         lines.push(format!(
-            "Reflex: compaction {} {} memor{} you held. Here they are by handle; recall(handle=...) reads one whole{}:",
+            "Reflex: compaction {} {} memor{} you held. Here they are by handle; exhume(handle=...) reads one whole{}:",
             if cp.dropped.is_some() { "dropped" } else { "may have dropped" },
             back.len(),
             if back.len() == 1 { "y" } else { "ies" },

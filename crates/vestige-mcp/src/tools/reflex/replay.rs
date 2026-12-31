@@ -89,7 +89,7 @@ pub(super) fn attach_fold_block(original: &str, folded: &[String], result: &mut 
         "originalChars": original.len(),
         "foldedChars": result.to_string().len(),
         "originalSha256": sha256_hex(original),
-        "note": "These memories are already in your context word for word, so their bodies are folded. recall(id=..., detail_level='full') returns any of them whole.",
+        "note": "These memories are already in your context word for word, so their bodies are folded. exhume(id=..., detail_level='full') returns any of them whole.",
     });
     if let Some(o) = result.as_object_mut() {
         o.insert("reflexFold".into(), block.clone());

@@ -211,7 +211,7 @@ fn run(storage: &Storage, args: &Args, trigger_id: &str, scope: &str) -> Result<
         })
         .collect();
     let walked: HashSet<String> =
-        super::causal_walk::salience_candidate_ids(storage, scope, trigger_id, limit)?
+        super::retrotrace::salience_candidate_ids(storage, scope, trigger_id, limit)?
             .into_iter()
             .collect();
     let within_window = |node: &KnowledgeNode| {

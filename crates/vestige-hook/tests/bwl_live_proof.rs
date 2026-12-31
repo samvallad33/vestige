@@ -303,7 +303,7 @@ fn bwl_live_block_walk_lock_and_antigravity_wire_contracts() {
         2,
         "tools/call",
         &json!({
-            "name": "remember",
+            "name": "fossilize",
             "arguments": {
                 "action": "save",
                 "node_type": "fact",
@@ -329,7 +329,7 @@ fn bwl_live_block_walk_lock_and_antigravity_wire_contracts() {
         3,
         "tools/call",
         &json!({
-            "name": "remember",
+            "name": "fossilize",
             "arguments": {
                 "action": "save",
                 "node_type": "decision",
@@ -361,7 +361,7 @@ fn bwl_live_block_walk_lock_and_antigravity_wire_contracts() {
         4,
         "tools/call",
         &json!({
-            "name": "causal_walk",
+            "name": "retrotrace",
             "arguments": {
                 "action": "walk",
                 "from_handle": "file:src/pay.rs",

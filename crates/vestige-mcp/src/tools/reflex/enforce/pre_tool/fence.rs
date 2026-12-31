@@ -116,7 +116,7 @@ pub(super) fn check_command_permit_or_repeat(
             format!(" under {rule} at {}", super::super::super::hhmm(&ts))
         };
         d.deny_pre_tool(format!(
-            "Operator already stopped this exact command{when} (receipt {d16}, memory {node}). Call recall(handle=\"op-receipt-{d16}\") and take the safe path it named, or ask the owner for a one-time permit."
+            "Operator already stopped this exact command{when} (receipt {d16}, memory {node}). Call exhume(handle=\"op-receipt-{d16}\") and take the safe path it named, or ask the owner for a one-time permit."
         ));
         return true;
     }
@@ -250,7 +250,7 @@ fn attach_kernel_auto_walk(
                 "scan_limit": 25,
                 "detail_level": "brief",
             });
-            let walk_res = crate::tools::causal_walk::recorded_backward_walk(storage, Some(args));
+            let walk_res = crate::tools::retrotrace::recorded_backward_walk(storage, Some(args));
             let (computed, should_cache) = match walk_res {
                 Ok(val) => {
                     let from_walk = val
@@ -323,7 +323,7 @@ pub(super) fn check_workflow_gates(g: &mut Global, inp: &Input, d: &mut HostDeci
             .filter(|p| !p.is_empty())
             .map_or_else(|| "vst:focusing".to_string(), |p| format!("file:{p}"));
         d.deny_pre_tool(format!(
-            "Vestige Causal-First Gate [OP-CAUSAL-FIRST]: this prompt reported a bug, regression, or failure. Call `causal_walk(action=\"walk\", from_handle=\"{suggested}\")` first before reading, searching, editing files, or running shell commands. `causal_walk` and `recall` remain open, and all tools unlock immediately once `causal_walk` succeeds."
+            "Vestige Causal-First Gate [OP-CAUSAL-FIRST]: this prompt reported a bug, regression, or failure. Call `retrotrace(action=\"walk\", from_handle=\"{suggested}\")` first before reading, searching, editing files, or running shell commands. `retrotrace` and `exhume` remain open, and all tools unlock immediately once `retrotrace` succeeds."
         ));
         return true;
     }
@@ -335,14 +335,19 @@ pub(super) fn check_workflow_gates(g: &mut Global, inp: &Input, d: &mut HostDeci
         d.deny_pre_tool(reason);
         return true;
     }
-    if super::super::escalation::is_read_only_file_tool(&inp.tool)
-        && let Some(reason) = super::super::escalation::check_and_reserve_read_escalation(
+    if super::super::escalation::is_read_only_file_tool(&inp.tool) {
+        let prev_in_flight = g.session(&inp.session).ledger.in_flight_reads.len();
+        let deny = super::super::escalation::check_and_reserve_read_escalation(
             &mut g.session(&inp.session).ledger,
             inp,
-        )
-    {
-        d.deny_pre_tool(reason);
-        return true;
+        );
+        if g.session(&inp.session).ledger.in_flight_reads.len() != prev_in_flight {
+            g.dirty = true;
+        }
+        if let Some(reason) = deny {
+            d.deny_pre_tool(reason);
+            return true;
+        }
     }
     false
 }
@@ -396,7 +401,6 @@ fn extract_cmd_rule_handles(command: &str) -> Vec<String> {
             }
             if !bare.is_empty() {
                 push_h(format!("cmd:{bare}"));
-                push_h(bare.to_string());
                 if let Some(sub) = raw_tokens.get(idx + 1)
                     && !sub.starts_with('-')
                 {

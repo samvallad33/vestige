@@ -83,6 +83,8 @@ pub(crate) fn scan_frames_with(
                 st.end_offset = off;
                 let reason = if rem == TRAILER_WIRE_SIZE {
                     "trailer-sized tail failed to parse".into()
+                } else if rem == TRAILER_WIRE_SIZE - TRAILER_MAGIC.len() {
+                    "legacy pre-v7.2.2 104-byte trailer failed count/merkle validation (if opened with v7.2.2/v7.2.3, upgrade to v7.3.0+)".into()
                 } else {
                     format!("frame parse: {e}")
                 };

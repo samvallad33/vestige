@@ -64,10 +64,10 @@ The output is a queue, not a finding. A never-composed pair means "worth testing
 
 ## Outside evidence
 
-`weave` takes up to 8 `evidence` findings: a `url`, the `sha256` of what was fetched, a `retrievedAt` time in RFC 3339, and an optional note. They are recorded on the composition record and tagged `evidence:<sha256>`, so `recall` with `handle: "evidence:<sha256>"` finds the record by the content hash alone. Vestige never fetches the URL, and the release binary stays offline.
+`weave` takes up to 8 `evidence` findings: a `url`, the `sha256` of what was fetched, a `retrievedAt` time in RFC 3339, and an optional note. They are recorded on the composition record and tagged `evidence:<sha256>`, so `exhume` with `handle: "evidence:<sha256>"` finds the record by the content hash alone. Vestige never fetches the URL, and the release binary stays offline.
 
 ## Not in 4.x
 
-- `deep_reference` is a hidden alias for `recall` mode `reason`, which returns `similarity_disabled`, so it records no composition events. A weave is the only way a composition is recorded.
+- `deep_reference` is a hidden alias for `exhume` mode `reason`, which returns `similarity_disabled`, so it records no composition events. A weave is the only way a composition is recorded.
 - The v3 `label` action on an event id is `weave` now. On a legacy SQLite store, `weave` with an `event_id` still labels an event.
 - Triple or n-ary candidates, and "what combinations were available when this decision was made" replay, are not implemented.

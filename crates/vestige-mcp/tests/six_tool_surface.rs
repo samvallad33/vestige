@@ -103,38 +103,38 @@ fn six_tool_surface_inline_receipts_stability_and_legacy_aliases() {
     assert_eq!(
         names,
         [
-            "causal_walk",
+            "retrotrace",
             "curate",
             "precedent",
-            "recall",
-            "remember",
+            "exhume",
+            "fossilize",
             "session"
         ]
     );
     let guide = s.tool(
         "session",
-        json!({"action":"status", "view":"tools", "tool":"remember"}),
+        json!({"action":"status", "view":"tools", "tool":"fossilize"}),
     );
     assert_eq!(guide["tools"].as_array().unwrap().len(), 1);
     let guidance = guide["guidance"].as_str().unwrap();
     assert!(guidance.contains("session(action='status', view='tools'"));
     assert!(!guidance.contains("memory_status"));
     assert!(guide["tools"][0]["inputSchema"]["properties"]["content"].is_object());
-    let first = s.tool("remember", json!({"content":"Tokyo transit uses a Suica card", "tags":["symbol:demo:tokyo"], "outputProfile":"compact"}));
+    let first = s.tool("fossilize", json!({"content":"Tokyo transit uses a Suica card", "tags":["symbol:demo:tokyo"], "outputProfile":"compact"}));
     let id = first["nodeId"].as_str().unwrap();
     let before =
-        s.tool("recall", json!({"id":id, "detail_level":"brief"}))["nodes"][0]["stability"]
+        s.tool("exhume", json!({"id":id, "detail_level":"brief"}))["nodes"][0]["stability"]
             .as_f64()
             .unwrap();
     std::thread::sleep(Duration::from_millis(3));
-    let second = s.tool("remember", json!({"content":"Tokyo transit directions updated", "tags":["symbol:demo:tokyo"], "outputProfile":"compact"}));
+    let second = s.tool("fossilize", json!({"content":"Tokyo transit directions updated", "tags":["symbol:demo:tokyo"], "outputProfile":"compact"}));
     assert_eq!(second["backfill_errors"], json!([]));
     let rows = second["backfill_receipts"].as_array().unwrap();
     assert_eq!(rows.len(), 1, "{second}");
     assert_eq!(rows[0]["memory_id"], id);
     assert_eq!(rows[0]["old_score"].as_f64().unwrap(), before);
     let after = s.tool(
-        "recall",
+        "exhume",
         json!({"handle":"symbol:demo:tokyo", "detail_level":"brief"}),
     );
     let updated = after["nodes"]
@@ -146,7 +146,7 @@ fn six_tool_surface_inline_receipts_stability_and_legacy_aliases() {
     assert_eq!(updated["stability"], rows[0]["new_score"]);
     assert!(updated["stability"].as_f64().unwrap() > before);
     assert!(updated.get("content").is_none());
-    let walk = s.tool("causal_walk", json!({"action":"walk", "start_points":[{"kind":"logged_write","node_id":second["nodeId"]}], "promote":false}));
+    let walk = s.tool("retrotrace", json!({"action":"walk", "start_points":[{"kind":"logged_write","node_id":second["nodeId"]}], "promote":false}));
     assert!(walk.get("causes").is_some());
     let receipt = s.tool(
         "precedent",
@@ -212,13 +212,13 @@ fn oversized_trigger_skips_backfill_without_dropping_retrieval_handles() {
     let mut tags: Vec<String> = (0..65).map(|i| format!("symbol:demo:topic{i}")).collect();
     tags.push("session:opaque".into());
     let saved = s.tool(
-        "remember",
+        "fossilize",
         json!({"content":"Whole dialogue round preserved", "tags":tags}),
     );
     assert_eq!(saved["backfill_skipped"], 1);
     assert_eq!(saved["backfill_receipts"], json!([]));
     let got = s.tool(
-        "recall",
+        "exhume",
         json!({"handle":"symbol:demo:topic64", "detail_level":"full"}),
     );
     assert_eq!(got["nodes"][0]["content"], "Whole dialogue round preserved");

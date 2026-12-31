@@ -71,6 +71,10 @@ impl CognitiveEngine {
         }
     }
 
+    pub fn remove_node(&mut self, id: &str) {
+        self.activation_network.remove_node(id);
+    }
+
     pub fn new() -> Self {
         Self {
             activation_network: ActivationNetwork::new(),

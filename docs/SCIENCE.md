@@ -191,7 +191,7 @@ them into a bounded rule over recorded state.
   score.
 
 The reason a change gives is relevance, not cause: "shared identity supports relevance,
-not causation." Every response says `causality_verified: false`. `causal_walk` stays the
+not causation." Every response says `causality_verified: false`. `retrotrace` stays the
 investigation tool, and Backfill reuses its backward search only to order candidates.
 
 Label: Inspired by. The direction and the shared-identity join come from the paper. The
@@ -280,7 +280,7 @@ for the harnesses that test it, and none of it runs on a Strata log:
   the same words. That engine is gone. The 5.0.1 Backfill above is a different
   mechanism: it joins only on exact typed identity tags, and every change is bounded,
   receipted and undoable.
-- **`recall` modes `reason` and `contradictions`** (trust scoring and contradiction
+- **`exhume` modes `reason` and `contradictions`** (trust scoring and contradiction
   detection by topic overlap): they return `similarity_disabled`.
 
 ## References

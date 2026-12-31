@@ -166,11 +166,11 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
     assert_eq!(
         names,
         [
-            "causal_walk",
+            "retrotrace",
             "curate",
             "precedent",
-            "recall",
-            "remember",
+            "exhume",
+            "fossilize",
             "session"
         ]
     );
@@ -197,7 +197,7 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
 
     // 3. Record a repeated unclosed failure loop (leafing) + unverified decision claim.
     let fail_1 = s.call_tool(
-        "remember",
+        "fossilize",
         json!({
             "content": "TOOL FAILURE: cli command rejected unknown option --mode",
             "node_type": "note",
@@ -211,7 +211,7 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
         .to_string();
 
     let fail_2 = s.call_tool(
-        "remember",
+        "fossilize",
         json!({
             "content": "TOOL FAILURE: retried identical cli command without --help check",
             "node_type": "note",
@@ -225,7 +225,7 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
         .to_string();
 
     let unverified_claim = s.call_tool(
-        "remember",
+        "fossilize",
         json!({
             "content": "Assumed cli in src/cli.rs:1 uses --mode flag without verifying --help",
             "node_type": "decision",
@@ -328,7 +328,7 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
 
     // 4. Carry forward: supersede the unverified claim & close BOTH stopped failure handles.
     let fix = s.call_tool(
-        "remember",
+        "fossilize",
         json!({
             "content": "Verified src/cli.rs:1 --help output and closed --mode failure loop",
             "node_type": "decision",
@@ -375,7 +375,7 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
 
     // 5. Partner-retirement untangling: retiring a conflicting counterpart untangles the survivor.
     let pole_b = s.call_tool(
-        "remember",
+        "fossilize",
         json!({
             "content": "Stale provisional constraint on src/cli.rs:1 before untangling",
             "node_type": "decision",
@@ -398,7 +398,7 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
         .to_string();
 
     let pole_a = s.call_tool(
-        "remember",
+        "fossilize",
         json!({
             "content": "Scoped CLI rule in src/cli.rs:1 colliding with provisional pole",
             "node_type": "decision",
@@ -432,7 +432,7 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
     );
 
     let untangle_b = s.call_tool(
-        "remember",
+        "fossilize",
         json!({
             "content": "Scoped replacement for provisional pole in src/cli.rs:1",
             "node_type": "decision",
@@ -469,7 +469,7 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
     //    and adds outgoing `evidence_of` (without a witness receipt or closing a stoppage) must
     //    register prematureClosureCount >= 1 rather than faking Stage6FeltShift.
     let baseline = s.call_tool(
-        "remember",
+        "fossilize",
         json!({
             "content": "Baseline CLI parser note before speculative rewrite",
             "node_type": "note",
@@ -483,7 +483,7 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
         .to_string();
 
     let fake_claim = s.call_tool(
-        "remember",
+        "fossilize",
         json!({
             "content": "Speculative decision on src/cli.rs:1 superseding baseline without witness",
             "node_type": "decision",
@@ -524,7 +524,7 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
 
     // 7. Strata `reopened` regression: reopening `fix_id` falsifies the prior Felt Shift live!
     let reopened_fail = s.call_tool(
-        "remember",
+        "fossilize",
         json!({
             "content": "Regression: --mode error returned after edge-case refactor",
             "node_type": "note",
@@ -751,7 +751,7 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
     let forged_witness = s.rpc(
         "tools/call",
         json!({
-            "name": "remember",
+            "name": "fossilize",
             "arguments": {
                 "content": "Forged witness attempt",
                 "node_type": "event",
@@ -774,7 +774,7 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
 
     // Record a real verified execution witness node in the same scope, then carry_forward succeeds!
     let real_witness = s.call_tool(
-        "remember",
+        "fossilize",
         json!({
             "content": "Execution witness: cargo test --test gendlin_focusing_stdio passed empty-argv bounds check",
             "node_type": "event",

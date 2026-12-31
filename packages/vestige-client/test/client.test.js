@@ -12,7 +12,7 @@ function createFakeTransport() {
   const store = [];
   const superseded = new Set();
   return async (tool, args) => {
-    if (tool === "remember") {
+    if (tool === "fossilize") {
       if (Array.isArray(args.supersedes)) {
         for (const id of args.supersedes) superseded.add(id);
       }
@@ -30,7 +30,7 @@ function createFakeTransport() {
       store.push(rec);
       return rec;
     }
-    if (tool === "recall") {
+    if (tool === "exhume") {
       const q = (args.query || "").toLowerCase();
       const results = store.filter((r) => {
         if (suppressedOrSuperseded(r, superseded)) return false;
@@ -39,7 +39,7 @@ function createFakeTransport() {
       });
       return { nodes: results.slice(0, args.limit || 10) };
     }
-    if (tool === "causal_walk") {
+    if (tool === "retrotrace") {
       return { action: args.action || "walk", causes: [] };
     }
     return { ok: true };

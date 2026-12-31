@@ -478,8 +478,8 @@ async function verifyMcpRoundtripAndBackfill(vestigeBin, mcpBin, storeDir, tempR
     const toolsList = await client.rpc('tools/list', {});
     const toolNames = (toolsList?.tools || []).map((t) => t.name).sort();
     assert(
-      toolNames.includes('causal_walk') && toolNames.includes('recall') && toolNames.includes('remember'),
-      `Default vestige-mcp must advertise 3-tool surface [causal_walk, recall, remember]; got [${toolNames.join(', ')}]`,
+      toolNames.includes('retrotrace') && toolNames.includes('exhume') && toolNames.includes('fossilize'),
+      `Default vestige-mcp must advertise 3-tool surface [exhume, fossilize, retrotrace]; got [${toolNames.join(', ')}]`,
     );
     assert(
       !toolNames.includes('session'),
@@ -509,25 +509,25 @@ async function verifyMcpRoundtripAndBackfill(vestigeBin, mcpBin, storeDir, tempR
     // `pinned` is owner authority. An agent must not be able to give it to itself over MCP.
     let forged = '';
     try {
-      await client.callTool('remember', { ...lesson, tags: ['pinned', ...lesson.tags] });
+      await client.callTool('fossilize', { ...lesson, tags: ['pinned', ...lesson.tags] });
     } catch (error) {
       forged = String(error?.message || error);
     }
     assert(
       forged.includes('PROVENANCE_CLAIM_REJECTED'),
-      `Expected remember to refuse the owner tag 'pinned', got ${forged || 'a successful save'}`,
+      `Expected fossilize to refuse the owner tag 'pinned', got ${forged || 'a successful save'}`,
     );
-    const saved = await client.callTool('remember', lesson);
+    const saved = await client.callTool('fossilize', lesson);
     savedId = String(saved?.nodeId || '');
-    assert(savedId.length > 0, `Expected non-empty nodeId from remember(save), got ${JSON.stringify(saved)}`);
+    assert(savedId.length > 0, `Expected non-empty nodeId from fossilize(save), got ${JSON.stringify(saved)}`);
 
-    const recalled = await client.callTool('recall', {
+    const recalled = await client.callTool('exhume', {
       handle: savedId,
       detail_level: 'full',
       scope: 'user',
     });
     const node = recalled?.nodes?.[0];
-    assert(node?.id === savedId, `Expected recall(${savedId}) to return saved node`);
+    assert(node?.id === savedId, `Expected exhume(${savedId}) to return saved node`);
   } finally {
     await client.close();
   }

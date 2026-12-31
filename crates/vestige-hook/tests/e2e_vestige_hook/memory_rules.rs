@@ -148,7 +148,7 @@ fn e2e_active_mem_rules_explicit_syntax_and_tamper_defenses() {
     vestige_hook::rules::upsert_memory_rules(
         &data_dir,
         "mem-000000000000beef",
-        "RULE: require-tool causal_walk before grep,explore",
+        "RULE: require-tool retrotrace before grep,explore",
         "rule",
         &["owner-directive".into()],
         "user",
@@ -171,7 +171,7 @@ fn e2e_active_mem_rules_explicit_syntax_and_tamper_defenses() {
         "hook_event_name": "PreToolUse",
         "tool_name": "Bash",
         "tool_input": { "command": "powershell -Command \"Select-String -Path src/lib.rs -Pattern foo\"" },
-        "completed_tools": ["mcp__vestige__recall"],
+        "completed_tools": ["mcp__vestige__exhume"],
         "session_id": "mem-rule-order"
     }));
     assert_eq!(
@@ -184,7 +184,7 @@ fn e2e_active_mem_rules_explicit_syntax_and_tamper_defenses() {
         "hook_event_name": "PreToolUse",
         "tool_name": "Grep",
         "tool_input": { "pattern": "evaluate_gate" },
-        "completed_tools": ["mcp__vestige__causal_walk"],
+        "completed_tools": ["mcp__vestige__retrotrace"],
         "session_id": "mem-rule-order"
     }));
     assert!(

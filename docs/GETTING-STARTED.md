@@ -34,9 +34,9 @@ the newest install takes precedence on your PATH.
 In v6.2, Vestige collapsed 18 disparate tools into 6 distinct cognitive verbs:
 
 1. `session`: Session lifecycle boot, status, intentions, and lock-free rule projection.
-2. `remember`: Single gated write, codebase anchoring, and inline Retroactive Salience Backfill.
-3. `recall`: Exact-handle retrieval with structured candidate discovery (`discovered_handles`).
-4. `causal_walk`: Root-cause backwards walk, forgotten lesson surfacing, and deterministic bisect proof cards (`action="prove"`).
+2. `fossilize`: Single gated write, codebase anchoring, and inline Retroactive Salience Backfill.
+3. `exhume`: Exact-handle retrieval with structured candidate discovery (`discovered_handles`).
+4. `retrotrace`: Root-cause backwards walk, forgotten lesson surfacing, and deterministic bisect proof cards (`action="prove"`).
 5. `curate`: Memory state mutations, promotions, demotions, edits, bridges, and identity connections.
 6. `precedent`: Operator guard stops, receipts, replay, BLAKE3/Ed25519 log verification, and secret scanning.
 
@@ -54,7 +54,7 @@ Vestige does not search by lossy embedding resemblance or keyword BM25. A memory
 So **tag every memory on purpose**. The tag is how you, or your agent, get it back.
 Tags are case-sensitive.
 
-When an agent passes an unindexed query, `recall` returns structured `discovered_handles: [...]`
+When an agent passes an unindexed query, `exhume` returns structured `discovered_handles: [...]`
 so the model recovers immediately on the very next turn.
 
 ---

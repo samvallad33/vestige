@@ -26,13 +26,23 @@ pub(super) fn filter_resolution_scope(
 
 pub(super) fn normalize_file_handle(raw: &str) -> String {
     let stripped = raw.strip_prefix("file:").unwrap_or(raw);
-    stripped
+    let no_hash = stripped
         .replace('\\', "/")
         .trim_start_matches("./")
         .split('#')
         .next()
         .unwrap_or(stripped)
-        .to_string()
+        .to_string();
+    // Strip trailing :line or :start-end suffix (preserving Windows drive prefix like C:/).
+    if let Some((head, tail)) = no_hash.rsplit_once(':')
+        && !head.is_empty()
+        && tail
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '-' || c == ':')
+    {
+        return head.to_string();
+    }
+    no_hash
 }
 
 #[derive(Clone, Copy)]
@@ -105,6 +115,120 @@ pub(super) fn handle_flow(
     let resolve_scoped = |q: &str| {
         filter_resolution_scope(storage.as_ref(), storage.resolve_handle(q), explicit_scope)
     };
+
+    if let Some(handles_arr) = object.get("handles").and_then(Value::as_array) {
+        let mut results = Vec::new();
+        let mut unresolved = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
+        for raw_h in handles_arr.iter().filter_map(Value::as_str).take(16) {
+            let h = raw_h.trim();
+            if h.is_empty() {
+                continue;
+            }
+            let mut query_h = h.to_string();
+            let mut res = resolve_scoped(&query_h);
+            if res.ids.is_empty()
+                && res.candidates.is_empty()
+                && !h.contains(':')
+                && (h.contains('/') || h.contains('\\') || h.contains('.'))
+            {
+                let file_tag = format!("file:{}", normalize_file_handle(h));
+                let fb = resolve_scoped(&file_tag);
+                if !fb.ids.is_empty() || !fb.candidates.is_empty() {
+                    query_h = file_tag;
+                    res = fb;
+                }
+            }
+            if res.ids.is_empty() && res.candidates.is_empty() {
+                unresolved.push(h.to_string());
+            } else {
+                res.ids.retain(|id| seen_ids.insert(id.clone()));
+                if !res.ids.is_empty() || !res.candidates.is_empty() {
+                    results.push(handle_resolution_payload(storage, &query_h, res, opts));
+                }
+            }
+        }
+        return Some(Ok(json!({
+            "mode": "batch_handles",
+            "resolved_count": results.len(),
+            "unresolved": unresolved,
+            "results": results,
+        })));
+    }
+
+    if object.get("recent").and_then(Value::as_bool) == Some(true) {
+        let sc = explicit_scope.unwrap_or("user");
+        let cap = opts.limit.unwrap_or(10).min(50);
+        let nodes = match storage.get_all_nodes_in_scope(sc, 200, 0) {
+            Ok(list) => list,
+            Err(err) => return Some(Err(err.to_string())),
+        };
+        let mut live: Vec<KnowledgeNode> = nodes
+            .into_iter()
+            .filter(|n| n.suppression_count == 0 && n.is_currently_valid())
+            .collect();
+        live.sort_by(|a, b| {
+            b.stability
+                .total_cmp(&a.stability)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        live.truncate(cap);
+        let detail = opts.detail_level.unwrap_or("summary");
+        let items: Vec<Value> = live
+            .iter()
+            .map(|n| node_payload_with_detail(n, detail))
+            .collect();
+        return Some(Ok(json!({
+            "mode": "recent",
+            "scope": sc,
+            "count": items.len(),
+            "results": items,
+        })));
+    }
+
+    if let Some(prefix) = object
+        .get("tag_prefix")
+        .or_else(|| object.get("tagPrefix"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let sc = explicit_scope.unwrap_or("user");
+        let cap = opts.limit.unwrap_or(20).min(50);
+        let prefix_lower = prefix.to_ascii_lowercase();
+        let nodes = match storage.get_all_nodes_in_scope(sc, 400, 0) {
+            Ok(list) => list,
+            Err(err) => return Some(Err(err.to_string())),
+        };
+        let mut matched: Vec<KnowledgeNode> = nodes
+            .into_iter()
+            .filter(|n| {
+                n.suppression_count == 0
+                    && n.is_currently_valid()
+                    && n.tags
+                        .iter()
+                        .any(|t| t.to_ascii_lowercase().starts_with(&prefix_lower))
+            })
+            .collect();
+        matched.sort_by(|a, b| {
+            b.stability
+                .total_cmp(&a.stability)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        matched.truncate(cap);
+        let detail = opts.detail_level.unwrap_or("summary");
+        let items: Vec<Value> = matched
+            .iter()
+            .map(|n| node_payload_with_detail(n, detail))
+            .collect();
+        return Some(Ok(json!({
+            "mode": "tag_prefix",
+            "tag_prefix": prefix,
+            "scope": sc,
+            "count": items.len(),
+            "results": items,
+        })));
+    }
 
     if let Some(handle_val) = object.get("handle") {
         let handle = handle_val.as_str().map_or("", str::trim);

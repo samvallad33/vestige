@@ -211,7 +211,7 @@ pub(super) fn run_causal_walk_strata(
     json_out: bool,
 ) -> anyhow::Result<()> {
     let result = tokio::runtime::Runtime::new()?
-        .block_on(vestige_mcp::tools::causal_walk::execute(
+        .block_on(vestige_mcp::tools::retrotrace::execute(
             storage,
             Some(json!({ "scope": scope, "start_points": start_points })),
         ))

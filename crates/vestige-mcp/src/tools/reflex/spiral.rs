@@ -1,7 +1,7 @@
 //! Anti-Spiral: tells the same failure coming back from progress.
 //!
 //! The count follows the failure, not the edits around it. An edit does not clear it; a different
-//! failure, a pass, or a new prompt does. `recall` or `causal_walk` allows another round.
+//! failure, a pass, or a new prompt does. `exhume` or `retrotrace` allows another round.
 
 use serde::{Deserialize, Serialize};
 

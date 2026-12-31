@@ -367,8 +367,8 @@ pub(super) fn evaluate_proxy_data_dir_gates(
                         | "grep"
                         | "ls"
                         | "list_dir"
-                        | "recall"
-                        | "causal_walk"
+                        | "exhume"
+                        | "retrotrace"
                         | "find_by_name"
                         | "grep_search"
                 );

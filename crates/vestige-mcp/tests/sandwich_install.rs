@@ -206,7 +206,7 @@ fn coach_replay_cli_reports_prevented_failures_and_saved_chars() {
         &log,
         concat!(
             "{\"receipt_id\":\"c1\",\"tool_name\":\"mcp__vestige__curate\",\"tool_input\":{\"action\":\"demote\",\"memory_id\":\"mem-0000000000000001\"}}\n",
-            "{\"receipt_id\":\"c2\",\"tool_name\":\"mcp__vestige__recall\",\"tool_input\":{\"query\":\"auth\"}}\n",
+            "{\"receipt_id\":\"c2\",\"tool_name\":\"mcp__vestige__exhume\",\"tool_input\":{\"query\":\"auth\"}}\n",
             "{\"receipt_id\":\"c3\",\"tool_name\":\"mcp__vestige__curate\",\"tool_input\":{\"action\":\"purge\",\"id\":\"mem-0000000000000001\"}}\n"
         ),
     )

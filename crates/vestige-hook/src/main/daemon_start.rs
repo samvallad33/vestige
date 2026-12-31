@@ -196,7 +196,11 @@ pub(super) fn arm_hook_watchdog() {
             event_lower = argv.get(3).cloned().unwrap_or_default(); // SILENT-OK: missing dispatch event arg falls back to empty string fail-closed
         }
     }
-    let is_stop = event_lower.ends_with("stop");
+    let is_stop = event_lower.ends_with("stop")
+        || matches!(
+            event_lower.as_str(),
+            "afteragent" | "afteragentresponse" | "taskcomplete" | "post_cascade_response"
+        );
     let raw_timeout = match std::env::var("VESTIGE_HOOK_TIMEOUT_MS") {
         Ok(v) => Some(v),
         Err(std::env::VarError::NotPresent) => None,
@@ -336,8 +340,11 @@ fn write_reload_cooldown(data_dir: &Path, reply_sha: &str) {
 fn pid_is_vestige_mcp(pid: u32) -> Result<bool, String> {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let out = std::process::Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .output()
@@ -406,8 +413,11 @@ pub(super) fn reload_stale_daemon(data_dir: &Path, reply_sha: &str) -> Result<bo
 
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let status = std::process::Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -415,6 +425,12 @@ pub(super) fn reload_stale_daemon(data_dir: &Path, reply_sha: &str) -> Result<bo
             .map_err(|e| format!("failed to stop stale daemon pid {pid}: {e}"))?;
         if !status.success() {
             return Err(format!("taskkill failed for stale daemon pid {pid}"));
+        }
+        for _ in 0..15 {
+            if !pid_is_vestige_mcp(pid).unwrap_or(false) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
     #[cfg(unix)]

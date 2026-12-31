@@ -1,6 +1,6 @@
 # Using Vestige with Zed
 
-Vestige connects to Zed as a local MCP `context_servers` provider so Zed's AI assistant remembers exact repository decisions, walks regressions backward with `causal_walk`, and logs actions in a local BLAKE3 audit trail at `$0.00` API cost.
+Vestige connects to Zed as a local MCP `context_servers` provider so Zed's AI assistant remembers exact repository decisions, walks regressions backward with `retrotrace`, and logs actions in a local BLAKE3 audit trail at `$0.00` API cost.
 
 ## Configure Zed `settings.json`
 

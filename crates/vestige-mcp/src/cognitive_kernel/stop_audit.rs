@@ -1,7 +1,6 @@
 use super::{
-    BTreeSet, HashSet, ReflexPostVerdict, Storage, check_claim_against_memories,
-    collect_active_conflict_holds, kernel_registry, labile_memory_ids, pole_summary_for_stop,
-    verify_completion_claim, verify_post_generation,
+    BTreeSet, HashSet, ReflexPostVerdict, Storage, check_claim_against_memories, kernel_registry,
+    labile_memory_ids, pole_summary_for_stop, verify_completion_claim, verify_post_generation,
 };
 
 /// Output Operator (`Stop` / `SubagentStop` Post-Generation Verification Gate).
@@ -27,7 +26,35 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
         }
     };
 
-    for (held_id, partner_id) in collect_active_conflict_holds(storage, &retired) {
+    let conflict_pairs = if edited_files.is_empty() {
+        Vec::new()
+    } else {
+        super::hydrate::collect_active_conflict_holds_nonblocking(storage, &retired)
+            .into_iter()
+            .filter(|(held_id, partner_id)| {
+                held_ids.contains(held_id)
+                    || held_ids.contains(partner_id)
+                    || [held_id.as_str(), partner_id.as_str()].iter().any(|id| {
+                        let node = match storage.get_node(id) {
+                            Ok(Some(n)) => n,
+                            Ok(None) => return false,
+                            Err(error) => {
+                                tracing::debug!(%error, id, "stop audit skipping unreadable conflict pole");
+                                return false;
+                            }
+                        };
+                        node.tags.iter().any(|t| {
+                            t.strip_prefix("file:").is_some_and(|fp| {
+                                edited_files
+                                    .iter()
+                                    .any(|ef| ef.ends_with(fp) || fp.ends_with(ef.as_str()))
+                            })
+                        })
+                    })
+            })
+            .collect()
+    };
+    for (held_id, partner_id) in conflict_pairs {
         let (concern_a, scope_a) = pole_summary_for_stop(
             storage,
             &held_id,
@@ -52,7 +79,7 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
                 scope_b,
             });
         reasons.push(format!(
-            "Output Operator blocked [FOCUSING-TANGLE]: active HoldConflict between {held_id} and {partner_id} remains untangled ({}; {}; {} [preserved: {}]). Resolve via remember(content='Resolved HoldConflict between {held_id} and {partner_id}: <reason>', closes=['{held_id}'], tags=['conflict-resolution']) before stopping.",
+            "Output Operator blocked [FOCUSING-TANGLE]: active HoldConflict between {held_id} and {partner_id} remains untangled ({}; {}; {} [preserved: {}]). Resolve via fossilize(content='Resolved HoldConflict between {held_id} and {partner_id}: <reason>', closes=['{held_id}'], tags=['conflict-resolution']) before stopping.",
             stance.synthesis_statement,
             stance.disidentified_a,
             stance.disidentified_b,

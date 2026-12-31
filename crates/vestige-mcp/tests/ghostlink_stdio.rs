@@ -355,9 +355,9 @@ fn ghostlink_is_the_advertised_composition_tool() {
         .collect();
     assert_eq!(names.len(), 6, "{names:?}");
     assert!(names.contains(&"session"), "{names:?}");
-    assert!(names.contains(&"remember"), "{names:?}");
-    assert!(names.contains(&"recall"), "{names:?}");
-    assert!(names.contains(&"causal_walk"), "{names:?}");
+    assert!(names.contains(&"fossilize"), "{names:?}");
+    assert!(names.contains(&"exhume"), "{names:?}");
+    assert!(names.contains(&"retrotrace"), "{names:?}");
     assert!(names.contains(&"curate"), "{names:?}");
     assert!(names.contains(&"precedent"), "{names:?}");
     let curate = listed["tools"]
@@ -395,7 +395,7 @@ fn backfill_discovery_exposes_run_preview_receipts_and_undo() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|tool| tool["name"] == "remember")
+        .find(|tool| tool["name"] == "fossilize")
         .expect("remember is advertised");
     assert_eq!(remember["annotations"]["readOnlyHint"], json!(false));
     server.shutdown();
@@ -618,7 +618,7 @@ fn harden_seeds_once_then_reports_every_law_present() {
     let second = server.call_tool_ok("ghostlink", json!({ "mode": "harden" }));
     assert_eq!(second["seeded"], json!(0), "{second}");
     assert_eq!(second["already_present"], json!(6), "{second}");
-    let laws = server.call_tool_ok("recall", json!({ "handle": "invariant-law" }));
+    let laws = server.call_tool_ok("exhume", json!({ "handle": "invariant-law" }));
     assert_eq!(
         laws["nodes"].as_array().map(Vec::len),
         Some(6),
@@ -890,7 +890,7 @@ fn links_are_checked_before_anything_is_written() {
             .contains("links stay within one scope"),
         "{other_scope}"
     );
-    let nothing = server.call_tool("recall", json!({ "handle": "never-written" }));
+    let nothing = server.call_tool("exhume", json!({ "handle": "never-written" }));
     assert!(
         nothing.get("nodes").is_none() || nothing["nodes"].as_array().unwrap().is_empty(),
         "a refused save wrote a memory: {nothing}"
@@ -934,7 +934,7 @@ fn weave_records_external_evidence_found_again_by_its_hash() {
         "{woven}"
     );
 
-    let found = server.call_tool_ok("recall", json!({ "handle": format!("evidence:{sha}") }));
+    let found = server.call_tool_ok("exhume", json!({ "handle": format!("evidence:{sha}") }));
     let text = found.to_string();
     assert!(
         text.contains(&record),

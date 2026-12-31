@@ -344,14 +344,12 @@ pub(super) fn run_approve_rule(id: &str) -> anyhow::Result<()> {
             vestige_mcp::cognitive::CognitiveEngine::new(),
         ));
         tokio::runtime::Runtime::new()?
-            .block_on(
-                vestige_mcp::tools::remember_unified::execute_with_authority(
-                    &storage,
-                    &cognitive,
-                    Some(args),
-                    true,
-                ),
-            )
+            .block_on(vestige_mcp::tools::fossilize::execute_with_authority(
+                &storage,
+                &cognitive,
+                Some(args),
+                true,
+            ))
             .map_err(|err| anyhow::anyhow!(err))?
     } else {
         vestige_mcp::attach::call_owner_ingest_blocking(&dir, args)?

@@ -196,12 +196,11 @@ pub(super) fn strata_changed_file_lines(
         }
     }
 
-    let mut offset = 0i32;
-    while let Ok(batch) = storage.get_all_nodes_in_scope(scope, 500, offset) {
-        let count = batch.len();
-        if count == 0 {
-            break;
-        }
+    // Fast-path: `resolve_handle` above already used the O(1) tag index. Only scan a bounded
+    // recent window (200 nodes) as a fallback when no exact file tag matched, avoiding O(N) scans.
+    if nodes.is_empty()
+        && let Ok(batch) = storage.get_all_nodes_in_scope(scope, 200, 0)
+    {
         let ids: Vec<String> = batch.iter().map(|n| n.id.clone()).collect();
         let anchors = storage.code_anchors_for_nodes(&ids).unwrap_or_default();
         for node in batch {
@@ -215,11 +214,6 @@ pub(super) fn strata_changed_file_lines(
                 nodes.insert(node.id.clone(), node);
             }
         }
-        let next = offset.saturating_add(500);
-        if count < 500 || next == offset {
-            break;
-        }
-        offset = next;
     }
 
     let now = Utc::now();

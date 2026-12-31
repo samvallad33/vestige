@@ -1,4 +1,4 @@
-//! `gather`: receipt factory for a GitHub issue hunt followed by `ghostlink` leads and `causal_walk`.
+//! `gather`: receipt factory for a GitHub issue hunt followed by `ghostlink` leads and `retrotrace`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -358,7 +358,7 @@ async fn run(
         }
     }
 
-    let walk = super::causal_walk::execute(
+    let walk = super::retrotrace::execute(
         storage,
         Some(json!({
             "start_points": [{"kind": "logged_write", "node_id": failure_id}],

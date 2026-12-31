@@ -2,8 +2,8 @@
 //!
 //! Two hard rungs enforced strictly from ledger state:
 //! 1. `OP-WALK-REQUIRED`: After 2 successful reads on the same target with no
-//!    completed `causal_walk` covering that target, read #3 is blocked until
-//!    `PostToolUse` observes a successful `causal_walk` result on that target.
+//!    completed `retrotrace` covering that target, read #3 is blocked until
+//!    `PostToolUse` observes a successful `retrotrace` result on that target.
 //! 2. `OP-RESEARCH-REQUIRED`: After 2 failed tool calls matching an external
 //!    error, upstream API, crate/package version, or CLI usage failure, the
 //!    next retry is blocked until `PostToolUse` observes a non-empty web or
@@ -18,9 +18,19 @@ const MAX_IN_FLIGHT_TRACKED: usize = 64;
 pub(super) const EXTERNAL_FAIL_ESCALATION_LIMIT: u32 = 2;
 
 pub(super) fn is_read_only_file_tool(tool: &str) -> bool {
+    let norm = tool_leaf(tool).to_ascii_lowercase().replace('-', "_");
     matches!(
-        tool_leaf(tool).to_ascii_lowercase().as_str(),
-        "read" | "read_file" | "view_file" | "view_file_outline" | "view_code_item" | "open_file"
+        norm.as_str(),
+        "read"
+            | "read_file"
+            | "read_files"
+            | "read_resource"
+            | "view"
+            | "view_file"
+            | "view_file_outline"
+            | "view_code_item"
+            | "open_file"
+            | "cat"
     )
 }
 
@@ -223,7 +233,7 @@ pub(super) fn check_and_reserve_read_escalation(
     let effective_target = committed_target.saturating_add(in_flight_target);
     if effective_target >= READ_ESCALATION_LIMIT {
         return Some(format!(
-            "Vestige Escalation Ladder [OP-WALK-REQUIRED]: `{key}` already has {effective_target} unwalked reads ({committed_target} completed, {in_flight_target} in flight) without a completed `causal_walk` on that target. Call `causal_walk(action=\"walk\", from_handle=\"file:{key}\")` or `causal_walk(action=\"fence\", targets=[\"{key}:1-1\"])` first; read #{next} unlocks only after `PostToolUse` records a successful `causal_walk` result on `{key}`.",
+            "Vestige Escalation Ladder [OP-WALK-REQUIRED]: `{key}` already has {effective_target} unwalked reads ({committed_target} completed, {in_flight_target} in flight) without a completed `retrotrace` on that target. Call `retrotrace(action=\"walk\", from_handle=\"file:{key}\")` or `retrotrace(action=\"fence\", targets=[\"{key}:1-1\"])` first; read #{next} unlocks only after `PostToolUse` records a successful `retrotrace` result on `{key}`.",
             next = effective_target.saturating_add(1)
         ));
     }
@@ -231,7 +241,7 @@ pub(super) fn check_and_reserve_read_escalation(
     let effective_total = ledger.unwalked_reads_total.saturating_add(in_flight_total);
     if effective_total >= CROSS_FILE_READ_LIMIT {
         return Some(format!(
-            "Vestige Escalation Ladder [OP-WALK-REQUIRED]: already issued {effective_total} blind file reads across targets ({committed} completed, {in_flight_total} in flight) without a completed `causal_walk`. Call `causal_walk(action=\"walk\", from_handle=\"file:{key}\")` first before opening more unwalked files.",
+            "Vestige Escalation Ladder [OP-WALK-REQUIRED]: already issued {effective_total} blind file reads across targets ({committed} completed, {in_flight_total} in flight) without a completed `retrotrace`. Call `retrotrace(action=\"walk\", from_handle=\"file:{key}\")` first before opening more unwalked files.",
             committed = ledger.unwalked_reads_total
         ));
     }
@@ -399,7 +409,7 @@ mod tests {
             event: "PostToolUse".to_string(),
             session: "warm-probe-sess".to_string(),
             call: "cw-1".to_string(),
-            tool: "mcp__vestige__causal_walk".to_string(),
+            tool: "mcp__vestige__retrotrace".to_string(),
             cwd: "/repo".to_string(),
             tool_input: serde_json::json!({
                 "action": "walk",

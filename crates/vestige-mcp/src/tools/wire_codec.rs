@@ -5,7 +5,7 @@
 //! delta skipping, fail-closed `ScopePredicate`, keyed-BLAKE3 `CursorV2`, Q16.16 Corpus
 //! Shannon Information Content (`IC`), budgeted `VisibilityGate` (<=25% bridges),
 //! `enforce_slot0_lock`, dual-channel `VWC-1` causal chains, 24-34 tok `vestige:proof:v1`
-//! digests, 12-22 tok `remember` acks, telegraphic CAS `AGENTS.md` fences, Hashline AST
+//! digests, 12-22 tok `fossilize` acks, telegraphic CAS `AGENTS.md` fences, Hashline AST
 //! anchors (`src/auth.rs#verify_jwt:L42@a3f`), and 3-tier `V5:DENY` hook coaching.
 
 use std::collections::{BTreeMap, BTreeSet};

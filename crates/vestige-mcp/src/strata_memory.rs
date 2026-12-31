@@ -1756,7 +1756,7 @@ impl MemoryStoreSend for StrataMemory {
         _include_types: Option<&[String]>,
         _exclude_types: Option<&[String]>,
     ) -> Result<Vec<vestige_core::memory::SearchResult>, StorageError> {
-        Err(similarity("recall"))
+        Err(similarity("exhume"))
     }
 
     fn blast_radius(&self, root_id: &str, open_only: bool) -> Result<BlastReport, StorageError> {
@@ -1821,7 +1821,7 @@ impl MemoryStoreSend for StrataMemory {
     }
 
     fn recall(&self, _input: RecallInput) -> Result<Vec<KnowledgeNode>, StorageError> {
-        Err(similarity("recall"))
+        Err(similarity("exhume"))
     }
 
     fn tag_vocabulary(&self, _scope: Option<&str>) -> Result<TagVocabulary, StorageError> {

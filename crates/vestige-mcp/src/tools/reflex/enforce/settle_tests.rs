@@ -2,7 +2,7 @@ use super::*;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// The `git-root:` value `remember` writes for a repo.
+/// The `git-root:` value `fossilize` writes for a repo.
 fn git_root_tag(repo: &Path) -> Result<String, std::io::Error> {
     let full = std::fs::canonicalize(repo)?
         .to_string_lossy()
@@ -88,10 +88,10 @@ impl Bench {
         );
     }
 
-    /// Whether a `remember` call alone, with nothing in the store, marks the edit saved.
+    /// Whether a `fossilize` call alone, with nothing in the store, marks the edit saved.
     fn remember_marks_saved(&mut self, tool_input: Value) -> bool {
         self.post_tool(
-            "mcp__vestige__remember",
+            "mcp__vestige__fossilize",
             tool_input,
             json!({ "nodeId": "mem-0000000000000099" }),
         );

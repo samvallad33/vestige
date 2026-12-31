@@ -46,8 +46,8 @@ pub struct ConcealmentHit {
 pub fn is_read_only_query_tool(tool_name: &str) -> bool {
     matches!(
         tool_name,
-        "recall"
-            | "causal_walk"
+        "exhume"
+            | "retrotrace"
             | "search"
             | "codebase"
             | "memory_status"
@@ -78,7 +78,7 @@ impl SanitizedArgs {
     }
 
     /// Tool-aware sanitizer: scrubs terminal ANSI/control sequences without failing
-    /// read-only queries (`recall`, `causal_walk`, etc.) on `ANSI_ESCAPE_INJECTION`.
+    /// read-only queries (`exhume`, `retrotrace`, etc.) on `ANSI_ESCAPE_INJECTION`.
     pub fn parse_for_tool(tool_name: &str, raw: Value) -> Result<Self, String> {
         let mut sanitized = raw;
         let allow_ansi_scrub = is_read_only_query_tool(tool_name);

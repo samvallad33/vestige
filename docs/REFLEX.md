@@ -21,7 +21,7 @@ that breaks the chain is counted and never becomes a memory.
 
 | Gate receipt | What Reflex records |
 |---|---|
-| `STOP` | An `operator-stop` memory tagged `op-receipt-<16 hex>`, `derived_from` the rule's memory, which is tagged `op-rule-<rule>`. These are the same tags and text the older `operator-stop-memory.py` hook writes, so `recall(handle='op-receipt-…')` works either way. |
+| `STOP` | An `operator-stop` memory tagged `op-receipt-<16 hex>`, `derived_from` the rule's memory, which is tagged `op-rule-<rule>`. These are the same tags and text the older `operator-stop-memory.py` hook writes, so `exhume(handle='op-receipt-…')` works either way. |
 | `PERMIT_GRANTED` | An `operator-resolution` memory with a `closes` edge to the stop it answers, found by the permit's `stop_receipt`. |
 | `ALLOW` by a law's own compliant path, or by a used permit | An `operator-resolution` memory with a `closes` edge to the newest open stop of that rule or action in the same session. |
 
@@ -40,13 +40,13 @@ slows a tool call.
 | `UserPromptSubmit` | The same, and the turn budget resets | 2,000 characters |
 | `SubagentStart` | The stops already told in this session, which hold for the subagent too | 1,500 characters |
 | `SessionStart` | The newest stops on this machine from the last seven days, each with the handle to recall it; after compaction, the stops this session was already told | 2,000 characters |
-| `UserPromptSubmit` (directive) | When the prompt holds a literal directive phrase (`remember this`, `never`, `always`, `from now on`, `rule:`, `decision:`, ...; editable with `VESTIGE_DIRECTIVE_PHRASES`): one ledger line, `Vestige ledger: an owner directive ("<phrase>") is unsaved this turn; Stop will block until remember(...) records it.`, told once per session. The Hook Ledger gets a `pending_save` line with the turn and the matched phrase, never the prompt | inside the 2,000 |
-| `Stop`, `SubagentStop` | Nothing injected. Reflex **blocks** (`decision: "block"` with a reason naming the exact debt) while any of three invariants fails for this turn: an **unfulfilled directive** (a `pending_save` with no `remember`/`curate` receipt since), an **unpaired failure** (a non-zero exit with no passing rerun of the same command and no `causal_walk(action="prove")` card), an **unreceipted commit** (a `git commit` that moved HEAD, with no receipt naming its full SHA, every parent, the branch, the author, every changed file and every allowlisted gate command the turn ran). The third Stop on the same unpaid turn is allowed and writes an `OVERDUE` intention memory, so a user is never trapped. `SubagentStop` checks the subagent's own debts | 0 |
-| `PreToolUse` (decision) | A `git commit` while an edited file has no `remember` receipt this turn is denied with `permissionDecision: "deny"` | 0 |
+| `UserPromptSubmit` (directive) | When the prompt holds a literal directive phrase (`remember this`, `never`, `always`, `from now on`, `rule:`, `decision:`, ...; editable with `VESTIGE_DIRECTIVE_PHRASES`): one ledger line, `Vestige ledger: an owner directive ("<phrase>") is unsaved this turn; Stop will block until fossilize(...) records it.`, told once per session. The Hook Ledger gets a `pending_save` line with the turn and the matched phrase, never the prompt | inside the 2,000 |
+| `Stop`, `SubagentStop` | Nothing injected. Reflex **blocks** (`decision: "block"` with a reason naming the exact debt) while any of three invariants fails for this turn: an **unfulfilled directive** (a `pending_save` with no `fossilize`/`curate` receipt since), an **unpaired failure** (a non-zero exit with no passing rerun of the same command and no `retrotrace(action="prove")` card), an **unreceipted commit** (a `git commit` that moved HEAD, with no receipt naming its full SHA, every parent, the branch, the author, every changed file and every allowlisted gate command the turn ran). The third Stop on the same unpaid turn is allowed and writes an `OVERDUE` intention memory, so a user is never trapped. `SubagentStop` checks the subagent's own debts | 0 |
+| `PreToolUse` (decision) | A `git commit` while an edited file has no `fossilize` receipt this turn is denied with `permissionDecision: "deny"` | 0 |
 | `PermissionRequest` | A valid, unexpired, exact-command one-use permit returns `behavior: "allow"` for that call only, never with persistent rules, and is consumed | 0 |
 | Every other event | Nothing; Reflex records only | 0 |
 
-A commit receipt is either an agent's own `remember` call that names those facts, or one saved to the
+A commit receipt is either an agent's own `fossilize` call that names those facts, or one saved to the
 store and tagged `commit:<sha>`. The machine receipt the git hook writes (tagged `commit-receipt-auto`,
 see below) does not clear the Stop invariant on its own: only the agent knows the gate output.
 `--no-enforce` at install (or `enforce: "off"` in the hook input) keeps every record and returns no block.
@@ -121,7 +121,7 @@ Anything shaped like a credential is masked before the command is saved.
 |---|---|
 | The agent is told the fix right away, with the failure, the fix memory and the command that worked | An earlier failure with the same signature has a recorded fix |
 | A fix memory tagged `fix-<signature>` is saved with a `closes` edge to the failure, naming the command that worked and the files edited in between | The same command next succeeds for the same agent in the same session |
-| A `causal_walk` and a `forgotten_lesson` walk run off the hook's path, and a linked lesson below 50 percent retention is told at the next firing | Every recorded failure |
+| A `retrotrace` and a `forgotten_lesson` walk run off the hook's path, and a linked lesson below 50 percent retention is told at the next firing | Every recorded failure |
 
 A first-time failure puts nothing in front of the agent.
 
@@ -241,6 +241,6 @@ which moves it to `<name>.pre-vestige`.
   commit: SHA, parent(s), branch, author, subject and every file with its `git diff -U0` new-side ranges,
   plus the gate output from `--gate-output` / `$VESTIGE_GATE_OUTPUT_FILE` when given. It is tagged
   `commit:<sha>`, `commit:<sha7>`, `commit-receipt`, `commit-receipt-auto` and `branch:<name>`, so
-  `recall(handle="commit:<sha>")` and `causal_walk(action="walk", from_handle="commit:<sha>")` find it. It
+  `exhume(handle="commit:<sha>")` and `retrotrace(action="walk", from_handle="commit:<sha>")` find it. It
   writes through the running server when one owns the store, else opens the log itself, and never fails
   the commit.

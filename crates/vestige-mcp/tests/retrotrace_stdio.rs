@@ -184,7 +184,7 @@ fn causal_walk_stdio_returns_the_recorded_cause() {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let (effect, cause, decoy) =
-        vestige_mcp::tools::causal_walk::seed_recorded_cause(&dir).expect("seed strata log");
+        vestige_mcp::tools::retrotrace::seed_recorded_cause(&dir).expect("seed strata log");
 
     let mut server = Server::spawn(&dir);
     server.handshake();
@@ -192,8 +192,8 @@ fn causal_walk_stdio_returns_the_recorded_cause() {
         "scope": "user",
         "start_points": [{ "kind": "logged_write", "node_id": effect }],
     });
-    let first = server.call_tool("causal_walk", args.clone());
-    let second = server.call_tool("causal_walk", args);
+    let first = server.call_tool("retrotrace", args.clone());
+    let second = server.call_tool("retrotrace", args);
     println!("{}", server.transcript.join("\n"));
 
     assert_eq!(first, second, "stdio walk must be deterministic");
@@ -242,7 +242,7 @@ fn causal_walk_stdio_walks_every_start_point_kind_that_carries_a_node_id() {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let (effect, cause, _decoy) =
-        vestige_mcp::tools::causal_walk::seed_recorded_cause(&dir).expect("seed strata log");
+        vestige_mcp::tools::retrotrace::seed_recorded_cause(&dir).expect("seed strata log");
 
     let mut server = Server::spawn(&dir);
     server.handshake();
@@ -250,7 +250,7 @@ fn causal_walk_stdio_walks_every_start_point_kind_that_carries_a_node_id() {
     // A bare stack_frame with no recorded file anchor cannot be walked. The
     // refusal names the path. It is not a shared-name search.
     let bare = server.call_tool(
-        "causal_walk",
+        "retrotrace",
         json!({"scope": "user", "start_points": [{"kind": "stack_frame", "frame": "src/auth.rs:10"}]}),
     );
     assert_eq!(bare["needs_report"]["missing"], json!(["file"]), "{bare}");
@@ -274,7 +274,7 @@ fn causal_walk_stdio_walks_every_start_point_kind_that_carries_a_node_id() {
     ];
     for start in starts {
         let out = server.call_tool(
-            "causal_walk",
+            "retrotrace",
             json!({"scope": "user", "start_points": [start.clone()]}),
         );
         assert!(out["needs_report"].is_null(), "{start}: {out}");

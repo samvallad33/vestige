@@ -306,14 +306,12 @@ pub(super) fn run_ingest(
             vestige_mcp::cognitive::CognitiveEngine::new(),
         ));
         let v = tokio::runtime::Runtime::new()?
-            .block_on(
-                vestige_mcp::tools::remember_unified::execute_with_authority(
-                    &storage,
-                    &cognitive,
-                    Some(args),
-                    true,
-                ),
-            )
+            .block_on(vestige_mcp::tools::fossilize::execute_with_authority(
+                &storage,
+                &cognitive,
+                Some(args),
+                true,
+            ))
             .map_err(|err| anyhow::anyhow!(err))?;
 
         if !is_strata(&storage)

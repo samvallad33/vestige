@@ -24,7 +24,7 @@ pub fn predict(storage: &Storage, context: Option<&Value>) -> Result<Value, Stri
         .filter(|f| !f.is_empty());
     let mut predictions: Vec<(f64, String, Value)> = Vec::new();
     if let Some(file) = file {
-        for record in store.nodes().into_iter().filter(retrievable) {
+        for record in store.node_map().values().filter(|r| retrievable(r)) {
             if let Some(anchor) = store
                 .anchors_for(&record.id)
                 .into_iter()

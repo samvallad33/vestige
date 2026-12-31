@@ -1,6 +1,6 @@
 # Benchmarks
 
-> **The retrieval numbers on this page (MemConflict and Silent Rotation) were measured on the v3 engine or earlier, not on Vestige 4.x.** The MemConflict run used Vestige 2.4.1 and the Silent Rotation run used v3.1. Both used hybrid-search recall (keywords plus embeddings). A default 4.x build has neither: `recall` takes an exact handle, and a free-text `query` or `mode="contradictions"` returns `similarity_disabled`. The harnesses, including the LongMemEval sanity check, send exactly those calls, so run against a 4.x server they record retrieval errors, not scores. There is no 4.x benchmark on this page. For how 4.x behaves, see the [README](../README.md) and the [changelog](../CHANGELOG.md).
+> **The retrieval numbers on this page (MemConflict and Silent Rotation) were measured on the v3 engine or earlier, not on Vestige 4.x.** The MemConflict run used Vestige 2.4.1 and the Silent Rotation run used v3.1. Both used hybrid-search recall (keywords plus embeddings). A default 4.x build has neither: `exhume` takes an exact handle, and a free-text `query` or `mode="contradictions"` returns `similarity_disabled`. The harnesses, including the LongMemEval sanity check, send exactly those calls, so run against a 4.x server they record retrieval errors, not scores. There is no 4.x benchmark on this page. For how 4.x behaves, see the [README](../README.md) and the [changelog](../CHANGELOG.md).
 
 This page documents the retrieval benchmarks Vestige ran on v3, what they do and
 do not measure, how to reproduce them from a clean v3 checkout, and where they are weak.
@@ -53,7 +53,7 @@ three conflict types:
 | Conditional | Contextual applicability | Recover the right condition-value binding. |
 
 On v3 this was the benchmark where Vestige *should* have been strongest, because it
-shipped contradiction inspection as a first-class tool (`recall(mode="contradictions")`)
+shipped contradiction inspection as a first-class tool (`exhume(mode="contradictions")`)
 rather than as a post-hoc heuristic. That tool mode is withheld in 4.x.
 
 ### Published numbers, and one correction
@@ -111,7 +111,7 @@ Four arms answer every question. **All four run every time. None is optional.**
 | `nomem` | No retrieval; reader gets an empty string. | The true floor. Anything scoring above ~0 here is measuring the judge, not memory. |
 | `random` | K memories drawn uniformly at random (fixed seed) from the same corpus. | **Blob-inflation control.** The judge gives partial credit for token overlap, so *any* K memories score above zero by chance. An arm that cannot beat `random` is reporting corpus statistics. |
 | `bm25` | Okapi BM25 (k1=1.5, b=0.75) over the identical corpus. | **The earned-complexity bar.** |
-| `vestige` | `recall(...)` against a live `vestige-mcp` server. | The system under test. |
+| `vestige` | `exhume(...)` against a live `vestige-mcp` server. | The system under test. |
 
 The BM25 and no-memory controls are non-negotiable because
 [MemDelta](https://arxiv.org/abs/2606.29914) (arXiv:2606.29914) showed that
@@ -129,7 +129,7 @@ has not earned its complexity. The harness prints that verdict explicitly.
 - `CRS-lex` — static conflicts: upstream's exact keyword rule
   (`inconsisten|conflict|contradict|cannot confirm|uncertain|mismatch`),
   applied identically to every arm. Apples to apples.
-- `CRS-struct` — **Vestige only.** Did `recall(mode="contradictions")` return
+- `CRS-struct` — **Vestige only.** Did `exhume(mode="contradictions")` return
   at least one contradiction pair? Scored *structurally* from
   `contradictionsFound`, never by keyword-matching the response, so the metric
   cannot be satisfied by the server merely emitting the word "contradiction".
@@ -183,7 +183,7 @@ Read this section before quoting any number from this harness.
 ### Reproducing
 
 These steps reproduce the v3 measurement. They need a v3 build of `vestige-mcp` (the
-harness's `recall` calls are free-text), so check out a v3 tag first. They do not run
+harness's `exhume` calls are free-text), so check out a v3 tag first. They do not run
 against a 4.x server.
 
 Requires: Rust toolchain, Python 3.9+ (**standard library only — no pip
@@ -291,7 +291,7 @@ WARNING past 1.25x; at 1.16x it did not fire, but the effect is not zero.
 **CRS-struct = 0.0000. CRS-lex = 0.0000 for every arm.**
 
 On the benchmark built to test contradiction handling, on the capability Vestige
-ships as a first-class tool, `recall(mode="contradictions")` returned **zero**
+ships as a first-class tool, `exhume(mode="contradictions")` returned **zero**
 contradiction pairs for all 7 static-conflict questions.
 
 This is not a harness artifact. We checked:
@@ -313,7 +313,7 @@ currently at 0.0000 against that ceiling on this subset.
 Two engine-side issues surfaced while establishing this, neither of which we
 changed (out of scope for this harness work):
 
-1. **`recall(mode="contradictions")` accepts no `scope` parameter.** It calls
+1. **`exhume(mode="contradictions")` accepts no `scope` parameter.** It calls
    `hybrid_search` / `get_all_nodes` without namespace filtering, so it reads
    across every project scope in the database. In this harness that means the
    probe was not isolated per simulated user. It is also a correctness concern

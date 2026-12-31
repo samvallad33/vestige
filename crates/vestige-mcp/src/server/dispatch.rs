@@ -36,7 +36,7 @@ impl McpServer {
                 .and_then(Value::as_str);
             let is_mut = matches!(
                 request.name.as_str(),
-                "remember"
+                "fossilize"
                     | "curate"
                     | "smart_ingest"
                     | "ingest"
@@ -104,18 +104,18 @@ impl McpServer {
                 tools::session_unified::execute(&self.storage, &self.cognitive, request.arguments).await
             }
             "session" => Err(
-                "tool 'session' is retired: use 'remember', 'recall', or 'causal_walk' instead.".to_string(),
+                "tool 'session' is retired: use 'fossilize', 'exhume', or 'retrotrace' instead.".to_string(),
             ),
-            "remember" if self.is_commit_receipt() => {
-                tools::remember_unified::execute_commit_receipt(
+            "fossilize" if self.is_commit_receipt() => {
+                tools::fossilize::execute_commit_receipt(
                     &self.storage,
                     &self.cognitive,
                     request.arguments,
                 )
                 .await
             }
-            "remember" => {
-                tools::remember_unified::execute_with_authority(
+            "fossilize" => {
+                tools::fossilize::execute_with_authority(
                     &self.storage,
                     &self.cognitive,
                     request.arguments,
@@ -126,13 +126,13 @@ impl McpServer {
             "curate" if self.is_control_plane() => {
                 tools::curate_unified::execute(&self.storage, &self.cognitive, request.arguments).await
             }
-            "curate" => Err("tool 'curate' is retired: use 'remember' with supersedes=[...] or closes=[...] instead.".to_string()),
-            "recall" => {
-                tools::recall::execute(&self.storage, &self.cognitive, &self.output_config, request.arguments).await
+            "curate" => Err("tool 'curate' is retired: use 'fossilize' with supersedes=[...] or closes=[...] instead.".to_string()),
+            "exhume" => {
+                tools::exhume::execute(&self.storage, &self.cognitive, &self.output_config, request.arguments).await
             }
             "receipt" => tools::receipt::execute(&self.storage, request.arguments).await,
             "search" => Err(
-                "tool 'search' is removed: vector search is not part of Vestige; use 'recall' with an exact handle (a full memory id or an exact tag)".to_string(),
+                "tool 'search' is removed: vector search is not part of Vestige; use 'exhume' with an exact handle (a full memory id or an exact tag)".to_string(),
             ),
             "memory" => tools::memory_unified::execute(&self.storage, &self.cognitive, request.arguments).await,
             "project" => tools::project::execute(&self.storage, request.arguments).await,
@@ -143,8 +143,8 @@ impl McpServer {
             "smart_ingest" => tools::smart_ingest::execute(&self.storage, &self.cognitive, request.arguments).await,
             #[cfg(feature = "connectors")]
             "source_sync" => tools::source_sync::execute(&self.storage, request.arguments).await,
-            "causal_walk" => {
-                tools::causal_walk::execute_with_authority(&self.storage, request.arguments, self.is_control_plane()).await
+            "retrotrace" => {
+                tools::retrotrace::execute_with_authority(&self.storage, request.arguments, self.is_control_plane()).await
             }
             "gather" => tools::gather::execute(&self.storage, Some(&self.cognitive), request.arguments).await,
             "backfill" => tools::backfill::execute(&self.storage, request.arguments).await,
@@ -153,7 +153,7 @@ impl McpServer {
             "precedent" if self.is_control_plane() => {
                 tools::precedent::execute(&self.storage, request.arguments).await
             }
-            "precedent" => Err("tool 'precedent' is retired: use 'recall' (op-receipt-<digest>) or 'causal_walk' instead.".to_string()),
+            "precedent" => Err("tool 'precedent' is retired: use 'exhume' (op-receipt-<digest>) or 'retrotrace' instead.".to_string()),
             "ingest" => {
                 warn!("Tool 'ingest' is deprecated in v1.7. Use 'smart_ingest' instead.");
                 tools::smart_ingest::execute(&self.storage, &self.cognitive, request.arguments).await

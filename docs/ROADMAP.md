@@ -7,7 +7,7 @@
 
 Last updated: September 4, 2026
 
-Vestige already has the core primitives for durable local memory: `recall`
+Vestige already has the core primitives for durable local memory: `exhume`
 (lookup, reason and contradictions modes), `session_start`, `smart_ingest`,
 `memory`, `intention`, `codebase`, suppression, portable storage, and the
 dashboard. The next

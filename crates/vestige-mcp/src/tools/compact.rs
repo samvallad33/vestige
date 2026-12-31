@@ -435,9 +435,9 @@ pub fn unfold_arguments(tool: &str, args: &mut Value) {
 pub fn full_schema(name: &str) -> Option<Value> {
     Some(match name {
         "session" => super::session_unified::schema(),
-        "remember" => super::remember_unified::schema(),
+        "fossilize" => super::fossilize::schema(),
         "curate" => super::curate_unified::schema(),
-        "recall" => super::recall::schema(),
+        "exhume" => super::exhume::schema(),
         "receipt" => super::receipt::schema(),
         "memory" => super::memory_unified::schema(),
         "codebase" => super::codebase_unified::schema(),
@@ -453,7 +453,7 @@ pub fn full_schema(name: &str) -> Option<Value> {
         "session_start" => super::session_context::schema(),
         "suppress" => super::suppress::schema(),
         "backfill" => super::backfill::schema(),
-        "causal_walk" => super::causal_walk::schema(),
+        "retrotrace" => super::retrotrace::schema(),
         "selftest" => super::selftest::schema(),
         "forgotten_lesson" => super::forgotten_lesson::schema(),
         "precedent" => super::precedent::schema(),

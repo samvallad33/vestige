@@ -100,8 +100,9 @@ fn receipt_matching(dir: &Path, source_blake3: &str) -> Option<records::Migratio
         let header = strata::SegmentHeader::deserialize_reader(&mut cursor).ok()?; // SILENT-OK: None fails closed with DestinationNotEmpty
         let mut expected_prev_frame = strata::header_hash(&header);
         while !cursor.is_empty() {
-            if cursor.len() == strata::TRAILER_WIRE_SIZE
-                && cursor.starts_with(&strata::TRAILER_MAGIC)
+            if (cursor.len() == strata::TRAILER_WIRE_SIZE
+                && cursor.starts_with(&strata::TRAILER_MAGIC))
+                || cursor.len() == strata::TRAILER_WIRE_SIZE - strata::TRAILER_MAGIC.len()
             {
                 break;
             }

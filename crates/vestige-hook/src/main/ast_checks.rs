@@ -288,9 +288,9 @@ pub(super) fn is_vestige_known_tool(tool: &str) -> bool {
         ) && matches!(
             leaf,
             "session"
-                | "remember"
-                | "recall"
-                | "causal_walk"
+                | "fossilize"
+                | "exhume"
+                | "retrotrace"
                 | "curate"
                 | "precedent"
                 | "memory"
@@ -300,7 +300,7 @@ pub(super) fn is_vestige_known_tool(tool: &str) -> bool {
     }
     matches!(
         trimmed.as_str(),
-        "session" | "remember" | "recall" | "causal_walk" | "curate" | "precedent" | "smart_ingest"
+        "session" | "fossilize" | "exhume" | "retrotrace" | "curate" | "precedent" | "smart_ingest"
     )
 }
 

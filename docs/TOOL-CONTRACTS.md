@@ -1,6 +1,6 @@
 # Tool contracts
 
-> **Archival 5.0.1 contract note.** Current Vestige `v7.2.1` exposes strictly 3 tools on default agent connections [`recall`, `causal_walk`, `remember`] and 6 tools on control-plane connections [`session`, `remember`, `recall`, `causal_walk`, `curate`, `precedent`]. Inspect the live running contract with `vestige-mcp` `tools/list` or `session` `view='tools'`. Below is the historical 5.0.1 reference.
+> **Archival 5.0.1 contract note.** Current Vestige `v7.2.1` exposes strictly 3 tools on default agent connections [`exhume`, `retrotrace`, `fossilize`] and 6 tools on control-plane connections [`session`, `fossilize`, `exhume`, `retrotrace`, `curate`, `precedent`]. Inspect the live running contract with `vestige-mcp` `tools/list` or `session` `view='tools'`. Below is the historical 5.0.1 reference.
 
 Vestige advertises nineteen MCP tools, sorted by name. Most are action multiplexers:
 `memory`, `codebase`, `maintain`, `dedup` and `backfill` take an `action`,
@@ -56,10 +56,10 @@ message:
 
 | Code | Meaning |
 |------|---------|
-| `similarity_disabled` | The call asked for lookalike text outside lexical recall: `recall` modes `reason` and `contradictions`, `session_start` `queries`, `ghostlink` `predict` with `current_topics`, `ghostlink` `map` with `query`. A free-text `recall` query is exact-token BM25, not this error |
-| `handle_required` | `recall` found no record under that handle |
-| `ambiguous` | A `recall` prefix matched more than one id. The response lists the `candidates`. Pass a longer prefix or the full id |
-| `needs_report` | `causal_walk` had no usable start point. It names the one missing piece and does not guess |
+| `similarity_disabled` | The call asked for lookalike text outside lexical recall: `exhume` modes `reason` and `contradictions`, `session_start` `queries`, `ghostlink` `predict` with `current_topics`, `ghostlink` `map` with `query`. A free-text `exhume` query is exact-token BM25, not this error |
+| `handle_required` | `exhume` found no record under that handle |
+| `ambiguous` | A `exhume` prefix matched more than one id. The response lists the `candidates`. Pass a longer prefix or the full id |
+| `needs_report` | `retrotrace` had no usable start point. It names the one missing piece and does not guess |
 | `unavailable_in_4_0` | The action is withheld on a Strata log. See [Withheld in 4.x](#withheld-in-4x) |
 | `pending_strata` | The action is not admitted on the Strata log yet |
 
@@ -69,7 +69,7 @@ and no list. A zero from a tool that did run means it looked and found none. An 
 walk, dream or proposal says why in `emptyBecause` or `reason`.
 
 **Annotations.** MCP annotations describe the whole tool. `ghostlink` is not read-only
-because `weave`, `harden` and `heal` write. `causal_walk` is not marked read-only either,
+because `weave`, `harden` and `heal` write. `retrotrace` is not marked read-only either,
 though a Strata walk writes nothing. The read-only tools are `forgotten_lesson`,
 `memory_status`, `precedent`, `selftest` and `session_start`. `gather` is the one
 open-world tool, because it reads GitHub through the `gh` CLI. `ghostlink` `heal` also
@@ -79,7 +79,7 @@ runs `gh` or a local test suite, but `ghostlink` is not marked open-world.
 
 ## The tools
 
-### `recall`
+### `exhume`
 
 Find records by exact handle: `handle` is a record id, a unique id prefix (8+ characters)
 or an exact tag. Lookup order is exact id, then unique prefix, then exact tag.
@@ -164,7 +164,7 @@ text: `fact`, `concept`, `event`, `person`, `place`, `note`, `pattern`, `decisio
   batch `items` carry their own. Every link is checked before anything is written: the
   kind, that the target is a live record, that it is in the same scope, and that no link
   repeats. One refused link refuses the whole save. `corrects` is not declarable because
-  it can retire a record. These edges are what `causal_walk` follows and what GhostLink's
+  it can retire a record. These edges are what `retrotrace` follows and what GhostLink's
   bridge lens walks.
 - **Batches are content-ordered.** A batch of `items` processes them in canonical-hash
   order, so the same batch produces the same ids whatever order the items arrive in.
@@ -282,12 +282,12 @@ and the Operator stops of the same sessions. It returns the claims, a summary co
 signer's `did:key`, the paths written and the bundle's SHA-256. See
 [Proof-carrying pull requests](PROOF-CARRYING-PRS.md).
 
-### `causal_walk`
+### `retrotrace`
 
 Walk a failure backward from explicit start points.
 
 ```json
-{"name":"causal_walk","arguments":{"start_points":[{"kind":"logged_write","node_id":"mem-0000000000000005"}]}}
+{"name":"retrotrace","arguments":{"start_points":[{"kind":"logged_write","node_id":"mem-0000000000000005"}]}}
 ```
 
 - **Start points.** `kind` is `failing_test`, `stack_frame`, `ci_run`, `logged_write` or
@@ -387,7 +387,7 @@ share an exact typed identity with it. Actions: `run` (default), `receipts`, `un
   scope is refused.
 
 A change is a statement of relevance, not of cause. Reads never change a score; tag
-`recall` and the `session_start` `memory_hook` packet rank by the receipts.
+`exhume` and the `session_start` `memory_hook` packet rank by the receipts.
 
 CLI: `vestige backfill <trigger-id>` with `--manual`, `--dry-run`, `--lookback-days`,
 `--scope` and `--json`; `vestige backfill receipts`; `vestige backfill undo <receipt-id>`.
@@ -425,7 +425,7 @@ Never-composed pairs, each with its proof from recorded structure only. `mode` i
 - **`weave` `evidence` (4.1.1).** Up to 8 findings from outside, each with `url` (http or
   https), `sha256` of the fetched content, `retrievedAt` (RFC 3339) and an optional `note`.
   They are recorded on the composition record and tagged `evidence:<sha256>`, so
-  `recall` finds the record by the hash alone. Optional `spanSha256`, `spanStart`, and
+  `exhume` finds the record by the hash alone. Optional `spanSha256`, `spanStart`, and
   `spanEnd` name the byte range inside that page; the span hash is tagged `span:<sha256>`.
   Every entry is checked before anything is written. Vestige never fetches the URL.
   `hypothesis_id` closes a sealed hypothesis for this exact pair, once, and records an
@@ -503,7 +503,7 @@ A GitHub issue hunt recorded as receipts in one scope, then the walk (5.0.0). Fi
      hub tags skipped, at most 100 edges per record in one write. Commits are not joined
      to each other here.
 - **Then it reads.** `ghostlink` `propose` with the bridge lens over the scope, and
-  `causal_walk` from the issue record as a `logged_write` start point in the scope. Causes
+  `retrotrace` from the issue record as a `logged_write` start point in the scope. Causes
   are hypotheses.
 - **Returns** `issue`, `scope`, `recorded` (`failureId`, `failureScope`, `linkedPrIds`,
   `commentIds`, `commitPages`, `commitsCreated`, `commitsCovered`, `bridgeEdges`,
@@ -549,7 +549,7 @@ Code knowledge anchored to files and symbols. Actions: `remember_pattern`,
   has the handles `git-commit`, `codebase:<name>` and `commit:<sha>`, provenance
   `(git, <codebase>, <sha>)`, `valid_from` set to the commit's author time (clamped to
   now), and anchors on every touched symbol and file that exists in the checkout. Find one
-  with `recall` `handle: "commit:<sha>"`, and re-check them all with `verify`.
+  with `exhume` `handle: "commit:<sha>"`, and re-check them all with `verify`.
   - It previews unless `dryRun=false`, because the log is append-only.
   - `repoPath` must be the top of a working tree. A subdirectory, a bare repository and a
     `.git` directory are refused with the directory to pass.
@@ -762,7 +762,7 @@ cannot honor.
 
 ## v3 contracts (not used by the 4.x default build)
 
-Earlier versions of this page described the v3 engine: `recall` modes `reason` and
+Earlier versions of this page described the v3 engine: `exhume` modes `reason` and
 `contradictions`, the v3 `backfill` that joined records by words they shared,
 embedding-backed duplicate scan and merge planning, suppression reversal windows and
 cascades, `maintain consolidate` phases, portable restore, the v3 context packets and

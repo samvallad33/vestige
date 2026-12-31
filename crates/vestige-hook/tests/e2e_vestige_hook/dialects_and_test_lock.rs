@@ -296,7 +296,7 @@ fn e2e_referee_test_lock_test_integrity_no_exemption_and_posttool_completed_tool
     vestige_hook::rules::upsert_memory_rules(
         &data_dir,
         "mem-order-1",
-        "RULE: require-tool causal_walk before edit, write",
+        "RULE: require-tool retrotrace before edit, write",
         "rule",
         &owner_tags,
         "user",
@@ -348,7 +348,7 @@ fn e2e_referee_test_lock_test_integrity_no_exemption_and_posttool_completed_tool
                 "name": "call_mcp_tool",
                 "args": {
                     "ServerName": "vestige_vestige",
-                    "ToolName": "causal_walk",
+                    "ToolName": "retrotrace",
                     "Arguments": { "action": "fence", "targets": ["src/lib.rs"] }
                 }
             }

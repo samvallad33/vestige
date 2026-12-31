@@ -22,7 +22,7 @@
     "Runs 100% locally in Rust on CPU at $0.00 API cost without vector databases or cloud keys",
     "Blocks 102 destructive shell, git, cloud, supply-chain, and secret-leak patterns in under 10 ms before execution",
     "Appends every decision, commit, and safety stop to a tamper-evident BLAKE3 ledger called Strata",
-    "Traces regressions backward to exact commits via causal_walk and signs offline Ed25519 in-toto DSSE Proof-Carrying PRs",
+    "Traces regressions backward to exact commits via retrotrace and signs offline Ed25519 in-toto DSSE Proof-Carrying PRs",
     "Verified CPU benchmarks: 97.6% InMind, 97.66% LongMemEval-S Any@5, 93.95% LoCoMo-10 Sess@5, 80.56% BEAM 100K Any@5, 0.0% ASR AgentDojo"
   ],
   "tools": [
@@ -31,15 +31,15 @@
       "description": "Boots session invariants, active intentions, and live Reflex guard state"
     },
     {
-      "name": "remember",
+      "name": "fossilize",
       "description": "Saves code-anchored architectural decisions, rules, and verified fixes into Strata"
     },
     {
-      "name": "recall",
+      "name": "exhume",
       "description": "Retrieves records deterministically by exact handle or exact-token BM25"
     },
     {
-      "name": "causal_walk",
+      "name": "retrotrace",
       "description": "Traces failures backward to root-cause commits and enforces Chesterton Fence before edits"
     },
     {

@@ -123,7 +123,7 @@ pub(super) fn query_daemon_tag_nodes_sync(
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {}
             },
-            "name": "recall",
+            "name": "exhume",
             "arguments": { "query": tag, "limit": 16 }
         }
     });

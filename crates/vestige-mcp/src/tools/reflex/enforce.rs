@@ -105,8 +105,8 @@ use success::{
     response_has_mcp_error, resume_lines, subagent_lines,
 };
 use tool_kinds::{
-    is_async_subagent_launch, is_external_research_tool, is_grounded_idk_report,
-    is_non_code_ui_tool, is_recall_or_walk, is_shell_command_mutating_write,
+    is_async_subagent_launch, is_exhume_or_retrotrace, is_external_research_tool,
+    is_grounded_idk_report, is_non_code_ui_tool, is_shell_command_mutating_write,
     is_subagent_spawn_tool, prompt_requires_causal_walk, record_fenced_files,
     resolve_owner_subagent_limit, summarize_research_tool_call,
 };
@@ -240,8 +240,8 @@ mod tests {
 
         // causal_walk, recall, and pure UI tools remain allowed before the walk completes.
         for allowed_tool in [
-            "mcp__vestige__causal_walk",
-            "mcp__vestige__recall",
+            "mcp__vestige__retrotrace",
+            "mcp__vestige__exhume",
             "update_focus",
         ] {
             let inp = mk_input("PreToolUse", sess, allowed_tool, &cwd);
@@ -255,7 +255,7 @@ mod tests {
         }
 
         // Failed causal_walk must NOT unlock.
-        let mut failed_cw = mk_input("PostToolUse", sess, "mcp__vestige__causal_walk", &cwd);
+        let mut failed_cw = mk_input("PostToolUse", sess, "mcp__vestige__retrotrace", &cwd);
         failed_cw.tool_response = json!({"isError": true});
         let _ = observe(&mut g, &failed_cw, &storage, &ExternalProbes::default());
         let mut read_still_blocked = mk_input("PreToolUse", sess, "Read", &cwd);
@@ -266,7 +266,7 @@ mod tests {
         assert_eq!(d_err.permission_decision.as_deref(), Some("deny"));
 
         // Successful causal_walk immediately unlocks Read, Grep, Bash, and Edit.
-        let mut ok_cw = mk_input("PostToolUse", sess, "mcp__vestige__causal_walk", &cwd);
+        let mut ok_cw = mk_input("PostToolUse", sess, "mcp__vestige__retrotrace", &cwd);
         ok_cw.tool_response = json!({"nodes": []});
         let _ = observe(&mut g, &ok_cw, &storage, &ExternalProbes::default());
         for (tool, file, cmd, tool_input) in [
@@ -331,7 +331,7 @@ mod tests {
         p1.prompt = "what broke in the webhook queue?".to_string();
         let _ = observe(&mut g, &p1, &storage, &ExternalProbes::default());
 
-        let mut cw_empty = mk_input("PostToolUse", sess, "mcp__vestige__causal_walk", &cwd);
+        let mut cw_empty = mk_input("PostToolUse", sess, "mcp__vestige__retrotrace", &cwd);
         cw_empty.tool_response = json!({
             "structuredContent": { "status": "no_causes", "causes": [] }
         });
@@ -373,7 +373,7 @@ mod tests {
         p_res.prompt = "why did cargo test keep failing?".to_string();
         let _ = observe(&mut g, &p_res, &storage, &ExternalProbes::default());
 
-        let mut cw_e2 = mk_input("PostToolUse", sess_res, "mcp__vestige__causal_walk", &cwd);
+        let mut cw_e2 = mk_input("PostToolUse", sess_res, "mcp__vestige__retrotrace", &cwd);
         cw_e2.tool_response = json!({"status": "no_causes", "causes": []});
         let _ = observe(&mut g, &cw_e2, &storage, &ExternalProbes::default());
 
@@ -427,7 +427,7 @@ mod tests {
             stop_dec.block_reason
         );
 
-        let mut rem_post = mk_input("PostToolUse", sess_res, "mcp__vestige__remember", &cwd);
+        let mut rem_post = mk_input("PostToolUse", sess_res, "mcp__vestige__fossilize", &cwd);
         rem_post.tool_input = json!({
             "action": "save",
             "node_type": "fact",
@@ -543,7 +543,7 @@ mod tests {
         let mut fence_post = mk_input(
             "PostToolUse",
             sess,
-            "mcp__vestige__causal_walk",
+            "mcp__vestige__retrotrace",
             &outside_cwd,
         );
         fence_post.tool_input = json!({
@@ -575,7 +575,7 @@ mod tests {
         pre_tool_decision(&mut g, &edit_pre, &storage, &mut d);
         assert!(
             d.permission_decision.is_none(),
-            "Edit after causal_walk(fence, repoPath=...) must recognize fenced file: {:?}",
+            "Edit after retrotrace(fence, repoPath=...) must recognize fenced file: {:?}",
             d.permission_reason
         );
     }

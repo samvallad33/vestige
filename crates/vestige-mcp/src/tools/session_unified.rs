@@ -284,7 +284,7 @@ pub async fn execute(
                 {
                     obj.insert("scope".to_string(), json!(sc));
                 }
-                let val = tools::recall::execute(
+                let val = tools::exhume::execute(
                     storage,
                     cognitive,
                     &OutputConfig::default(),
@@ -304,7 +304,7 @@ pub async fn execute(
                 {
                     obj.insert("scope".to_string(), json!(sc));
                 }
-                let val = tools::recall::execute(
+                let val = tools::exhume::execute(
                     storage,
                     cognitive,
                     &OutputConfig::default(),

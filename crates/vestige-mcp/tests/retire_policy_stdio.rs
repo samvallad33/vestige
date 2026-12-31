@@ -155,7 +155,7 @@ impl McpSession {
 
 fn ingest(mcp: &mut McpSession, label: &str) -> String {
     let created = mcp.tool(
-        "remember",
+        "fossilize",
         serde_json::json!({
             "content": format!("Retire policy stdio record {label}"),
             "node_type": "fact",
@@ -214,7 +214,7 @@ fn stdio_allows_one_retire_and_holds_another_then_strata_verify() {
         let edit_source = ingest(&mut mcp, "STDIO_EDIT_SOURCE");
 
         let superseded = mcp.tool(
-            "remember",
+            "fossilize",
             serde_json::json!({
                 "content": "Retire policy stdio record STDIO_EDIT_SUCCESSOR",
                 "node_type": "fact",
@@ -238,7 +238,7 @@ fn stdio_allows_one_retire_and_holds_another_then_strata_verify() {
             "{superseded}"
         );
 
-        let retired = mcp.tool("recall", serde_json::json!({ "handle": edit_source }));
+        let retired = mcp.tool("exhume", serde_json::json!({ "handle": edit_source }));
         assert!(
             retired.get("nodes").is_none()
                 || retired["nodes"]
@@ -246,7 +246,7 @@ fn stdio_allows_one_retire_and_holds_another_then_strata_verify() {
                     .is_some_and(|nodes| nodes.is_empty()),
             "superseded node returned by live recall: {retired}"
         );
-        let live = mcp.tool("recall", serde_json::json!({ "handle": edit_successor }));
+        let live = mcp.tool("exhume", serde_json::json!({ "handle": edit_successor }));
         assert!(
             live["nodes"][0]["content"]
                 .as_str()
@@ -433,7 +433,7 @@ fn stdio_erasure_is_withheld_and_writes_nothing() {
             .filter_map(|tool| tool["name"].as_str())
             .collect();
         names.sort_unstable();
-        assert_eq!(names, vec!["causal_walk", "recall", "remember"]);
+        assert_eq!(names, vec!["exhume", "fossilize", "retrotrace"]);
 
         for (name, args) in [
             (
@@ -483,7 +483,7 @@ fn stdio_erasure_is_withheld_and_writes_nothing() {
     {
         let mut mcp = spawn(env!("CARGO_BIN_EXE_vestige-mcp"), &dir);
         handshake(&mut mcp);
-        let got = mcp.tool("recall", serde_json::json!({ "handle": node_id }));
+        let got = mcp.tool("exhume", serde_json::json!({ "handle": node_id }));
         assert!(got.to_string().contains(marker), "{got}");
         mcp.close();
     }

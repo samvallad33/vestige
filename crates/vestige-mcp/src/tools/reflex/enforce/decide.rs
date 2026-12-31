@@ -49,7 +49,16 @@ pub(in crate::tools::reflex) fn decide(
         _ => {}
     }
     if matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
-        let blocks = g.session(&inp.session).ledger.stop_blocks;
+        let s = g.session(&inp.session);
+        let blocks = if inp.agent.is_empty() {
+            s.ledger.stop_blocks
+        } else {
+            s.ledger
+                .agent_stop_blocks
+                .get(&inp.agent)
+                .copied()
+                .unwrap_or(0)
+        };
         let mut enforce = json!({
             "decision": if d.block_reason.is_some() { "block" } else { "allow" },
             "stopBlocks": blocks,

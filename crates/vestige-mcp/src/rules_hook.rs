@@ -487,9 +487,9 @@ pub fn render_context_with_data_dir(
     let mut text = format!(
         "Vestige rules for this session (source: {source}). These are the decision and \
          correction memories recorded under the exact tags [{}], newest first. They were \
-         resolved by exact tag through recall(handle=...), not by search or similarity. \
-         Each line starts with its memory id; recall(handle='<id>') returns the full memory \
-         and recall(handle='op-receipt-<id>') or causal_walk(from_handle='<id>') its receipt on the hash-chained log.{compact_note}",
+         resolved by exact tag through exhume(handle=...), not by search or similarity. \
+         Each line starts with its memory id; exhume(handle='<id>') returns the full memory \
+         and exhume(handle='op-receipt-<id>') or retrotrace(from_handle='<id>') its receipt on the hash-chained log.{compact_note}",
         tags.join(", "),
     );
     let max_bytes = limits.max_bytes.min(9_000);
@@ -519,7 +519,7 @@ pub fn render_context_with_data_dir(
             &mut text,
             format_args!(
                 "\n{} more under these tags left out (limit {} entries, {} bytes; omitted: [{}]); \
-                 recall(handle='<tag>') lists every one.",
+                 exhume(handle='<tag>') lists every one.",
                 total.saturating_sub(shown),
                 limits.max_items,
                 max_bytes,

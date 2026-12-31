@@ -11,8 +11,8 @@ examine_globs = [
   "crates/vestige-mcp/src/seed_provider/**/*.rs",
   "crates/vestige-mcp/src/tools/reflex/enforce.rs",
   "crates/vestige-mcp/src/tools/reflex/enforce/**/*.rs",
-  "crates/vestige-mcp/src/tools/remember_unified.rs",
-  "crates/vestige-mcp/src/tools/remember_unified/**/*.rs",
+  "crates/vestige-mcp/src/tools/fossilize.rs",
+  "crates/vestige-mcp/src/tools/fossilize/**/*.rs",
 ]
 exclude_re = [
   "in main$",

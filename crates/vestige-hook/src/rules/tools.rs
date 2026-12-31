@@ -12,7 +12,7 @@ pub(super) fn is_vestige_control_tool(tool_name: &str) -> bool {
         .unwrap_or(&trimmed);
     matches!(
         tail,
-        "session" | "remember" | "recall" | "causal_walk" | "curate" | "precedent"
+        "session" | "fossilize" | "exhume" | "retrotrace" | "curate" | "precedent"
     )
 }
 
@@ -114,7 +114,7 @@ pub fn unknown_tool_paths(input: &serde_json::Value) -> Vec<String> {
 
 /// Script text an unknown tool would run (`script`, or `chars` typed into a shell).
 pub fn unknown_tool_script(input: &serde_json::Value) -> Option<&str> {
-    ["script", "chars"]
+    ["script", "chars", "command"]
         .iter()
         .find_map(|k| input.get(*k).and_then(serde_json::Value::as_str))
         .filter(|s| !s.trim().is_empty())
@@ -229,12 +229,12 @@ pub(super) fn canonical_tool_family(raw: &str) -> &'static str {
         | "apply_diff" => "edit",
         "write" | "write_file" | "writefile" | "write_to_file" | "create" | "create_file"
         | "notebookedit" | "notebook_edit" => "write",
-        "causal_walk" | "prove" => "causal_walk",
+        "retrotrace" | "prove" => "retrotrace",
         "session" | "session_start" => "session",
-        "recall" | "smart_recall" => "recall",
+        "exhume" | "smart_recall" => "exhume",
         "curate" => "curate",
         "precedent" => "precedent",
-        "remember" => "remember",
+        "fossilize" => "fossilize",
         _ => "",
     }
 }

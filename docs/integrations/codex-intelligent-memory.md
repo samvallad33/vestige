@@ -25,7 +25,7 @@ include_status, unless the installed SessionStart hook already supplied a native
 memory packet for this turn. For a stored fact, use an exact memory id or tag
 already returned by Vestige. Never invent a handle from the question's wording.
 If the needed handle is unknown, inspect `memory_status` with view `stats` for
-recorded tags or view `timeline` for memory ids, then call `recall` with a returned
+recorded tags or view `timeline` for memory ids, then call `exhume` with a returned
 handle. Inspect and use the returned evidence before answering. A free-text query
 returns similarity_disabled. Save decisions, corrections and verified facts with
 `smart_ingest`, tagged with the project and one narrow topic.
@@ -36,9 +36,9 @@ returns similarity_disabled. Save decisions, corrections and verified facts with
 Use the smallest call that can change the answer:
 
 - `session_start`: start of a topic or project switch.
-- `recall` with `handle`: the history of one topic by exact tag, or one record by id.
+- `exhume` with `handle`: the history of one topic by exact tag, or one record by id.
 - `memory` with `action="get_batch"`: expand specific load-bearing records by id.
-- `causal_walk` and `forgotten_lesson`: after a failure. Save the failure as an `event` record first and walk from its id.
+- `retrotrace` and `forgotten_lesson`: after a failure. Save the failure as an `event` record first and walk from its id.
 - `smart_ingest`: save durable corrections, decisions and new preferences.
 
 ## 4. Compose, do not summarize

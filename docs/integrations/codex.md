@@ -39,7 +39,7 @@ Start Codex and ask:
 
 > "What MCP tools do you have access to?"
 
-You should see Vestige's 6 tools listed: `session`, `remember`, `recall`, `causal_walk`, `curate`, and `precedent`.
+You should see Vestige's 6 tools listed: `session`, `fossilize`, `exhume`, `retrotrace`, `curate`, and `precedent`.
 
 ---
 
@@ -112,11 +112,11 @@ Never rely on raw context-window guessing, grep/rg fishing, or unrecorded state 
 Whenever a test fails, a build breaks, a runtime error appears, or an unexpected regression occurs:
 - STOP GUESSING: Do NOT immediately edit code or run blind grep searches based on stack-trace text.
 - Step 1 — Trace the Root Cause: Immediately call causal_walk pointed at the symptom or failing test (from_handle or start_points) to walk backward across recorded Strata edges (symptom -> failing test -> tool call -> git commit -> memory write) and surface forgotten lessons.
-- Step 2 — Prove the Cause: When a suspect commit or historical mutation is identified, invoke causal_walk(action="prove") to run a deterministic bisect witness and verify the root cause before writing a fix.
+- Step 2 — Prove the Cause: When a suspect commit or historical mutation is identified, invoke retrotrace(action="prove") to run a deterministic bisect witness and verify the root cause before writing a fix.
 
 3. Gated Writes & Retroactive Salience (remember + curate)
 Whenever you make a non-trivial architectural decision, discover a root cause, or ship a verified fix:
-- Anchor Decisions to Code: Call remember(action="save", ...) to perform a gated write into Strata with explicit codebase anchoring and inline Retroactive Salience Backfill (RSB) linking the fix to the failure.
+- Anchor Decisions to Code: Call fossilize(action="save", ...) to perform a gated write into Strata with explicit codebase anchoring and inline Retroactive Salience Backfill (RSB) linking the fix to the failure.
 - Maintain the Descent (Zero Stale Noise): If a new change invalidates or replaces an older assumption, you MUST call curate to supersede, demote, or bridge the outdated memory node so future subagents never converge on stale beliefs.
 
 4. Security & Operator Compliance (precedent)

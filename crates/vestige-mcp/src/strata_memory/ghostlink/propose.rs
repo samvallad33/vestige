@@ -61,7 +61,7 @@ pub(super) fn unclosed_reflex_line(storage: &Storage) -> Option<String> {
         .max_by_key(|n| n.created_at_ms)?;
     let id = &open.id;
     Some(format!(
-        "GhostLink: hypothesis {id} is sealed and not closed. After the discriminator runs, weave the outcome with hypothesis_id=\"{id}\". recall(handle=\"{id}\")."
+        "GhostLink: hypothesis {id} is sealed and not closed. After the discriminator runs, weave the outcome with hypothesis_id=\"{id}\". exhume(handle=\"{id}\")."
     ))
 }
 
@@ -222,9 +222,10 @@ pub fn open(
         .as_ref()
         .map_or_else(|| json!([]), |s| Value::Array(path_json(s)));
     if let Some(existing) = store
-        .get_all_nodes_in_scope(&scope)
+        .live_node_ids_with_tag(&commit_tag)
         .into_iter()
-        .find(|n| n.is_live() && hypothesis_record(n) && n.tags.iter().any(|t| t == &commit_tag))
+        .filter_map(|id| store.node_map().get(&id))
+        .find(|n| n.is_live() && n.scope == scope && hypothesis_record(n))
     {
         return Ok(json!({
             "mode": "open",

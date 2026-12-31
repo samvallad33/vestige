@@ -236,7 +236,7 @@ pub fn format_stop_stderr(
         .take(16)
         .collect();
     format!(
-        "OPERATOR: STOPPED ({rule} {asi}): {} Receipt: {receipt_short}\nNext: do not retry it; call recall(handle=\"op-receipt-{receipt_short}\") to inspect the receipt before proposing an alternative.\nProof: recall(handle=\"op-receipt-{receipt_short}\") | Rule: recall(handle=\"op-rule-{rule}\") | ALLOW ONCE {action_digest}",
+        "OPERATOR: STOPPED ({rule} {asi}): {} Receipt: {receipt_short}\nNext: do not retry it; call exhume(handle=\"op-receipt-{receipt_short}\") to inspect the receipt before proposing an alternative.\nProof: exhume(handle=\"op-receipt-{receipt_short}\") | Rule: exhume(handle=\"op-rule-{rule}\") | ALLOW ONCE {action_digest}",
         verdict.reason
     )
 }

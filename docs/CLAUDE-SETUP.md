@@ -19,7 +19,7 @@ At the start of every conversation:
 1. Call `session_start` with `include_intentions: true` and `include_status: true`.
    In a repository, also pass `context: {codebase: "<repo>", repoPath: "<absolute path>"}`.
    Do not pass `queries`. Vestige ignores them and says so.
-2. Call `recall` with `handle: "<narrow topic tag>"` for the task at hand.
+2. Call `exhume` with `handle: "<narrow topic tag>"` for the task at hand.
 
 Save decisions, corrections and verified facts with `smart_ingest` as they happen.
 Always give each save a project tag and one narrow topic tag.
@@ -40,7 +40,7 @@ Vestige is the log of what we decided and what happened. Use it automatically.
 
 1. `session_start` with `include_intentions: true`, `include_status: true`, and
    in a repo `context: {codebase, repoPath}`. Never pass `queries`.
-2. `recall` with `handle: "<narrow topic tag>"`, for example `handle: "payments"`.
+2. `exhume` with `handle: "<narrow topic tag>"`, for example `handle: "payments"`.
    A tag recall returns every record under that tag, from every scope, with full
    content. Never recall a broad tag such as `decision` or `fact`.
 3. Deal with any triggered intentions that `session_start` lists. Ask me before
@@ -69,7 +69,7 @@ Save with `smart_ingest`. Give `content`, `node_type`, `tags` and `source`.
   exactly the same every time. Tags are case-sensitive. No date tags.
 - Recall the topic tag before you save, so the same fact is not stored twice.
 - To declare a cause, pass `links` to existing records in the same scope:
-  `derived_from`, `evidence_of` or `closes`. Those edges are what `causal_walk`
+  `derived_from`, `evidence_of` or `closes`. Those edges are what `retrotrace`
   follows.
 - Never save secrets, raw logs, speculation or progress notes.
 
@@ -89,7 +89,7 @@ For a code convention or design decision, use `codebase` instead, and always pas
 | A goal, deadline or "remind me" | `intention` with `action: "set"` |
 | "That was valuable" | `memory` with `action: "promote"` and the record's id |
 | "That's wrong" | `memory` with `action: "demote"`, then `memory` with `action: "edit"` to admit the corrected version. The id changes |
-| A test, CI run or bug fails | Save the failure as an `event`, then `causal_walk` from that record, then `forgotten_lesson` |
+| A test, CI run or bug fails | Save the failure as an `event`, then `retrotrace` from that record, then `forgotten_lesson` |
 
 ---
 
@@ -110,7 +110,7 @@ If you want Claude to keep standing preferences, such as your style or the libra
 
 ```markdown
 ### Preferences (every session start)
-1. `recall` with `handle: "preferences"`.
+1. `exhume` with `handle: "preferences"`.
 2. `intention` with `action: "check"` for pending commitments.
 
 ### Saving a preference
@@ -136,7 +136,7 @@ Add to your project's `CLAUDE.md`:
 
 ### On session start
 - `codebase` with `action: "get_context"`, `codebase: "[project-name]"`, `repoPath: "[absolute path]"`
-- `recall` with `handle: "[project-name]"`
+- `exhume` with `handle: "[project-name]"`
 
 ### When making decisions
 - `codebase` with `action: "remember_decision"` for every architectural choice

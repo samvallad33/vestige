@@ -198,7 +198,7 @@ impl Client {
 
     fn remember(&mut self, content: &str) -> String {
         let saved = self.call(
-            "remember",
+            "fossilize",
             json!({
                 "content": content,
                 "node_type": "fact",
@@ -215,7 +215,7 @@ impl Client {
     }
 
     fn sees(&mut self, id: &str) -> bool {
-        let got = self.call("recall", json!({"handle": id}));
+        let got = self.call("exhume", json!({"handle": id}));
         got["nodes"]
             .as_array()
             .is_some_and(|nodes| nodes.iter().any(|n| n["id"] == json!(id)))

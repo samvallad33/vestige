@@ -187,7 +187,7 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
             .collect()
     };
     if !stara_pool.is_empty() {
-        let stara_hits = crate::tools::recall::rank_loaded_nodes_preloaded(
+        let stara_hits = crate::tools::exhume::rank_loaded_nodes_preloaded(
             &stara_pool,
             Some(&cache.links_by_id),
             &cache.receipts,

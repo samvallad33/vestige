@@ -1,6 +1,6 @@
 use super::{
     ANTIGRAVITY_EVENTS, Map, Path, Value, is_legacy_vestige_hook, is_vestige_hook_command_text,
-    json, shell_quote,
+    json, merge_uninstall::quote_hook_path,
 };
 
 /// Drop legacy Vestige hooks and deprecated Vestige `PermissionRequest` entries,
@@ -329,8 +329,8 @@ pub(super) fn build_antigravity_hooks_doc(hook_bin: &Path, data_dir: &Path) -> M
     let mk_cmd = |ev: &str| {
         format!(
             "{} dispatch antigravity {ev} --data-dir {} --with-reflex",
-            shell_quote(&hook_str),
-            shell_quote(&data_str)
+            quote_hook_path(&hook_str, "antigravity", cfg!(windows)),
+            quote_hook_path(&data_str, "antigravity", cfg!(windows))
         )
     };
     let mut vestige_map = Map::new();

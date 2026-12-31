@@ -57,7 +57,7 @@ export interface RecallOptions {
 }
 
 export type TransportFn = (
-  tool: "recall" | "causal_walk" | "remember",
+  tool: "exhume" | "retrotrace" | "fossilize",
   args: Record<string, unknown>
 ) => Promise<Record<string, unknown>>;
 
@@ -79,7 +79,7 @@ export function defaultReflexSocket(dataDir?: string): string;
 
 export class VestigeClient {
   constructor(options?: VestigeClientOptions);
-  callTool(tool: "recall" | "causal_walk" | "remember", args?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  callTool(tool: "exhume" | "retrotrace" | "fossilize", args?: Record<string, unknown>): Promise<Record<string, unknown>>;
   remember(content: string, options?: RememberOptions): Promise<ProofReceipt>;
   recall(options?: RecallOptions): Promise<Record<string, unknown>>;
   causalWalk(

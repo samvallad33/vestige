@@ -357,7 +357,7 @@ fn pure_three_tool_agent_wire_lifecycle_and_vestige_hook_ipc_zero_deadlock_e2e()
         "running vestige-mcp must expose .serve.endpoint for vestige-hook IPC"
     );
 
-    // Verify `tools/list` exposes strictly `["causal_walk", "recall", "remember"]`.
+    // Verify `tools/list` exposes strictly `["exhume", "fossilize", "retrotrace"]`.
     let listed = mcp.rpc("tools/list", &json!({}));
     let mut tool_names: Vec<&str> = listed["result"]["tools"]
         .as_array()
@@ -368,7 +368,7 @@ fn pure_three_tool_agent_wire_lifecycle_and_vestige_hook_ipc_zero_deadlock_e2e()
     tool_names.sort_unstable();
     assert_eq!(
         tool_names,
-        vec!["causal_walk", "recall", "remember"],
+        vec!["exhume", "fossilize", "retrotrace"],
         "pure Agent MCP wire surface must expose strictly 3 tools"
     );
 
@@ -395,7 +395,7 @@ fn pure_three_tool_agent_wire_lifecycle_and_vestige_hook_ipc_zero_deadlock_e2e()
 
     // 1. Seed architectural decision & typed slot `slot:repo:db:engine` via pure 3-tool `remember`.
     let initial_decision = mcp.call_tool_ok(
-        "remember",
+        "fossilize",
         &json!({
             "content": "Locked db engine architecture in src/db.rs:1 (`active_engine`) to Strata WAL (`slot:repo:db:engine=strata`).",
             "node_type": "decision",
@@ -457,7 +457,7 @@ fn pure_three_tool_agent_wire_lifecycle_and_vestige_hook_ipc_zero_deadlock_e2e()
     // 3. Run `PreToolUse` + `PostToolUse` for editing `src/db.rs` and running `cargo test`:
     //    0 false blocks, auto-recorded `PostToolUse` edit receipt, and clean `Stop` without demanding `remember`!
     let _ = mcp.call_tool_ok(
-        "causal_walk",
+        "retrotrace",
         &json!({
             "action": "fence",
             "repoPath": repo_dir.to_str().unwrap(),
@@ -472,7 +472,7 @@ fn pure_three_tool_agent_wire_lifecycle_and_vestige_hook_ipc_zero_deadlock_e2e()
         &json!({
             "session_id": session_id,
             "cwd": repo_dir.to_str().unwrap(),
-            "tool_name": "mcp__vestige__causal_walk",
+            "tool_name": "mcp__vestige__retrotrace",
             "tool_input": { "action": "fence", "files": ["src/db.rs"] },
             "tool_response": { "fences": [] }
         }),
@@ -577,7 +577,7 @@ fn pure_three_tool_agent_wire_lifecycle_and_vestige_hook_ipc_zero_deadlock_e2e()
     // 4. Introduce a conflicting `slot:repo:db:engine` candidate and resolve it purely through
     //    the 3-tool surface using `remember(..., supersedes=[...])` + verify compaction continuity.
     let challenger = mcp.call_tool_ok(
-        "remember",
+        "fossilize",
         &json!({
             "content": "Provisional candidate switching slot:repo:db:engine to external sqlite-shim.",
             "node_type": "fact",
@@ -593,7 +593,7 @@ fn pure_three_tool_agent_wire_lifecycle_and_vestige_hook_ipc_zero_deadlock_e2e()
         .to_string();
 
     let resolved = mcp.call_tool_ok(
-        "remember",
+        "fossilize",
         &json!({
             "content": "Reconciled slot:repo:db:engine in src/db.rs:1 (`active_engine`) to `strata-v7`, retiring both prior baseline and sqlite-shim probe.",
             "node_type": "decision",
@@ -621,7 +621,7 @@ fn pure_three_tool_agent_wire_lifecycle_and_vestige_hook_ipc_zero_deadlock_e2e()
 
     // Verify `recall` on the 3-tool surface returns only the active superseded winner (`resolved_id`)
     // and `causal_walk` traces lineage cleanly.
-    let recalled_slot = mcp.call_tool_ok("recall", &json!({ "handle": "slot:repo:db:engine" }));
+    let recalled_slot = mcp.call_tool_ok("exhume", &json!({ "handle": "slot:repo:db:engine" }));
     let live_ids: Vec<&str> = recalled_slot["nodes"]
         .as_array()
         .expect("recall nodes")
@@ -638,7 +638,7 @@ fn pure_three_tool_agent_wire_lifecycle_and_vestige_hook_ipc_zero_deadlock_e2e()
     );
 
     let fence = mcp.call_tool_ok(
-        "causal_walk",
+        "retrotrace",
         &json!({
             "action": "fence",
             "repoPath": repo_dir.to_str().unwrap(),

@@ -85,7 +85,7 @@ Reflex: witnessed `npm test` green at tree 61151e05a092, signed receipt mem-0000
 ### 4. Prove the commit
 
 ```json
-{"name": "causal_walk", "arguments": {"action": "prove", "repoPath": "/path/to/repo", "commit": "HEAD"}}
+{"name": "retrotrace", "arguments": {"action": "prove", "repoPath": "/path/to/repo", "commit": "HEAD"}}
 ```
 
 (The legacy alias `{"name": "receipt", "arguments": {"action": "prove", ...}}` remains supported).

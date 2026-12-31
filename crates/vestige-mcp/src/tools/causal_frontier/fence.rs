@@ -359,7 +359,7 @@ pub async fn execute_fence(storage: &Arc<Storage>, args: Option<Value>) -> Resul
         }
 
         Ok(json!({
-            "tool": "causal_walk",
+            "tool": "retrotrace",
             "action": "fence",
             "direction": "forward",
             "scope": scope,

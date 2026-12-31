@@ -240,7 +240,7 @@ pub fn compile_memory_to_rules(
     }
 
     // Enforce anti-lockout invariants even when replaying legacy memories:
-    // never forbid recall/remember/causal_walk, and never forbid core tools without authority tag.
+    // never forbid exhume/fossilize/retrotrace, and never forbid core tools without authority tag.
     let owner_tag_present = tags.iter().any(|t| super::is_authority_tag(t));
     out.retain(|r| rule_violates_lockout(r, owner_tag_present).is_ok());
 
@@ -561,9 +561,9 @@ pub(super) fn rule_violates_lockout(
     };
     for raw_tool in tool_names {
         let key = canonical_forbid_tool_key(raw_tool);
-        if matches!(key.as_str(), "remember" | "recall" | "causal_walk") {
+        if matches!(key.as_str(), "fossilize" | "exhume" | "retrotrace") {
             return Err(format!(
-                "FORBIDDEN_RULE_LOCKOUT: no rule may forbid core Vestige tool `{raw_tool}` (`remember`, `recall`, `causal_walk` must remain callable)."
+                "FORBIDDEN_RULE_LOCKOUT: no rule may forbid core Vestige tool `{raw_tool}` (`fossilize`, `exhume`, `retrotrace` must remain callable)."
             ));
         }
         if !has_owner_tag

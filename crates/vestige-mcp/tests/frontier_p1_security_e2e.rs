@@ -152,7 +152,7 @@ async fn p1_compact_schema_validates_draft_2020_12_and_unfold_null_safe() {
                 );
             }
 
-            if name == "recall" {
+            if name == "exhume" {
                 let out_props = tool
                     .pointer("/outputSchema/properties")
                     .and_then(Value::as_object)
@@ -175,7 +175,7 @@ async fn p1_compact_schema_validates_draft_2020_12_and_unfold_null_safe() {
                 }
             }
 
-            if name == "remember" {
+            if name == "fossilize" {
                 // Top-level `source` on `remember` must remain string, never clobbered by FOLD_GROUPS.
                 assert_eq!(
                     input_schema.pointer("/properties/source/type"),
@@ -223,12 +223,12 @@ async fn p1_compact_schema_validates_draft_2020_12_and_unfold_null_safe() {
 
     // Null-safe unfold must never crash or corrupt unrelated top-level args.
     let mut null_filters = json!({"filters": null, "scope": "work"});
-    unfold_arguments("recall", &mut null_filters);
+    unfold_arguments("exhume", &mut null_filters);
     assert_eq!(null_filters["scope"], json!("work"));
 
     let mut nested_null =
         json!({"filters": {"include_types": null, "tag_prefix": "auth:"}, "scope": "work"});
-    unfold_arguments("recall", &mut nested_null);
+    unfold_arguments("exhume", &mut nested_null);
     assert_eq!(nested_null["tag_prefix"], json!("auth:"));
     assert!(nested_null.get("include_types").is_none());
 }
@@ -248,7 +248,7 @@ async fn p1_tool_surface_enforces_3tool_and_review_mode_survives_trace_zero() {
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
     names.sort();
-    assert_eq!(names, vec!["causal_walk", "recall", "remember"]);
+    assert_eq!(names, vec!["exhume", "fossilize", "retrotrace"]);
 
     for (idx, blocked) in [
         "session",
@@ -295,7 +295,7 @@ async fn p1_tool_surface_enforces_3tool_and_review_mode_survives_trace_zero() {
         99,
         "tools/call",
         json!({
-            "name": "remember",
+            "name": "fossilize",
             "arguments": {
                 "content": "ReviewMode decoupling check: trace_this_call=false must not skip write gate.",
                 "node_type": "fact",
@@ -325,7 +325,7 @@ async fn p1_tool_surface_enforces_3tool_and_review_mode_survives_trace_zero() {
         &storage,
         None,
         "run-trace-zero-check",
-        "remember",
+        "fossilize",
         structured,
         vestige_core::ReviewMode::Paranoid,
     );

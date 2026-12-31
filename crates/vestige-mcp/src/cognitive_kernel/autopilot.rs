@@ -254,23 +254,29 @@ async fn handle_event(
             sweep_state.last_fired = Some(now);
             let storage = storage.clone();
             sweep_state.in_flight = Some(tokio::spawn(async move {
-                let drifted = super::sweep_anchor_watch(storage.as_ref(), None);
-                if !drifted.is_empty() {
-                    info!(
-                        drifted_count = drifted.len(),
-                        "Autopilot: Anchor Watch detected drifted code memories"
-                    );
-                }
-                let _ = super::induce_standing_laws(storage.as_ref(), "user", false);
-                if crate::tools::backfill::autofire_enabled() {
-                    match storage.run_consolidation() {
-                        Ok(res) => debug!(
-                            nodes_processed = res.nodes_processed,
-                            decay_applied = res.decay_applied,
-                            "Autopilot: Heartbeat ran Strata consolidation"
-                        ),
-                        Err(error) => debug!(%error, "Autopilot: Strata consolidation failed"),
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    let drifted = super::sweep_anchor_watch(storage.as_ref(), None);
+                    if !drifted.is_empty() {
+                        info!(
+                            drifted_count = drifted.len(),
+                            "Autopilot: Anchor Watch detected drifted code memories"
+                        );
                     }
+                    let _ = super::induce_standing_laws(storage.as_ref(), "user", false); // SILENT-OK: best-effort background law induction
+                    if crate::tools::backfill::autofire_enabled() {
+                        match storage.run_consolidation() {
+                            Ok(res) => debug!(
+                                nodes_processed = res.nodes_processed,
+                                decay_applied = res.decay_applied,
+                                "Autopilot: Heartbeat ran Strata consolidation"
+                            ),
+                            Err(error) => debug!(%error, "Autopilot: Strata consolidation failed"),
+                        }
+                    }
+                })
+                .await
+                {
+                    debug!(%error, "Autopilot: heartbeat blocking sweep failed");
                 }
             }));
         }

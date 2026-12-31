@@ -155,9 +155,9 @@ fn default_boot_opens_no_outbound_socket_or_dns() {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    assert!(names.contains(&"remember"), "{names:?}");
-    assert!(names.contains(&"recall"), "{names:?}");
-    assert!(names.contains(&"causal_walk"), "{names:?}");
+    assert!(names.contains(&"fossilize"), "{names:?}");
+    assert!(names.contains(&"exhume"), "{names:?}");
+    assert!(names.contains(&"retrotrace"), "{names:?}");
     assert_eq!(
         names.len(),
         3,
@@ -180,7 +180,7 @@ fn default_boot_opens_no_outbound_socket_or_dns() {
     let called = session.result(
         "tools/call",
         Some(json!({
-            "name": "recall",
+            "name": "exhume",
             "arguments": { "query": "boot-no-network-probe", "limit": 1 },
         })),
     );

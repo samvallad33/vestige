@@ -164,6 +164,11 @@ impl ActivationNetwork {
             .or_insert_with(|| ActivationNode::new(id));
     }
 
+    pub fn remove_node(&mut self, id: &str) {
+        self.nodes.remove(id);
+        self.edges.retain(|(s, t), _| s != id && t != id);
+    }
+
     #[allow(
         clippy::needless_pass_by_value,
         reason = "public signature preserves owned String parameters across edge and map key insertions"

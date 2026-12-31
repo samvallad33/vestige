@@ -156,7 +156,7 @@ pub(super) fn final_returned_replay_evidence<'a>(
     result: &'a Value,
 ) -> Option<(&'static str, Vec<ReturnedReplayEvidence<'a>>)> {
     let (collection, items) = match tool {
-        "recall" => result
+        "exhume" => result
             .get("results")
             .and_then(Value::as_array)
             .filter(|items| !items.is_empty())

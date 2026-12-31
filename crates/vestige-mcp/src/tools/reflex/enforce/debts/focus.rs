@@ -50,7 +50,7 @@ pub(super) fn evaluate_stop_closure_gates(
         let wid = vestige_hook::rules::waivers::short_waiver_id("contract", &joined);
         if !vestige_hook::rules::waivers::is_waived(waivers, &[&wid, "contract-drift"]) {
             reasons.push(format!(
-                "Turn blocked [OP-CONTRACT-DRIFT]: modified public/schema contract surface ({joined}) without a passing test run or superseding remember(...) receipt [waive:{wid}]. Run the relevant tests or record the contract change with `supersedes`."
+                "Turn blocked [OP-CONTRACT-DRIFT]: modified public/schema contract surface ({joined}) without a passing test run or superseding fossilize(...) receipt [waive:{wid}]. Run the relevant tests or record the contract change with `supersedes`."
             ));
         }
     }
@@ -106,7 +106,7 @@ pub(super) fn evaluate_stop_closure_gates(
             let wid = vestige_hook::rules::waivers::short_waiver_id("focus", &joined);
             if !vestige_hook::rules::waivers::is_waived(waivers, &[&wid, "focus-closure"]) {
                 reasons.push(format!(
-                    "Turn blocked [OP-FOCUS-CLOSURE]: edited files have unresolved premature-closure focusing risks ({joined}) [waive:{wid}]. Call `recall` on each handle or resolve the underlying tangle before stopping."
+                    "Turn blocked [OP-FOCUS-CLOSURE]: edited files have unresolved premature-closure focusing risks ({joined}) [waive:{wid}]. Call `exhume` on each handle or resolve the underlying tangle before stopping."
                 ));
             }
         }

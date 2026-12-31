@@ -25,7 +25,7 @@ The verified `v7.2.1` archive ships `vestige-mcp`, `vestige-hook`, and `vestige-
 
 ## What you get in this build
 
-The same Strata engine as desktop builds, compiled without `codebase-git`: the hash-chained Strata log, pre-execution safety gate and receipts, `recall` by exact handle, `causal_walk`, GhostLink, intentions, backups, and the local dashboard.
+The same Strata engine as desktop builds, compiled without `codebase-git`: the hash-chained Strata log, pre-execution safety gate and receipts, `exhume` by exact handle, `retrotrace`, GhostLink, intentions, backups, and the local dashboard.
 
 ## What this build leaves out
 

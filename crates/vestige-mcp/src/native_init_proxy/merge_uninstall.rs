@@ -13,7 +13,7 @@ pub(super) fn quote_hook_path(path: &str, runtime_id: &str, is_windows: bool) ->
     if is_windows
         && matches!(
             runtime_id,
-            "claude-code" | "cursor" | "codex" | "gemini-cli"
+            "claude-code" | "cursor" | "codex" | "gemini-cli" | "antigravity"
         )
     {
         let normalized = path.replace('\\', "/").replace('"', "");

@@ -33,7 +33,7 @@ pub(super) fn trace_args_hash(tool: &str, args: Option<&Value>) -> String {
     if matches!(
         tool,
         "smart_ingest"
-            | "remember"
+            | "fossilize"
             | "ingest"
             | "session_checkpoint"
             | "curate"
