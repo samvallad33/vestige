@@ -158,9 +158,22 @@ pub async fn execute_with_authority(
         let clean_root = norm_root.trim_end_matches('/');
         if !clean_root.is_empty() {
             push_unique(&mut extra_tags, format!("git-root:{clean_root}"));
+            if let Some((canonical_repo, canonical_org)) =
+                crate::tools::reflex::canonical_git_remote_for_root(clean_root)
+            {
+                push_unique(&mut extra_tags, format!("repo:{canonical_repo}"));
+                if let Some(org) = canonical_org {
+                    push_unique(&mut extra_tags, format!("org:{org}"));
+                }
+            }
         }
     }
 
+    if let Some(body) = raw_args.get("content").and_then(Value::as_str) {
+        for contract_tag in crate::tools::reflex::extract_contract_tags(body) {
+            push_unique(&mut extra_tags, contract_tag);
+        }
+    }
     if is_codebase && let Some(files) = &parsed.files {
         for f in files {
             let norm = normalize_file_anchor(f);

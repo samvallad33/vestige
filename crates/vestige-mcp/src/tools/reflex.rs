@@ -36,7 +36,7 @@ mod spiral;
 mod stale;
 mod witness;
 
-pub(crate) use enforce::RepoScope;
+pub(crate) use enforce::{RepoScope, canonical_git_remote_for_root, extract_contract_tags};
 pub use enforce::{
     coach_replay_jsonl, ensure_compiled_rules_bootstrapped, sync_offline_lessons_snapshot,
 };

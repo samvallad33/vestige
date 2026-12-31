@@ -173,7 +173,12 @@ fn collect_auto_walk_targets(inp: &Input) -> Vec<String> {
     normed
 }
 
-fn direct_file_receipt_summary(storage: &Storage, handle: &str, norm: &str) -> Option<String> {
+fn direct_file_receipt_summary(
+    storage: &Storage,
+    handle: &str,
+    norm: &str,
+    repo_scope: &RepoScope,
+) -> Option<String> {
     let retired = match storage.superseded_node_ids() {
         Ok(set) => set,
         Err(err) => {
@@ -189,7 +194,7 @@ fn direct_file_receipt_summary(storage: &Storage, handle: &str, norm: &str) -> O
         let Ok(Some(node)) = storage.get_node(&id) else {
             continue;
         };
-        if node.suppression_count > 0 || !node.is_currently_valid() {
+        if node.suppression_count > 0 || !node.is_currently_valid() || !repo_scope.matches(&node.tags) {
             continue;
         }
         if !matches!(
@@ -231,10 +236,15 @@ fn attach_kernel_auto_walk(
     let canon_dir = dunce::canonicalize(storage.data_dir())
         .unwrap_or_else(|_| storage.data_dir().to_path_buf());
     let scope = "user";
+    let repo_scope = RepoScope::new(&inp.cwd);
+    let repo_key = repo_scope
+        .canonical_repo()
+        .unwrap_or_else(|| repo_scope.root_key());
     let cache = WALK_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     for norm in targets {
-        let cache_key =
-            head_seq_opt.map(|seq| format!("{}:{scope}:{seq}:{norm}", canon_dir.display()));
+        let cache_key = head_seq_opt.map(|seq| {
+            format!("{}:{scope}:{repo_key}:{seq}:{norm}", canon_dir.display())
+        });
         let cached = match cache_key.as_ref() {
             Some(key) => match cache.lock() {
                 Ok(guard) => guard.get(key).cloned(),
@@ -277,8 +287,9 @@ fn attach_kernel_auto_walk(
                                 format!("Vestige Auto-Walk [file:{norm}]: {}", top.join(" | "))
                             })
                         });
-                    let resolved = from_walk
-                        .or_else(|| direct_file_receipt_summary(storage.as_ref(), &handle, &norm));
+                    let resolved = from_walk.or_else(|| {
+                        direct_file_receipt_summary(storage.as_ref(), &handle, &norm, &repo_scope)
+                    });
                     (resolved, true)
                 }
                 Err(err) => {
@@ -301,6 +312,80 @@ fn attach_kernel_auto_walk(
             let s = g.session(&inp.session);
             push_unique(&mut s.ledger.walked_targets, &norm);
             d.rewrite_notes.push(line);
+        }
+    }
+    attach_cross_repo_contract_walk(inp, storage.as_ref(), &repo_scope, d);
+}
+
+fn attach_cross_repo_contract_walk(
+    inp: &Input,
+    storage: &Storage,
+    repo_scope: &RepoScope,
+    d: &mut HostDecision,
+) {
+    let payload = extract_payload_text(
+        &inp.tool_input,
+        &["content", "new_string", "new_text", "new_str", "command", "CommandLine"],
+        "ReplacementContent",
+        &NEW_TEXT_KEYS,
+    );
+    let mut scan = inp.command.clone();
+    if let Some(body) = payload {
+        if !scan.is_empty() {
+            scan.push('\n');
+        }
+        scan.push_str(&body);
+    }
+    let contracts = extract_contract_tags(&scan);
+    if contracts.is_empty() {
+        return;
+    }
+    let retired = storage.superseded_node_ids().unwrap_or_default(); // SILENT-OK: cross-repo contract hint is optional context
+    let cur_org = repo_scope.canonical_org();
+    for contract in contracts.into_iter().take(3) {
+        let mut hits = Vec::new();
+        for id in storage.resolve_handle(&contract).ids {
+            if retired.contains(&id) {
+                continue;
+            }
+            let Ok(Some(node)) = storage.get_node(&id) else {
+                continue;
+            };
+            if node.suppression_count > 0 || !node.is_currently_valid() {
+                continue;
+            }
+            // Only surface cross-repo contracts from *other* repos (same-org when known).
+            if repo_scope.matches(&node.tags) {
+                continue;
+            }
+            if let Some(org) = cur_org {
+                let node_org = node
+                    .tags
+                    .iter()
+                    .find_map(|t| t.strip_prefix("org:"))
+                    .map(|s| s.trim().to_ascii_lowercase());
+                if node_org.as_deref().is_some_and(|no| no != org) {
+                    continue;
+                }
+            }
+            let origin_repo = node
+                .tags
+                .iter()
+                .find_map(|t| t.strip_prefix("repo:"))
+                .unwrap_or("other-repo");
+            let clipped = compact_trim(&node.content, 140);
+            if !clipped.is_empty() {
+                hits.push(format!("{id} [{origin_repo}]: {clipped}"));
+            }
+            if hits.len() >= 2 {
+                break;
+            }
+        }
+        if !hits.is_empty() {
+            d.rewrite_notes.push(format!(
+                "Vestige Cross-Repo Contract [{contract}]: {}",
+                hits.join(" | ")
+            ));
         }
     }
 }
