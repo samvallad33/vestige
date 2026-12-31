@@ -225,7 +225,16 @@ pub(super) fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
         tool_input: input,
         old_text,
         new_text,
-        cwd: json_str(&v, &["cwd", "/workspacePaths/0", "/workspace_roots/0"]).map(str::to_string),
+        cwd: json_str(
+            &v,
+            &[
+                "cwd",
+                "/workspacePaths/0",
+                "/workspace_roots/0",
+                "/workspaceRoots/0",
+            ],
+        )
+        .map(str::to_string),
         session_id: json_str(
             &v,
             &[

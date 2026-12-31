@@ -1661,7 +1661,7 @@ fn run_dispatch_cmd(args: &[String]) {
                         .to_string(),
                 );
             }
-            if is_mid_turn_preinvocation
+            if (is_mid_turn_preinvocation || matches!(rt_lower.as_str(), "gemini" | "gemini-cli"))
                 && let Some(queued_read) = drain_pending_read_ctx(&data_dir, &session_id)
             {
                 ctx_parts.push(queued_read);
@@ -1762,7 +1762,7 @@ fn run_dispatch_cmd(args: &[String]) {
                     "prompt": prompt,
                     "cwd": cwd,
                     "host": runtime,
-                    "agent": req.agent_id.unwrap_or_default(),
+                    "agent": req.agent_id.as_deref().unwrap_or(""),
                 });
                 let rem1 = remaining_ms();
                 let rfx_ctx = if rem1 > 0 {
@@ -1831,7 +1831,17 @@ fn run_dispatch_cmd(args: &[String]) {
                 sys_msgs.push(ENFORCEMENT_OFF_MSG.to_string());
             }
             let combined = ctx_parts.join("\n\n");
-            let ctx_out = format_dispatch_context(&rt_lower, "UserPromptSubmit", &combined);
+            if matches!(rt_lower.as_str(), "cursor" | "copilot")
+                && !combined.trim().is_empty()
+                && !session_id.is_empty()
+            {
+                queue_pending_read_ctx(&data_dir, &session_id, &combined);
+            }
+            let ctx_out = if rt_lower == "cursor" {
+                Some(json!({ "continue": true }))
+            } else {
+                format_dispatch_context(&rt_lower, "UserPromptSubmit", &combined)
+            };
             if ctx_out.is_none() && !daemon_answered && !combined.trim().is_empty() {
                 sys_msgs.push(combined);
             }
@@ -2581,7 +2591,7 @@ fn run_dispatch_cmd(args: &[String]) {
                 "file": req.file_path.as_deref().unwrap_or(""),
                 "cwd": cwd,
                 "host": runtime,
-                "agent": req.agent_id.unwrap_or_default(),
+                "agent": req.agent_id.as_deref().unwrap_or(""),
                 "source": hook_source,
                 "trigger": hook_trigger,
                 "tool_input": fwd_tool_input,
@@ -2606,13 +2616,96 @@ fn run_dispatch_cmd(args: &[String]) {
                     let eff_sys = (no_enforce && canonical_ev == "SessionStart")
                         .then(|| append_system_message(base_sys, ENFORCEMENT_OFF_MSG));
                     let sys_msg = eff_sys.as_deref().or(base_sys);
-                    let ctx_text = rfx
+                    let mut restored_compact_ctx = String::new();
+                    if canonical_ev == "PreCompact"
+                        && !session_id.is_empty()
+                        && matches!(
+                            rt_lower.as_str(),
+                            "opencode" | "cursor" | "copilot" | "gemini" | "gemini-cli" | "cline"
+                        )
+                    {
+                        let ss_compact = json!({
+                            "event": "SessionStart",
+                            "source": "compact",
+                            "session": session_id,
+                            "cwd": cwd,
+                            "host": runtime,
+                            "agent": req.agent_id.as_deref().unwrap_or(""),
+                        });
+                        match try_daemon_reflex_detailed(&data_dir, &ss_compact, 1_500, 0) {
+                            DaemonRpcResult::Ok(_) => {}
+                            DaemonRpcResult::ErrorReply(msg)
+                            | DaemonRpcResult::Unreachable(msg)
+                            | DaemonRpcResult::Timeout(msg)
+                            | DaemonRpcResult::BadReply(msg) => {
+                                eprintln!(
+                                    "vestige-hook: synthetic SessionStart(compact) on PreCompact failed: {msg}"
+                                );
+                            }
+                        }
+                        if matches!(
+                            rt_lower.as_str(),
+                            "opencode" | "cline" | "cursor" | "copilot"
+                        ) {
+                            let pull_restore = json!({
+                                "event": "UserPromptSubmit",
+                                "session": session_id,
+                                "call": format!("compact-restore-{call_id}"),
+                                "prompt": "",
+                                "cwd": cwd,
+                                "host": runtime,
+                                "agent": req.agent_id.as_deref().unwrap_or(""),
+                            });
+                            if let DaemonRpcResult::Ok(pull_rfx) =
+                                try_daemon_reflex_detailed(&data_dir, &pull_restore, 1_500, 0)
+                                && let Some(ac) = pull_rfx
+                                    .pointer("/hookSpecificOutput/additionalContext")
+                                    .or_else(|| pull_rfx.get("context"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            {
+                                restored_compact_ctx = ac.to_string();
+                                if matches!(rt_lower.as_str(), "cursor" | "copilot") {
+                                    queue_pending_read_ctx(
+                                        &data_dir,
+                                        &session_id,
+                                        &restored_compact_ctx,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let base_ctx = rfx
                         .pointer("/hookSpecificOutput/additionalContext")
                         .and_then(Value::as_str)
                         .unwrap_or("");
+                    let copilot_post_merged = if rt_lower == "copilot"
+                        && canonical_ev == "PostToolUse"
+                        && !session_id.is_empty()
+                    {
+                        drain_pending_read_ctx(&data_dir, &session_id).map(|queued| {
+                            if base_ctx.trim().is_empty() {
+                                queued
+                            } else {
+                                format!("{queued}\n\n{base_ctx}")
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let ctx_text = if !restored_compact_ctx.is_empty() {
+                        restored_compact_ctx.as_str()
+                    } else if let Some(merged) = copilot_post_merged.as_deref() {
+                        merged
+                    } else {
+                        base_ctx
+                    };
                     let is_claude_default = !matches!(
                         rt_lower.as_str(),
                         "cline"
+                            | "codex"
+                            | "opencode"
                             | "copilot"
                             | "cursor"
                             | "grok"
@@ -2931,8 +3024,20 @@ fn run_dispatch_cmd(args: &[String]) {
                         })
                         .flatten()
                 });
-                let ctx_out = read_ctx.and_then(|ctx| {
-                    if matches!(rt_lower.as_str(), "antigravity" | "agy") {
+                let merged_read_ctx = if rt_lower == "cursor" && !session_id.is_empty() {
+                    match (drain_pending_read_ctx(&data_dir, &session_id), read_ctx) {
+                        (Some(q), Some(c)) => Some(format!("{q}\n\n{c}")),
+                        (Some(q), None) => Some(q),
+                        (None, c) => c,
+                    }
+                } else {
+                    read_ctx
+                };
+                let ctx_out = merged_read_ctx.and_then(|ctx| {
+                    if matches!(
+                        rt_lower.as_str(),
+                        "antigravity" | "agy" | "gemini" | "gemini-cli"
+                    ) {
                         queue_pending_read_ctx(&data_dir, &session_id, &ctx);
                     }
                     format_dispatch_context(&rt_lower, "PreToolUse", &ctx)

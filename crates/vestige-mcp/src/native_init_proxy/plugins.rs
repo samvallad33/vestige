@@ -153,6 +153,32 @@ pub(super) fn install_cline_hook_scripts(
             dry_run,
             changes,
         )?;
+        if cfg!(windows) {
+            let ps_path = hooks_dir.join(format!("{ev}.ps1"));
+            let hook_ps = hook_bin.display().to_string().replace('\'', "''");
+            let data_ps = data_dir.display().to_string().replace('\'', "''");
+            let ps_fallback = if ev == "PreToolUse" {
+                r#"Write-Output '{"cancel":true,"errorMessage":"Vestige PreToolUse hook failed (fail-closed)."}'"#
+            } else {
+                "Write-Output '{}'"
+            };
+            let ps_script = format!(
+                "# vestige-managed-cline-hook
+$inputText = [Console]::In.ReadToEnd()
+$inputText | & '{hook_ps}' dispatch cline {ev} --data-dir '{data_ps}' --with-reflex
+if ($LASTEXITCODE -ne 0) {{ {ps_fallback} }}
+"
+            );
+            write_text_file(
+                &ps_path,
+                &ps_script,
+                false,
+                "cline",
+                "hook_script_ps1",
+                dry_run,
+                changes,
+            )?;
+        }
     }
     Ok(())
 }
@@ -222,15 +248,32 @@ function callVestigeHook(event, payload, cwd) {{
 export const VestigePlugin = async ({{ directory, worktree }}) => {{
   const cwd = worktree || directory || process.cwd();
   const seen = new Set();
+  const lastPrompt = new Map();
+  const pendingCtx = new Map();
+  const pushPending = (sid, text) => {{
+    if (typeof text === "string" && text.trim()) {{
+      const prev = pendingCtx.get(sid) || [];
+      prev.push(text.trim());
+      pendingCtx.set(sid, prev);
+    }}
+  }};
   return {{
+    "chat.message": async (input) => {{
+      const sid = String(input?.sessionID || input?.sessionId || "opencode-default");
+      const text = String(input?.message?.text || input?.text || input?.prompt || "").trim();
+      if (text) lastPrompt.set(sid, text);
+    }},
     "experimental.chat.system.transform": async (input, output) => {{
       const sid = String(input?.sessionID || input?.sessionId || "opencode-default");
       const ev = seen.has(sid) ? "UserPromptSubmit" : "SessionStart";
       seen.add(sid);
-      const ans = callVestigeHook(ev, {{ session_id: sid, cwd }}, cwd);
+      const ans = callVestigeHook(ev, {{ session_id: sid, prompt: lastPrompt.get(sid) || "", cwd }}, cwd);
       const ctx = ans?.hookSpecificOutput?.additionalContext || ans?.additionalContext;
-      if (typeof ctx === "string" && ctx.trim() && Array.isArray(output?.system)) {{
-        output.system.push(ctx);
+      const queued = pendingCtx.get(sid) || [];
+      pendingCtx.delete(sid);
+      if (Array.isArray(output?.system)) {{
+        for (const q of queued) output.system.push(q);
+        if (typeof ctx === "string" && ctx.trim()) output.system.push(ctx);
       }}
     }},
     "tool.execute.before": async (input, output) => {{
@@ -246,15 +289,20 @@ export const VestigePlugin = async ({{ directory, worktree }}) => {{
       if (ans?.deny || decision === "deny" || decision === "block") {{
         throw new Error(ans?.hookSpecificOutput?.permissionDecisionReason || ans?.reason || "Vestige blocked tool execution.");
       }}
+      const preCtx = ans?.hookSpecificOutput?.additionalContext || ans?.additionalContext;
+      pushPending(sid, preCtx);
     }},
     "tool.execute.after": async (input, output) => {{
       const sid = String(input?.sessionID || input?.sessionId || "opencode-default");
-      callVestigeHook("PostToolUse", {{
+      const exitCode = output?.metadata?.exit ?? (output?.metadata?.error ? 1 : 0);
+      const isErr = Boolean(output?.metadata?.error) || exitCode !== 0;
+      callVestigeHook(isErr ? "PostToolUseFailure" : "PostToolUse", {{
         session_id: sid,
         tool_use_id: input?.callID,
         tool_name: input?.tool || "",
         tool_input: input?.args || {{}},
-        tool_response: {{ exit_code: output?.metadata?.exit ?? (output?.metadata?.error ? 1 : 0), stdout: String(output?.output || "") }},
+        error: isErr ? String(output?.metadata?.error || output?.output || "tool failed") : undefined,
+        tool_response: {{ exit_code: exitCode, stdout: String(output?.output || "") }},
         cwd,
       }}, cwd);
     }},
@@ -274,43 +322,79 @@ export default {{
   async setup(ctx) {{
     const cwd = ctx?.location?.directory || process.cwd();
     const seen = new Set();
-    if (ctx?.chat?.system?.hook) {{
-      await ctx.chat.system.hook(async (event) => {{
+    const lastPrompt = new Map();
+    const pendingCtx = new Map();
+    const pushPending = (sid, text) => {{
+      if (typeof text === "string" && text.trim()) {{
+        const prev = pendingCtx.get(sid) || [];
+        prev.push(text.trim());
+        pendingCtx.set(sid, prev);
+      }}
+    }};
+    if (typeof ctx?.session?.hook === "function") {{
+      await ctx.session.hook("prompt", async (event) => {{
+        const sid = String(event?.sessionID || event?.sessionId || "opencode-default");
+        const text = String(event?.prompt?.text || "").trim();
+        if (text) lastPrompt.set(sid, text);
+      }});
+      await ctx.session.hook("context", async (event) => {{
         const sid = String(event?.sessionID || event?.sessionId || "opencode-default");
         const ev = seen.has(sid) ? "UserPromptSubmit" : "SessionStart";
         seen.add(sid);
-        const ans = callVestigeHook(ev, {{ session_id: sid, cwd }}, cwd);
+        const ans = callVestigeHook(ev, {{ session_id: sid, prompt: lastPrompt.get(sid) || "", cwd }}, cwd);
+        const text = ans?.hookSpecificOutput?.additionalContext || ans?.additionalContext;
+        const queued = pendingCtx.get(sid) || [];
+        pendingCtx.delete(sid);
+        if (Array.isArray(event?.system)) {{
+          for (const q of queued) event.system.push({{ type: "text", text: q }});
+          if (typeof text === "string" && text.trim()) {{
+            event.system.push({{ type: "text", text }});
+          }}
+        }}
+      }});
+      await ctx.session.hook("compaction", async (event) => {{
+        const sid = String(event?.sessionID || event?.sessionId || "opencode-default");
+        const ans = callVestigeHook("PreCompact", {{ session_id: sid, cwd }}, cwd);
         const text = ans?.hookSpecificOutput?.additionalContext || ans?.additionalContext;
         if (typeof text === "string" && text.trim() && Array.isArray(event?.system)) {{
           event.system.push({{ type: "text", text }});
         }}
       }});
     }}
-    if (ctx?.tool?.before?.hook) {{
-      await ctx.tool.before.hook(async (event) => {{
+    if (typeof ctx?.tool?.hook === "function") {{
+      await ctx.tool.hook("execute.before", async (event) => {{
         const sid = String(event?.sessionID || event?.sessionId || "opencode-default");
         const ans = callVestigeHook("PreToolUse", {{
           session_id: sid,
-          tool_use_id: event?.callID,
+          tool_use_id: event?.id || event?.callID,
           tool_name: event?.tool || "",
-          tool_input: event?.args || {{}},
+          tool_input: event?.input || event?.args || {{}},
           cwd,
         }}, cwd);
         const decision = ans?.hookSpecificOutput?.permissionDecision || ans?.permissionDecision || ans?.decision;
         if (ans?.deny || decision === "deny" || decision === "block") {{
           throw new Error(ans?.hookSpecificOutput?.permissionDecisionReason || ans?.reason || "Vestige blocked tool execution.");
         }}
+        const preCtx = ans?.hookSpecificOutput?.additionalContext || ans?.additionalContext;
+        if (typeof preCtx === "string" && preCtx.trim()) {{
+          if (typeof ctx?.session?.instructions?.entry?.put === "function") {{
+            await ctx.session.instructions.entry.put({{ sessionID: sid, key: "vestige-reflex-pretool", value: preCtx }});
+          }} else {{
+            pushPending(sid, preCtx);
+          }}
+        }}
       }});
-    }}
-    if (ctx?.tool?.after?.hook) {{
-      await ctx.tool.after.hook(async (event) => {{
+      await ctx.tool.hook("execute.after", async (event) => {{
         const sid = String(event?.sessionID || event?.sessionId || "opencode-default");
-        callVestigeHook("PostToolUse", {{
+        const isErr = event?.status === "error" || Boolean(event?.error) || Boolean(event?.metadata?.error);
+        const exitCode = isErr ? 1 : (event?.metadata?.exit ?? 0);
+        callVestigeHook(isErr ? "PostToolUseFailure" : "PostToolUse", {{
           session_id: sid,
-          tool_use_id: event?.callID,
+          tool_use_id: event?.id || event?.callID,
           tool_name: event?.tool || "",
-          tool_input: event?.args || {{}},
-          tool_response: {{ exit_code: event?.metadata?.exit ?? (event?.metadata?.error ? 1 : 0), stdout: String(event?.output || "") }},
+          tool_input: event?.input || event?.args || {{}},
+          error: isErr ? String(event?.error || event?.metadata?.error || "tool failed") : undefined,
+          tool_response: {{ exit_code: exitCode, stdout: String(event?.result?.output || event?.result?.content || event?.output || "") }},
           cwd,
         }}, cwd);
       }});

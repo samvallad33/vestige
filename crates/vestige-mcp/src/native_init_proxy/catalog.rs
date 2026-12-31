@@ -21,15 +21,14 @@ pub(super) fn build_catalog(home: &Path, explicit_home: bool) -> Vec<RuntimeSpec
         "SubagentStart",
         "SubagentStop",
         "PreCompact",
+        "PostCompact",
         "Stop",
+        "SessionEnd",
     ];
     const CURSOR_FULL: &[&str] = &[
         "sessionStart",
         "beforeSubmitPrompt",
         "preToolUse",
-        "beforeShellExecution",
-        "beforeMCPExecution",
-        "beforeReadFile",
         "postToolUse",
         "postToolUseFailure",
         "subagentStart",
@@ -50,11 +49,13 @@ pub(super) fn build_catalog(home: &Path, explicit_home: bool) -> Vec<RuntimeSpec
         "userPromptSubmitted",
         "preToolUse",
         "postToolUse",
+        "postToolUseFailure",
         "errorOccurred",
         "preCompact",
         "subagentStart",
         "subagentStop",
         "agentStop",
+        "sessionEnd",
     ];
     const WINDSURF_EVENTS: &[&str] = &[
         "pre_user_prompt",

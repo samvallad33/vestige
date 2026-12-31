@@ -21,6 +21,8 @@ pub(super) fn format_dispatch_pretool_deny(
 }
 
 const CLAUDE_MAX_ADDITIONAL_CONTEXT_CHARS: usize = 9_500;
+const CLINE_MAX_CONTEXT_CHARS: usize = 48_000;
+const COPILOT_POST_TOOL_MAX_CONTEXT_CHARS: usize = 9_600;
 
 fn truncate_chars(text: &str, max_chars: usize) -> &str {
     match text.char_indices().nth(max_chars) {
@@ -38,10 +40,35 @@ pub(super) fn format_dispatch_context(
         return None;
     }
     match rt_lower {
-        "cline" => Some(json!({ "contextModification": ctx_text })),
-        "copilot" => Some(json!({ "additionalContext": ctx_text })),
-        "cursor" | "grok" | "grok-build" | "roo-code" | "kilo-code" | "continue" | "zed"
-        | "amp" => Some(json!({ "additional_context": ctx_text })),
+        "cline" => Some(json!({
+            "contextModification": truncate_chars(ctx_text, CLINE_MAX_CONTEXT_CHARS)
+        })),
+        "copilot" => {
+            if matches!(
+                canonical_ev,
+                "PreCompact" | "PostCompact" | "UserPromptSubmit"
+            ) {
+                None
+            } else if canonical_ev == "PostToolUse" {
+                Some(json!({
+                    "additionalContext": truncate_chars(ctx_text, COPILOT_POST_TOOL_MAX_CONTEXT_CHARS)
+                }))
+            } else {
+                Some(json!({ "additionalContext": ctx_text }))
+            }
+        }
+        "cursor" => {
+            if canonical_ev == "UserPromptSubmit" {
+                Some(json!({ "continue": true }))
+            } else if matches!(canonical_ev, "PreCompact" | "PostCompact") {
+                None
+            } else {
+                Some(json!({ "additional_context": ctx_text }))
+            }
+        }
+        "grok" | "grok-build" | "roo-code" | "kilo-code" | "continue" | "zed" | "amp" => {
+            Some(json!({ "additional_context": ctx_text }))
+        }
         "antigravity" | "agy" => {
             if matches!(
                 canonical_ev,
@@ -54,6 +81,27 @@ pub(super) fn format_dispatch_context(
                 }))
             }
         }
+        "gemini" | "gemini-cli" => {
+            if matches!(
+                canonical_ev,
+                "PreToolUse" | "BeforeTool" | "PreCompact" | "PostCompact" | "PreCompress"
+            ) {
+                None
+            } else {
+                Some(json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": canonical_ev,
+                        "additionalContext": truncate_chars(ctx_text, CLAUDE_MAX_ADDITIONAL_CONTEXT_CHARS)
+                    }
+                }))
+            }
+        }
+        "opencode" => Some(json!({
+            "hookSpecificOutput": {
+                "hookEventName": canonical_ev,
+                "additionalContext": truncate_chars(ctx_text, CLAUDE_MAX_ADDITIONAL_CONTEXT_CHARS)
+            }
+        })),
         "windsurf" | "kiro" | "amazon-q" | "goose" | "crush" => None,
         _ if matches!(canonical_ev, "PreCompact" | "PostCompact") => None,
         _ => Some(json!({
