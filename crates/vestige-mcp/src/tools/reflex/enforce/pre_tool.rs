@@ -54,7 +54,7 @@ pub(super) fn pre_tool_decision(
             return;
         }
     }
-    if let Some(reason) = fence::cmd_rule_deny_reason(g, inp, storage.as_ref()) {
+    if let Some(reason) = fence::cmd_rule_deny_reason(inp, storage.as_ref()) {
         d.deny_pre_tool(reason);
         return;
     }
@@ -435,6 +435,19 @@ pub(super) fn pre_tool_decision(
             let file_cwd = target_repo_cwd(&candidate, &inp.cwd);
             let file_cwd_path = (!file_cwd.is_empty()).then(|| Path::new(&file_cwd));
             let norm_file = normalize_repo_path(&candidate, &file_cwd);
+            if is_real_file_edit
+                && let Some(rejected_deny) = check_counterfactual_rejected_alternatives(
+                    storage.as_ref(),
+                    &norm_file,
+                    &candidate,
+                    old_write_text.as_deref(),
+                    new_write_text.as_deref(),
+                    &file_cwd,
+                )
+            {
+                d.deny_pre_tool(rejected_deny);
+                return;
+            }
             let required_sigs = match compute_file_fence_sigs(
                 storage.as_ref(),
                 &norm_file,
@@ -544,19 +557,6 @@ pub(super) fn pre_tool_decision(
                     ));
                     return;
                 }
-            }
-            if is_real_file_edit
-                && let Some(rejected_deny) = check_counterfactual_rejected_alternatives(
-                    storage.as_ref(),
-                    &norm_file,
-                    &candidate,
-                    old_write_text.as_deref(),
-                    new_write_text.as_deref(),
-                    &file_cwd,
-                )
-            {
-                d.deny_pre_tool(rejected_deny);
-                return;
             }
             // One changed line can complete a rejected fix whose rest is already in the file, so the
             // file is checked as it would be.

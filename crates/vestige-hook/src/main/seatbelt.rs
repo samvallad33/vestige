@@ -90,6 +90,8 @@ pub(super) fn is_default_seatbelt_rule(rule_id: &str) -> bool {
             | "OP-PASSPORT"
             | "OP-NO-PYTHON"
             | "MEM-RULE"
+            | "OP-CMD-RULE"
+            | "OP-CMD-MEMORY"
             | "OP-REJECTED-ALT"
             | "OP-CAUSAL-FIRST"
             | "OP-WALK-REQUIRED"

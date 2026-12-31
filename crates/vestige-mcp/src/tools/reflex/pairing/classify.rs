@@ -95,7 +95,8 @@ pub(in crate::tools::reflex) fn classify(
     if line.is_empty() {
         line = exit.map_or_else(|| "failed".into(), |e| format!("exit {e}"));
     }
-    let sig = sha256_prefix(&format!("{tool}\n{words}\n{}", mask(&line)), 16);
+    let sig_tool = if is_shell(tool) { "shell" } else { tool };
+    let sig = sha256_prefix(&format!("{sig_tool}\n{words}\n{}", mask(&line)), 16);
     Some(Failure {
         tool: tool.to_string(),
         words,

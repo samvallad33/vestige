@@ -2370,6 +2370,12 @@ fn run_dispatch_cmd(args: &[String]) {
                 })
                 .or_else(|| {
                     parsed
+                        .pointer("/tool_response/llmContent")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| {
+                    parsed
                         .pointer("/toolResponse/stdout")
                         .and_then(Value::as_str)
                         .filter(|s| !s.trim().is_empty())

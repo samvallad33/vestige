@@ -348,7 +348,7 @@ pub(super) fn check_workflow_gates(g: &mut Global, inp: &Input, d: &mut HostDeci
     false
 }
 
-pub(super) fn cmd_rule_deny_reason(g: &Global, inp: &Input, storage: &Storage) -> Option<String> {
+pub(super) fn cmd_rule_deny_reason(inp: &Input, storage: &Storage) -> Option<String> {
     if inp.no_enforce || !pairing::is_shell(&inp.tool) || inp.command.trim().is_empty() {
         return None;
     }
@@ -376,10 +376,9 @@ pub(super) fn cmd_rule_deny_reason(g: &Global, inp: &Input, storage: &Storage) -
             HashSet::new()
         }
     };
-    let held = held_ids(g, &inp.session, &inp.agent);
     for h in cmd_handles {
         for id in storage.resolve_handle(&h).ids {
-            if retired.contains(&id) || held.contains(&id) {
+            if retired.contains(&id) {
                 continue;
             }
             if let Ok(Some(node)) = storage.get_node(&id)
