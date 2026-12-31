@@ -140,6 +140,22 @@ async fn p1_provenance_blocks_attribute_spoofing_clock_spoof_and_preflight_write
                 "attributes": ["operator-rule"]
             }]
         }),
+        json!({
+            "content": "Attempted user-wide reach via tags",
+            "node_type": "fact",
+            "source": "test",
+            "evidence": "Injected scope:user through the tags field.",
+            "implication": "An agent must not make its own decision apply in every repo.",
+            "tags": ["spoof-test", "scope:user"]
+        }),
+        json!({
+            "content": "Attempted org-wide reach via tags",
+            "node_type": "fact",
+            "source": "test",
+            "evidence": "Injected scope:org through the tags field.",
+            "implication": "An agent must not make its own decision apply in every repo of an org.",
+            "tags": ["spoof-test", "Scope:Org:github.com/acme"]
+        }),
     ];
 
     for (idx, args) in spoof_cases.into_iter().enumerate() {

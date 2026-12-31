@@ -47,9 +47,20 @@ fn domain_hash(domain: &[u8], parts: &[&[u8]]) -> Hash32 {
     *hasher.finalize().as_bytes()
 }
 
+/// True for the scope tags that carry a memory past the repo it was saved in: `scope:user` and
+/// `scope:global` reach every repo, `scope:org:<org>` every repo of that org. A memory that applies
+/// in a repo can block edits there, so only the owner may widen one. Any other `scope:<name>` tag is
+/// a plain label.
+#[must_use]
+pub fn is_cross_repo_scope_claim(claim: &str) -> bool {
+    let low = claim.trim().to_ascii_lowercase();
+    matches!(low.as_str(), "scope:user" | "scope:global") || low.starts_with("scope:org:")
+}
+
 /// True only for reserved system/authority claims (`vestige:*`, system actors, authority
-/// markers, reserved receipt prefixes, and unverified `commit-receipt` handles), allowing
-/// normal domain tags like `"actor:BillingActor"`, `"receipt:stripe"`, and `"waiver"`.
+/// markers, cross-repo scopes, reserved receipt prefixes, and unverified `commit-receipt`
+/// handles), allowing normal domain tags like `"actor:BillingActor"`, `"receipt:stripe"`,
+/// `"scope:billing"`, and `"waiver"`.
 #[must_use]
 pub fn is_reserved_provenance_claim(claim: &str, allow_verified_commit_receipt: bool) -> bool {
     let low = claim.trim().to_ascii_lowercase();
@@ -98,6 +109,7 @@ pub fn is_reserved_provenance_claim(claim: &str, allow_verified_commit_receipt: 
         || low.starts_with("execution-receipt:")
         || low.starts_with("fix-")
         || low.starts_with("tree-")
+        || is_cross_repo_scope_claim(&low)
     {
         return true;
     }
@@ -234,7 +246,7 @@ pub fn prove_causal_chain(
 
 #[cfg(test)]
 mod tests {
-    use super::is_reserved_provenance_claim;
+    use super::{is_cross_repo_scope_claim, is_reserved_provenance_claim};
 
     #[test]
     fn reserved_provenance_claims_block_spoofs_and_allow_domain_tags() {
@@ -286,6 +298,46 @@ mod tests {
             assert!(
                 !is_reserved_provenance_claim(domain_tag, false),
                 "domain tag {domain_tag} must remain permitted"
+            );
+        }
+    }
+
+    #[test]
+    fn only_scopes_that_reach_other_repos_are_reserved() {
+        for wide in [
+            "scope:user",
+            "scope:global",
+            "scope:org:github.com/acme",
+            " Scope:User ",
+            "SCOPE:GLOBAL",
+            "Scope:Org:GitHub.com/Acme",
+        ] {
+            assert!(
+                is_cross_repo_scope_claim(wide),
+                "{wide} reaches other repos"
+            );
+            for allow_receipt in [false, true] {
+                assert!(
+                    is_reserved_provenance_claim(wide, allow_receipt),
+                    "{wide} must stay with the owner"
+                );
+            }
+        }
+        for label in [
+            "scope:billing",
+            "scope:src/user",
+            "scope:users",
+            "scope:org-chart",
+            "scope",
+            "org:github.com/acme",
+        ] {
+            assert!(
+                !is_cross_repo_scope_claim(label),
+                "{label} is a plain label"
+            );
+            assert!(
+                !is_reserved_provenance_claim(label, false),
+                "{label} must remain permitted"
             );
         }
     }

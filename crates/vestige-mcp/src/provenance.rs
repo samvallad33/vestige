@@ -194,7 +194,8 @@ fn check_object_claims(
                                 | "hard-constraint"
                                 | "standing-rule"
                                 | "verified"
-                        ) || low.starts_with("fix-"))
+                        ) || low.starts_with("fix-")
+                            || vestige_core::provenance::is_cross_repo_scope_claim(&low))
                     {
                         continue;
                     }
@@ -266,4 +267,43 @@ pub fn reject_reserved_provenance_claims_ext(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reject_reserved_provenance_claims_ext;
+    use serde_json::json;
+
+    #[test]
+    fn only_the_owner_can_make_a_memory_reach_other_repos() {
+        for scope in ["scope:user", "scope:global", "scope:org:github.com/acme"] {
+            let single = json!({ "content": "x", "tags": ["billing", scope] });
+            let batch = json!({ "items": [single.clone()] });
+            for raw in [&single, &batch] {
+                for receipt in [false, true] {
+                    for preflight in [false, true] {
+                        let refused =
+                            reject_reserved_provenance_claims_ext(raw, receipt, false, preflight);
+                        assert!(
+                            refused.as_ref().is_err_and(|e| {
+                                e.contains("PROVENANCE_CLAIM_REJECTED") && e.contains(scope)
+                            }),
+                            "an agent must not set {scope}: {refused:?}"
+                        );
+                    }
+                }
+                assert_eq!(
+                    reject_reserved_provenance_claims_ext(raw, false, true, false),
+                    Ok(()),
+                    "the owner may set {scope}"
+                );
+            }
+        }
+        let label = json!({ "content": "x", "tags": ["scope:billing"] });
+        assert_eq!(
+            reject_reserved_provenance_claims_ext(&label, false, false, false),
+            Ok(()),
+            "a plain scope label stays open to agents"
+        );
+    }
 }

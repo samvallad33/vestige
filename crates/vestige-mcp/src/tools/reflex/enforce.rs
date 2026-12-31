@@ -14,6 +14,8 @@ use super::*;
 mod citations;
 #[path = "enforce/coach.rs"]
 mod coach;
+#[path = "enforce/cross_repo.rs"]
+mod cross_repo;
 #[path = "enforce/debts.rs"]
 mod debts;
 #[path = "enforce/decide.rs"]
@@ -58,6 +60,8 @@ mod success;
 mod tool_kinds;
 pub(in crate::tools::reflex) use citations::*;
 pub use coach::*;
+pub(crate) use cross_repo::extract_contract_tags;
+use cross_repo::{attach_cross_repo_contract_walk, file_history_note};
 use debts::debts;
 pub(in crate::tools::reflex) use decide::*;
 use events::{

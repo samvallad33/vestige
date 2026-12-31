@@ -151,7 +151,8 @@ pub(super) fn strict_workflow_enabled(inp: &Input) -> bool {
 static WALK_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Option<String>>>> =
     std::sync::OnceLock::new();
 
-fn collect_auto_walk_targets(inp: &Input) -> Vec<String> {
+/// The files this call names, each as the folder of the repo it sits in and its path in that repo.
+fn collect_auto_walk_targets(inp: &Input) -> Vec<(String, String)> {
     let mut raw_paths = extract_all_candidate_paths(&inp.file, &inp.tool_input);
     if pairing::is_shell(&inp.tool) {
         let (shell_targets, _) =
@@ -162,56 +163,20 @@ fn collect_auto_walk_targets(inp: &Input) -> Vec<String> {
             }
         }
     }
-    let mut normed = Vec::new();
+    let mut targets: Vec<(String, String)> = Vec::new();
     for raw_path in raw_paths {
         let eff_cwd = target_repo_cwd(&raw_path, &inp.cwd);
         let norm = normalize_repo_path(&raw_path, &eff_cwd);
-        if !norm.is_empty() && !normed.iter().any(|p| p == &norm) {
-            normed.push(norm);
+        if norm.is_empty() {
+            continue;
+        }
+        // One spelling per repo, so a full and a relative path to the same file count once.
+        let target = (find_git_root_for(&eff_cwd).unwrap_or(eff_cwd), norm);
+        if !targets.contains(&target) {
+            targets.push(target);
         }
     }
-    normed
-}
-
-fn direct_file_receipt_summary(
-    storage: &Storage,
-    handle: &str,
-    norm: &str,
-    repo_scope: &RepoScope,
-) -> Option<String> {
-    let retired = match storage.superseded_node_ids() {
-        Ok(set) => set,
-        Err(err) => {
-            tracing::warn!(error = %err, handle = %handle, "auto-walk direct lookup failed loading superseded ids");
-            return None;
-        }
-    };
-    let mut top = Vec::new();
-    for id in storage.resolve_handle(handle).ids {
-        if retired.contains(&id) {
-            continue;
-        }
-        let Ok(Some(node)) = storage.get_node(&id) else {
-            continue;
-        };
-        if node.suppression_count > 0 || !node.is_currently_valid() || !repo_scope.matches(&node.tags) {
-            continue;
-        }
-        if !matches!(
-            node.node_type.as_str(),
-            "decision" | "pattern" | "event" | "rule"
-        ) {
-            continue;
-        }
-        let clipped = compact_trim(&node.content, 140);
-        if !clipped.is_empty() {
-            top.push(format!("{}: {clipped}", node.id));
-        }
-        if top.len() >= 3 {
-            break;
-        }
-    }
-    (!top.is_empty()).then(|| format!("Vestige Auto-Walk [file:{norm}]: {}", top.join(" | ")))
+    targets
 }
 
 fn attach_kernel_auto_walk(
@@ -229,6 +194,21 @@ fn attach_kernel_auto_walk(
         return;
     }
     let targets = collect_auto_walk_targets(inp);
+    attach_file_history(g, inp, storage, &targets, d);
+    // A command such as `curl` names a route but no file.
+    let here = targets
+        .first()
+        .map_or(inp.cwd.as_str(), |(repo_dir, _)| repo_dir.as_str());
+    attach_cross_repo_contract_walk(inp, storage.as_ref(), here, d);
+}
+
+fn attach_file_history(
+    g: &mut Global,
+    inp: &Input,
+    storage: &Arc<Storage>,
+    targets: &[(String, String)],
+    d: &mut HostDecision,
+) {
     if targets.is_empty() {
         return;
     }
@@ -236,15 +216,18 @@ fn attach_kernel_auto_walk(
     let canon_dir = dunce::canonicalize(storage.data_dir())
         .unwrap_or_else(|_| storage.data_dir().to_path_buf());
     let scope = "user";
-    let repo_scope = RepoScope::new(&inp.cwd);
-    let repo_key = repo_scope
-        .canonical_repo()
-        .unwrap_or_else(|| repo_scope.root_key());
     let cache = WALK_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    for norm in targets {
-        let cache_key = head_seq_opt.map(|seq| {
-            format!("{}:{scope}:{repo_key}:{seq}:{norm}", canon_dir.display())
-        });
+    let mut repo_scopes: HashMap<&str, RepoScope> = HashMap::new();
+    for (repo_dir, norm) in targets {
+        // The file's own repo decides, which is not always the one the session stands in.
+        let repo_scope = repo_scopes
+            .entry(repo_dir.as_str())
+            .or_insert_with(|| RepoScope::new(repo_dir));
+        let repo_key = repo_scope
+            .canonical_repo()
+            .unwrap_or_else(|| repo_scope.root_key());
+        let cache_key = head_seq_opt
+            .map(|seq| format!("{}:{scope}:{repo_key}:{seq}:{norm}", canon_dir.display()));
         let cached = match cache_key.as_ref() {
             Some(key) => match cache.lock() {
                 Ok(guard) => guard.get(key).cloned(),
@@ -255,137 +238,28 @@ fn attach_kernel_auto_walk(
         let summary = if let Some(hit) = cached {
             hit
         } else {
-            let handle = format!("file:{norm}");
-            let args = json!({
-                "from_handle": handle,
-                "scan_limit": 25,
-                "detail_level": "brief",
-            });
-            let walk_res = crate::tools::retrotrace::recorded_backward_walk(storage, Some(args));
-            let (computed, should_cache) = match walk_res {
-                Ok(val) => {
-                    let from_walk = val
-                        .get("causes")
-                        .and_then(Value::as_array)
-                        .filter(|causes| !causes.is_empty())
-                        .and_then(|causes| {
-                            let top: Vec<String> = causes
-                                .iter()
-                                .take(3)
-                                .filter_map(|c| {
-                                    let id = c.get("id").and_then(Value::as_str).unwrap_or("?");
-                                    let text = c
-                                        .get("summary")
-                                        .or_else(|| c.get("content"))
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("");
-                                    let clipped = compact_trim(text, 140);
-                                    (!clipped.is_empty()).then(|| format!("{id}: {clipped}"))
-                                })
-                                .collect();
-                            (!top.is_empty()).then(|| {
-                                format!("Vestige Auto-Walk [file:{norm}]: {}", top.join(" | "))
-                            })
-                        });
-                    let resolved = from_walk.or_else(|| {
-                        direct_file_receipt_summary(storage.as_ref(), &handle, &norm, &repo_scope)
-                    });
-                    (resolved, true)
+            match file_history_note(storage, norm, repo_scope) {
+                Ok(computed) => {
+                    if let Some(key) = cache_key
+                        && let Ok(mut guard) = cache.lock()
+                    {
+                        if guard.len() > 256 {
+                            guard.clear();
+                        }
+                        guard.insert(key, computed.clone());
+                    }
+                    computed
                 }
                 Err(err) => {
-                    tracing::warn!(error = %err, handle = %handle, "kernel auto-walk failed");
-                    (None, false)
+                    tracing::warn!(error = %err, file = %norm, "kernel auto-walk failed");
+                    None
                 }
-            };
-            if should_cache
-                && let Some(key) = cache_key
-                && let Ok(mut guard) = cache.lock()
-            {
-                if guard.len() > 256 {
-                    guard.clear();
-                }
-                guard.insert(key, computed.clone());
             }
-            computed
         };
         if let Some(line) = summary {
             let s = g.session(&inp.session);
-            push_unique(&mut s.ledger.walked_targets, &norm);
+            push_unique(&mut s.ledger.walked_targets, norm);
             d.rewrite_notes.push(line);
-        }
-    }
-    attach_cross_repo_contract_walk(inp, storage.as_ref(), &repo_scope, d);
-}
-
-fn attach_cross_repo_contract_walk(
-    inp: &Input,
-    storage: &Storage,
-    repo_scope: &RepoScope,
-    d: &mut HostDecision,
-) {
-    let payload = extract_payload_text(
-        &inp.tool_input,
-        &["content", "new_string", "new_text", "new_str", "command", "CommandLine"],
-        "ReplacementContent",
-        &NEW_TEXT_KEYS,
-    );
-    let mut scan = inp.command.clone();
-    if let Some(body) = payload {
-        if !scan.is_empty() {
-            scan.push('\n');
-        }
-        scan.push_str(&body);
-    }
-    let contracts = extract_contract_tags(&scan);
-    if contracts.is_empty() {
-        return;
-    }
-    let retired = storage.superseded_node_ids().unwrap_or_default(); // SILENT-OK: cross-repo contract hint is optional context
-    let cur_org = repo_scope.canonical_org();
-    for contract in contracts.into_iter().take(3) {
-        let mut hits = Vec::new();
-        for id in storage.resolve_handle(&contract).ids {
-            if retired.contains(&id) {
-                continue;
-            }
-            let Ok(Some(node)) = storage.get_node(&id) else {
-                continue;
-            };
-            if node.suppression_count > 0 || !node.is_currently_valid() {
-                continue;
-            }
-            // Only surface cross-repo contracts from *other* repos (same-org when known).
-            if repo_scope.matches(&node.tags) {
-                continue;
-            }
-            if let Some(org) = cur_org {
-                let node_org = node
-                    .tags
-                    .iter()
-                    .find_map(|t| t.strip_prefix("org:"))
-                    .map(|s| s.trim().to_ascii_lowercase());
-                if node_org.as_deref().is_some_and(|no| no != org) {
-                    continue;
-                }
-            }
-            let origin_repo = node
-                .tags
-                .iter()
-                .find_map(|t| t.strip_prefix("repo:"))
-                .unwrap_or("other-repo");
-            let clipped = compact_trim(&node.content, 140);
-            if !clipped.is_empty() {
-                hits.push(format!("{id} [{origin_repo}]: {clipped}"));
-            }
-            if hits.len() >= 2 {
-                break;
-            }
-        }
-        if !hits.is_empty() {
-            d.rewrite_notes.push(format!(
-                "Vestige Cross-Repo Contract [{contract}]: {}",
-                hits.join(" | ")
-            ));
         }
     }
 }
@@ -560,6 +434,10 @@ pub(super) fn cmd_rule_deny_reason(inp: &Input, storage: &Storage) -> Option<Str
     }
     None
 }
+
+#[cfg(test)]
+#[path = "fence_tests.rs"]
+mod cross_repo_tests;
 
 #[cfg(test)]
 mod tests {

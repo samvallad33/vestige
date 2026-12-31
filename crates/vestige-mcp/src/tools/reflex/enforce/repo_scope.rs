@@ -234,7 +234,10 @@ pub(crate) fn normalize_git_remote_url(raw: &str) -> Option<(String, Option<Stri
         .replace('\\', "/")
         .trim_matches('/')
         .to_ascii_lowercase();
-    let without_git = cleaned.strip_suffix(".git").unwrap_or(&cleaned).trim_end_matches('/');
+    let without_git = cleaned
+        .strip_suffix(".git")
+        .unwrap_or(&cleaned)
+        .trim_end_matches('/');
     if without_git.is_empty() || !without_git.contains('/') {
         return None;
     }
@@ -272,52 +275,6 @@ pub(crate) fn canonical_git_remote_for_root(repo_root: &str) -> Option<(String, 
     None
 }
 
-/// Extract shared cross-repo API route contract tags (e.g., `contract:/api/fx/settle`,
-/// `contract:/v1/checkout`) from decision or edit text so RSB and Auto-Walk connect
-/// backend and frontend repos automatically inside one global store.
-pub(crate) fn extract_contract_tags(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for raw_tok in text.split(|c: char| {
-        c.is_whitespace() || matches!(c, '\"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';')
-    }) {
-        let candidate = raw_tok
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("")
-            .trim_end_matches(['.', ':', '!']);
-        let is_api_prefix = candidate.starts_with("/api/")
-            || candidate.starts_with("/v1/")
-            || candidate.starts_with("/v2/")
-            || candidate.starts_with("/v3/")
-            || candidate.starts_with("/graphql");
-        if !is_api_prefix || candidate.len() < 5 || candidate.len() > 96 {
-            continue;
-        }
-        let lower = candidate.to_ascii_lowercase();
-        let norm = lower.trim_end_matches('/');
-        if norm.len() < 5
-            || norm.ends_with(".js")
-            || norm.ends_with(".ts")
-            || norm.ends_with(".css")
-            || norm.ends_with(".png")
-            || norm.ends_with(".svg")
-            || !norm
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b':'))
-        {
-            continue;
-        }
-        let tag = format!("contract:{norm}");
-        if !out.iter().any(|existing| existing == &tag) {
-            out.push(tag);
-            if out.len() >= 8 {
-                break;
-            }
-        }
-    }
-    out
-}
-
 pub(super) struct RepoHere {
     pub(super) raw_root: String,
     pub(super) cwd_canon: String,
@@ -337,8 +294,8 @@ impl RepoScope {
         let cwd_canon = canonicalize_deepest_path(&lexical_collapse_slashes(cwd.trim()));
         let root = normalize_repo_tag_path(&raw_root);
         let worktree_parent = worktree_parent_root(&raw_root);
-        let (canonical_repo, canonical_org) = canonical_git_remote_for_root(&raw_root)
-            .map_or((None, None), |(r, o)| (Some(r), o));
+        let (canonical_repo, canonical_org) =
+            canonical_git_remote_for_root(&raw_root).map_or((None, None), |(r, o)| (Some(r), o));
         let leaf = Path::new(&root)
             .file_name()
             .and_then(|s| s.to_str())
@@ -358,15 +315,11 @@ impl RepoScope {
     }
 
     pub(crate) fn canonical_repo(&self) -> Option<&str> {
-        self.here
-            .as_ref()
-            .and_then(|h| h.canonical_repo.as_deref())
+        self.here.as_ref().and_then(|h| h.canonical_repo.as_deref())
     }
 
     pub(crate) fn canonical_org(&self) -> Option<&str> {
-        self.here
-            .as_ref()
-            .and_then(|h| h.canonical_org.as_deref())
+        self.here.as_ref().and_then(|h| h.canonical_org.as_deref())
     }
 
     pub(crate) fn raw_root(&self) -> Option<&str> {

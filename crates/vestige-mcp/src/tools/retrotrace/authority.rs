@@ -228,7 +228,7 @@ pub(super) fn duplicate_echo_original(node: &KnowledgeNode) -> Option<String> {
     (!id.is_empty() && id != node.id).then(|| id.to_string())
 }
 
-pub(super) fn newest_original_node_id(
+pub(crate) fn newest_original_node_id(
     storage: &Storage,
     ids: &[String],
     scope_filter: Option<&str>,
