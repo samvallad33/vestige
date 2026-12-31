@@ -386,7 +386,7 @@ mod tests {
         let filler = format!("note {}", "x".repeat(560));
         let alert = format!("Paired fix: {}", "y".repeat(120));
         let (text, _) = compose(&mut g, &inp, &[filler, alert.clone()]);
-        assert!(!text.is_empty());
+        assert_ne!(text, "");
         assert!(
             g.session("s-budget").notes.contains(&alert) || text.contains("Paired fix:"),
             "critical Paired fix line must be truncated or re-queued, never silently dropped: text={text:?} notes={:?}",

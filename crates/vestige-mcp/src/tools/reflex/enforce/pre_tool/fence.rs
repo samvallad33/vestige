@@ -460,7 +460,7 @@ mod tests {
         no_enf_inp.no_enforce = true;
         let mut d = HostDecision::default();
         attach_kernel_auto_walk(&mut g, &no_enf_inp, &storage, &mut d);
-        assert!(d.rewrite_notes.is_empty());
+        assert_eq!(d.rewrite_notes, Vec::<String>::new());
         assert!(
             g.sessions
                 .get("s-fence-autowalk")
@@ -471,7 +471,7 @@ mod tests {
         let empty_inp = mk_input("Read", "src/no_history.rs", "", &cwd, json!({}));
         let mut d_empty = HostDecision::default();
         attach_kernel_auto_walk(&mut g, &empty_inp, &storage, &mut d_empty);
-        assert!(d_empty.rewrite_notes.is_empty());
+        assert_eq!(d_empty.rewrite_notes, Vec::<String>::new());
         assert!(
             g.sessions
                 .get("s-fence-autowalk")
@@ -497,7 +497,7 @@ mod tests {
         let sh_inp = mk_input("Bash", "", "echo x > src/alpha.rs", &cwd, json!({}));
         let mut d_sh = HostDecision::default();
         attach_kernel_auto_walk(&mut g, &sh_inp, &storage, &mut d_sh);
-        assert!(!d_sh.rewrite_notes.is_empty());
+        assert_ne!(d_sh.rewrite_notes, Vec::<String>::new());
         Ok(())
     }
 }
