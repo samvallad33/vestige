@@ -58,11 +58,7 @@ pub(super) fn pre_tool_decision(
         d.deny_pre_tool(reason);
         return;
     }
-    let is_blind_file_read = !is_vestige_tool_name(&inp.tool)
-        && matches!(
-            tool_leaf(&inp.tool).to_ascii_lowercase().as_str(),
-            "read" | "read_file" | "view_file"
-        );
+    let is_blind_file_read = fence::is_blind_file_read_tool(&inp.tool);
     if !inp.no_enforce
         && fence::strict_workflow_enabled(inp)
         && (is_mutating_edit_or_write || is_blind_file_read)

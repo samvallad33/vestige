@@ -1670,6 +1670,9 @@ fn run_dispatch_cmd(args: &[String]) {
                 Ok(dirs) => !dirs.is_empty(),
                 Err(broken) => !broken.dirs.is_empty(),
             };
+            let prompt_started = Instant::now();
+            let prompt_budget_ms: u64 = if rt_lower == "cursor" { 4_000 } else { 9_500 };
+            let shared_deadline = prompt_started + Duration::from_millis(prompt_budget_ms);
             let has_store_to_query = data_dir.join("log").is_dir() || has_extra_stores;
             if !is_mid_turn_preinvocation
                 && !session_id.is_empty()
@@ -1680,7 +1683,6 @@ fn run_dispatch_cmd(args: &[String]) {
                 eprintln!("vestige-hook: daemon autostart failed on UserPromptSubmit: {err}");
             }
             if !session_id.is_empty() && data_dir.join(".serve.endpoint").is_file() {
-                let shared_deadline = Instant::now() + Duration::from_millis(8_000);
                 let remaining_ms = || -> u64 {
                     u64::try_from(
                         shared_deadline
@@ -1688,7 +1690,7 @@ fn run_dispatch_cmd(args: &[String]) {
                             .as_millis(),
                     )
                     .unwrap_or(0)
-                    .min(8_000)
+                    .min(prompt_budget_ms)
                 };
                 if agy_compacted {
                     let rem_pre = remaining_ms().min(1_500);
@@ -1793,7 +1795,8 @@ fn run_dispatch_cmd(args: &[String]) {
                     ctx_parts.push(rc);
                 }
                 let rem2 = remaining_ms();
-                if rem2 > 0
+                if !is_mid_turn_preinvocation
+                    && rem2 > 0
                     && let Ok((mem_opt, mem_sys)) = try_daemon_prompt_memory(
                         &data_dir,
                         &session_id,
@@ -1842,9 +1845,10 @@ fn run_dispatch_cmd(args: &[String]) {
             } else {
                 format_dispatch_context(&rt_lower, "UserPromptSubmit", &combined)
             };
-            if (ctx_out.is_none() || rt_lower == "cursor")
+            if ctx_out.is_none()
                 && !daemon_answered
                 && !combined.trim().is_empty()
+                && rt_lower != "copilot"
             {
                 sys_msgs.push(combined);
             }
@@ -2604,7 +2608,27 @@ fn run_dispatch_cmd(args: &[String]) {
                 "error": fwd_error_str,
                 "exit_code": exit_code_val,
             });
-            match try_daemon_reflex_detailed(&data_dir, &rfx_params, 3_500, 0) {
+            let event_budget_ms: u64 = if canonical_ev == "PreCompact" {
+                if rt_lower == "cursor" { 3_800 } else { 6_000 }
+            } else {
+                3_500
+            };
+            let event_deadline = Instant::now() + Duration::from_millis(event_budget_ms);
+            let event_rem_ms = || -> u64 {
+                u64::try_from(
+                    event_deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis(),
+                )
+                .unwrap_or(0)
+                .min(event_budget_ms)
+            };
+            let first_rpc_ms = if canonical_ev == "PreCompact" && rt_lower == "cursor" {
+                event_rem_ms().min(1_800)
+            } else {
+                event_rem_ms().min(3_500)
+            };
+            match try_daemon_reflex_detailed(&data_dir, &rfx_params, first_rpc_ms, 0) {
                 DaemonRpcResult::Ok(rfx) => {
                     if matches!(forward_ev, "PostToolUse" | "PostToolUseFailure") {
                         record_ablate_post_tool_use_with_input(
@@ -2627,29 +2651,40 @@ fn run_dispatch_cmd(args: &[String]) {
                             "opencode" | "cursor" | "copilot" | "gemini" | "gemini-cli" | "cline"
                         )
                     {
-                        let ss_compact = json!({
-                            "event": "SessionStart",
-                            "source": "compact",
-                            "session": session_id,
-                            "cwd": cwd,
-                            "host": runtime,
-                            "agent": req.agent_id.as_deref().unwrap_or(""),
-                        });
-                        match try_daemon_reflex_detailed(&data_dir, &ss_compact, 1_500, 0) {
-                            DaemonRpcResult::Ok(_) => {}
-                            DaemonRpcResult::ErrorReply(msg)
-                            | DaemonRpcResult::Unreachable(msg)
-                            | DaemonRpcResult::Timeout(msg)
-                            | DaemonRpcResult::BadReply(msg) => {
-                                eprintln!(
-                                    "vestige-hook: synthetic SessionStart(compact) on PreCompact failed: {msg}"
-                                );
+                        let rem_ss = event_rem_ms().min(1_200);
+                        if rem_ss > 0 {
+                            let ss_compact = json!({
+                                "event": "SessionStart",
+                                "source": "compact",
+                                "session": session_id,
+                                "cwd": cwd,
+                                "host": runtime,
+                                "agent": req.agent_id.as_deref().unwrap_or(""),
+                            });
+                            match try_daemon_reflex_detailed(&data_dir, &ss_compact, rem_ss, 0) {
+                                DaemonRpcResult::Ok(_) => {}
+                                DaemonRpcResult::ErrorReply(msg)
+                                | DaemonRpcResult::Unreachable(msg)
+                                | DaemonRpcResult::Timeout(msg)
+                                | DaemonRpcResult::BadReply(msg) => {
+                                    eprintln!(
+                                        "vestige-hook: synthetic SessionStart(compact) on PreCompact failed: {msg}"
+                                    );
+                                }
                             }
                         }
-                        if matches!(
-                            rt_lower.as_str(),
-                            "opencode" | "cline" | "cursor" | "copilot"
-                        ) {
+                        let rem_pull = event_rem_ms().min(1_200);
+                        if rem_pull > 0
+                            && matches!(
+                                rt_lower.as_str(),
+                                "opencode"
+                                    | "cline"
+                                    | "cursor"
+                                    | "copilot"
+                                    | "gemini"
+                                    | "gemini-cli"
+                            )
+                        {
                             let pull_restore = json!({
                                 "event": "UserPromptSubmit",
                                 "session": session_id,
@@ -2660,7 +2695,7 @@ fn run_dispatch_cmd(args: &[String]) {
                                 "agent": req.agent_id.as_deref().unwrap_or(""),
                             });
                             if let DaemonRpcResult::Ok(pull_rfx) =
-                                try_daemon_reflex_detailed(&data_dir, &pull_restore, 1_500, 0)
+                                try_daemon_reflex_detailed(&data_dir, &pull_restore, rem_pull, 0)
                                 && let Some(ac) = pull_rfx
                                     .pointer("/hookSpecificOutput/additionalContext")
                                     .or_else(|| pull_rfx.get("context"))
@@ -2669,7 +2704,10 @@ fn run_dispatch_cmd(args: &[String]) {
                                     .filter(|s| !s.is_empty())
                             {
                                 restored_compact_ctx = ac.to_string();
-                                if matches!(rt_lower.as_str(), "cursor" | "copilot") {
+                                if matches!(
+                                    rt_lower.as_str(),
+                                    "cursor" | "copilot" | "gemini" | "gemini-cli"
+                                ) {
                                     queue_pending_read_ctx(
                                         &data_dir,
                                         &session_id,
@@ -3098,7 +3136,10 @@ fn run_dispatch_cmd(args: &[String]) {
                         })
                         .flatten();
                     let ctx_out = read_ctx.and_then(|ctx| {
-                        if matches!(rt_lower.as_str(), "antigravity" | "agy") {
+                        if matches!(
+                            rt_lower.as_str(),
+                            "antigravity" | "agy" | "gemini" | "gemini-cli"
+                        ) {
                             queue_pending_read_ctx(&data_dir, &session_id, &ctx);
                         }
                         format_dispatch_context(&rt_lower, "PreToolUse", &ctx)
@@ -3173,7 +3214,10 @@ fn run_dispatch_cmd(args: &[String]) {
                         })
                         .flatten();
                     let ctx_out = read_ctx.and_then(|ctx| {
-                        if matches!(rt_lower.as_str(), "antigravity" | "agy") {
+                        if matches!(
+                            rt_lower.as_str(),
+                            "antigravity" | "agy" | "gemini" | "gemini-cli"
+                        ) {
                             queue_pending_read_ctx(&data_dir, &session_id, &ctx);
                         }
                         format_dispatch_context(&rt_lower, "PreToolUse", &ctx)

@@ -184,6 +184,7 @@ pub(in crate::tools::reflex) async fn on_event(
                                     fix,
                                     command: redact(&inp.command),
                                     words: open.words.clone(),
+                                    repo: repo_key(&inp.cwd),
                                     files: open.edited,
                                     ts: now_rfc3339_secs(),
                                 },
@@ -239,18 +240,27 @@ pub(in crate::tools::reflex) fn pre_tool_warning(g: &Global, inp: &Input) -> Opt
         );
         return Some(trim_chars(&raw, 240));
     }
-    if words.is_empty() && norm_file.is_empty() {
+    let is_shell_tool = is_shell(&inp.tool);
+    let caller_repo = repo_key(&inp.cwd);
+    let norm_cmd = if is_shell_tool && !inp.command.trim().is_empty() {
+        super::super::spiral::normalize_for_rerun(&inp.command)
+    } else {
+        String::new()
+    };
+    if norm_cmd.is_empty() && norm_file.is_empty() {
         return None;
     }
     let (_, fx) = g.p.fixes.iter().rev().find(|(_, fx)| {
-        let words_match = !words.is_empty()
-            && if fx.words.is_empty() {
-                words_of(&inp.tool, &fx.command) == words
-            } else {
-                fx.words == words
-            };
+        if !caller_repo.is_empty() && fx.repo != caller_repo {
+            return false;
+        }
+        let cmd_match = is_shell_tool
+            && !norm_cmd.is_empty()
+            && !fx.command.trim().is_empty()
+            && (super::super::spiral::normalize_for_rerun(&fx.command) == norm_cmd
+                || super::super::spiral::is_rerun(&fx.command, &inp.command));
         let file_match = !norm_file.is_empty() && fx.files.iter().any(|f| f == &norm_file);
-        words_match || file_match
+        cmd_match || file_match
     })?;
     if g.sessions
         .get(&inp.session)
@@ -313,6 +323,7 @@ mod tests {
                 fix: "mem-0000000000000002".into(),
                 command: "cargo test -p vestige-mcp --lib".into(),
                 words: "cargo test".into(),
+                repo: String::new(),
                 files: vec!["src/lib.rs".into()],
                 ts: "2026-12-30T00:00:00Z".into(),
             },
@@ -339,5 +350,54 @@ mod tests {
         assert!(msg.starts_with("Paired fix:"), "got: {msg}");
         assert!(msg.contains("cargo test -p vestige-mcp --lib"));
         assert!(msg.len() <= 240);
+
+        upsert(
+            &mut g.p.fixes,
+            "sig-edit-repo-a",
+            Fix {
+                failure: "mem-0000000000000010".into(),
+                fix: "mem-0000000000000011".into(),
+                command: String::new(),
+                words: "Edit".into(),
+                repo: "/workspace/repo-a".into(),
+                files: vec!["src/main.rs".into()],
+                ts: "2026-12-30T00:00:00Z".into(),
+            },
+            MAX_FIXES,
+        );
+        let unrelated_edit = Input {
+            event: "PreToolUse".into(),
+            session: "s-pair".into(),
+            tool: "Edit".into(),
+            file: "/workspace/repo-a/src/other.rs".into(),
+            cwd: "/workspace/repo-a".into(),
+            ..Input::default()
+        };
+        assert!(pre_tool_warning(&g, &unrelated_edit).is_none());
+
+        let cross_repo_edit = Input {
+            event: "PreToolUse".into(),
+            session: "s-pair".into(),
+            tool: "Edit".into(),
+            file: "/workspace/repo-b/src/main.rs".into(),
+            cwd: "/workspace/repo-b".into(),
+            ..Input::default()
+        };
+        assert!(pre_tool_warning(&g, &cross_repo_edit).is_none());
+
+        let same_repo_edit = Input {
+            event: "PreToolUse".into(),
+            session: "s-pair".into(),
+            tool: "Edit".into(),
+            file: "/workspace/repo-a/src/main.rs".into(),
+            cwd: "/workspace/repo-a".into(),
+            ..Input::default()
+        };
+        assert!(pre_tool_warning(&g, &same_repo_edit).is_some());
+
+        assert_eq!(
+            mask(r"error in C:\Users\dev\repo\src\main.rs"),
+            "error in <path>"
+        );
     }
 }

@@ -28,8 +28,23 @@ pub(super) struct Fix {
     pub command: String,
     #[serde(default)]
     pub words: String,
+    #[serde(default)]
+    pub repo: String,
     pub files: Vec<String>,
     pub ts: String,
+}
+
+pub(super) fn repo_key(cwd: &str) -> String {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let root =
+        super::witness::repo_root(Path::new(trimmed)).unwrap_or_else(|| PathBuf::from(trimmed));
+    root.to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -106,7 +121,7 @@ pub(super) fn words_of(tool: &str, command: &str) -> String {
 pub(super) fn mask(line: &str) -> String {
     line.split_whitespace()
         .map(|w| {
-            if w.contains('/') || w.starts_with('~') {
+            if w.contains('/') || w.contains('\\') || w.starts_with('~') {
                 "<path>".to_string()
             } else if w.len() >= 7 && w.chars().all(|c| c.is_ascii_hexdigit()) {
                 "<hex>".to_string()

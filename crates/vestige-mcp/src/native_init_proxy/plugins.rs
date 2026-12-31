@@ -157,17 +157,30 @@ pub(super) fn install_cline_hook_scripts(
             let ps_path = hooks_dir.join(format!("{ev}.ps1"));
             let hook_ps = hook_bin.display().to_string().replace('\'', "''");
             let data_ps = data_dir.display().to_string().replace('\'', "''");
-            let ps_fallback = if ev == "PreToolUse" {
-                r#"Write-Output '{"cancel":true,"errorMessage":"Vestige PreToolUse hook failed (fail-closed)."}'"#
+            let (ps_fallback, ps_fail_code) = if ev == "PreToolUse" {
+                (
+                    r#"Write-Output '{"cancel":true,"errorMessage":"Vestige PreToolUse hook failed (fail-closed)."}'"#,
+                    2,
+                )
             } else {
-                "Write-Output '{}'"
+                ("Write-Output '{}'", 0)
             };
             let ps_script = format!(
-                "# vestige-managed-cline-hook
+                r#"# vestige-managed-cline-hook
+[Console]::InputEncoding = [System.Text.Encoding]::UTF8
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$hookBin = '{hook_ps}'
+if (-not (Test-Path -LiteralPath $hookBin -PathType Leaf)) {{ {ps_fallback}; exit {ps_fail_code} }}
 $inputText = [Console]::In.ReadToEnd()
-$inputText | & '{hook_ps}' dispatch cline {ev} --data-dir '{data_ps}' --with-reflex
-if ($LASTEXITCODE -ne 0) {{ {ps_fallback} }}
-"
+$out = $inputText | & $hookBin dispatch cline {ev} --data-dir '{data_ps}' --with-reflex
+$code = $LASTEXITCODE
+if ($null -ne $out -and ($out -join "`n").Trim().Length -gt 0) {{
+  $out -join "`n"
+  exit $code
+}}
+if ($code -ne 0) {{ {ps_fallback}; exit {ps_fail_code} }}
+exit 0
+"#
             );
             write_text_file(
                 &ps_path,
@@ -189,14 +202,15 @@ pub(super) fn uninstall_cline_hook_scripts(
     changes: &mut Vec<NativeInitFileChange>,
 ) -> Result<(), String> {
     for &ev in CLINE_EVENTS {
-        let script_path = hooks_dir.join(ev);
-        if script_path.is_file()
-            && let Ok(raw) = fs::read_to_string(&script_path)
-            && (raw.contains("vestige-managed-cline-hook")
-                || raw.contains("vestige-hook")
-                || raw.contains("vestige-bridge"))
-        {
-            remove_file_if_present(&script_path, "cline", "uninstall_hook", dry_run, changes)?;
+        for candidate in [hooks_dir.join(ev), hooks_dir.join(format!("{ev}.ps1"))] {
+            if candidate.is_file()
+                && let Ok(raw) = fs::read_to_string(&candidate)
+                && (raw.contains("vestige-managed-cline-hook")
+                    || raw.contains("vestige-hook")
+                    || raw.contains("vestige-bridge"))
+            {
+                remove_file_if_present(&candidate, "cline", "uninstall_hook", dry_run, changes)?;
+            }
         }
     }
     Ok(())
@@ -394,7 +408,7 @@ export default {{
           tool_name: event?.tool || "",
           tool_input: event?.input || event?.args || {{}},
           error: isErr ? String(event?.error || event?.metadata?.error || "tool failed") : undefined,
-          tool_response: {{ exit_code: exitCode, stdout: String(event?.result?.output || event?.result?.content || event?.output || "") }},
+          tool_response: {{ exit_code: exitCode, stdout: String(event?.result?.output || (Array.isArray(event?.result?.content) ? event.result.content.map((c) => (typeof c === "string" ? c : (c?.text ?? JSON.stringify(c)))).join("\n") : (event?.result?.content || event?.output || ""))) }},
           cwd,
         }}, cwd);
       }});

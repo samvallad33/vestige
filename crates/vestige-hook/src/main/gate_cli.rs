@@ -88,9 +88,14 @@ pub(super) fn format_dispatch_context(
             ) {
                 None
             } else {
+                let gemini_ev = match canonical_ev {
+                    "UserPromptSubmit" => "BeforeAgent",
+                    "PostToolUse" | "PostToolUseFailure" => "AfterTool",
+                    other => other,
+                };
                 Some(json!({
                     "hookSpecificOutput": {
-                        "hookEventName": canonical_ev,
+                        "hookEventName": gemini_ev,
                         "additionalContext": truncate_chars(ctx_text, CLAUDE_MAX_ADDITIONAL_CONTEXT_CHARS)
                     }
                 }))

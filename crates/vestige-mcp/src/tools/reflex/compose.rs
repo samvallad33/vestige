@@ -274,6 +274,9 @@ pub(super) fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, 
                 }
                 text.push_str(line.get(..end).unwrap_or(""));
                 text.push_str("...");
+                if let Some(d) = d16 {
+                    told.push(d);
+                }
             } else {
                 skipped_count += 1;
                 if is_critical && !s.notes.contains(&line) && !requeue.contains(&line) {

@@ -263,6 +263,15 @@ pub(super) fn attach_system_message_for_dialect(
     let Some(sm) = sys_msg.map(str::trim).filter(|s| !s.is_empty()) else {
         return out_val;
     };
+    if (rt_lower == "copilot"
+        && matches!(
+            canonical_ev,
+            "UserPromptSubmit" | "PreCompact" | "PostCompact"
+        ))
+        || (rt_lower == "cursor" && matches!(canonical_ev, "PreCompact" | "PostCompact"))
+    {
+        return out_val;
+    }
     if matches!(rt_lower, "antigravity" | "agy") {
         if matches!(
             canonical_ev,

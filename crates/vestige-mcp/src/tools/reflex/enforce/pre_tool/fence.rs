@@ -123,6 +123,23 @@ pub(super) fn check_command_permit_or_repeat(
     false
 }
 
+pub(super) fn is_blind_file_read_tool(tool: &str) -> bool {
+    !is_vestige_tool_name(tool)
+        && matches!(
+            tool_leaf(tool).to_ascii_lowercase().as_str(),
+            "read"
+                | "read_file"
+                | "read_files"
+                | "read_resource"
+                | "view"
+                | "view_file"
+                | "view_file_outline"
+                | "view_code_item"
+                | "open_file"
+                | "cat"
+        )
+}
+
 pub(super) fn strict_workflow_enabled(inp: &Input) -> bool {
     inp.strict_workflow_override.unwrap_or_else(|| {
         std::env::var("VESTIGE_STRICT_WORKFLOW").as_deref() != Ok("0")
@@ -369,7 +386,11 @@ pub(super) fn cmd_rule_deny_reason(g: &Global, inp: &Input, storage: &Storage) -
                 && node.suppression_count == 0
                 && node.is_currently_valid()
             {
-                let is_authority = node.node_type == "rule";
+                let is_authority = node.node_type == "rule"
+                    || node
+                        .tags
+                        .iter()
+                        .any(|t| matches!(t.as_str(), "owner-directive" | "pinned"));
                 let lower = node.content.to_ascii_lowercase();
                 let is_prohibition = [
                     "never ",

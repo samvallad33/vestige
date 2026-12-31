@@ -69,11 +69,51 @@ fn dispatch_dialects_enforce_flags_and_offline_fail_open_contracts() {
             "offline PreInvocation failed for {rt}"
         );
         let shown = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            shown.contains("forbidden_phrase_xyz")
-                && shown.contains("Vestige server is unreachable"),
-            "offline PreInvocation must show the saved rule and say the server is unreachable for {rt}: {shown}"
-        );
+        if rt == "cursor" {
+            assert!(
+                shown.contains("\"continue\":true")
+                    && shown.contains("Vestige server is unreachable"),
+                "offline PreInvocation for cursor must continue and report unreachable: {shown}"
+            );
+            let queued_dir = data_dir.join("reflex").join("pending_read_ctx");
+            let queued = std::fs::read_dir(&queued_dir)
+                .ok()
+                .and_then(|it| {
+                    it.filter_map(Result::ok)
+                        .find(|e| e.path().extension().and_then(|s| s.to_str()) == Some("txt"))
+                })
+                .and_then(|e| std::fs::read_to_string(e.path()).ok())
+                .unwrap_or_default();
+            assert!(
+                queued.contains("forbidden_phrase_xyz"),
+                "offline PreInvocation for cursor must queue saved rules for preToolUse drain: {queued}"
+            );
+        } else if rt == "copilot" {
+            assert_eq!(
+                shown.trim(),
+                "",
+                "offline PreInvocation for copilot must not emit ignored stdout: {shown}"
+            );
+            let queued_dir = data_dir.join("reflex").join("pending_read_ctx");
+            let queued = std::fs::read_dir(&queued_dir)
+                .ok()
+                .and_then(|it| {
+                    it.filter_map(Result::ok)
+                        .find(|e| e.path().extension().and_then(|s| s.to_str()) == Some("txt"))
+                })
+                .and_then(|e| std::fs::read_to_string(e.path()).ok())
+                .unwrap_or_default();
+            assert!(
+                queued.contains("forbidden_phrase_xyz"),
+                "offline PreInvocation for copilot must queue saved rules for postToolUse drain: {queued}"
+            );
+        } else {
+            assert!(
+                shown.contains("forbidden_phrase_xyz")
+                    && shown.contains("Vestige server is unreachable"),
+                "offline PreInvocation must show the saved rule and say the server is unreachable for {rt}: {shown}"
+            );
+        }
     }
 
     // 2. Dialect-native PreToolUse deny wire formats across Claude, Cursor, Gemini, Cline, Copilot, Antigravity, and Windsurf.
