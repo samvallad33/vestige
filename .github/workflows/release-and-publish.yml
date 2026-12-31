@@ -459,6 +459,82 @@ jobs:
             io.artifacthub.package.license=AGPL-3.0-only
           tags: ${{ steps.meta.outputs.tags }}
 
+  publish-npm:
+    name: Publish npm packages (vestige-mcp-server + @vestige/mcp-*)
+    needs: [preflight, github-release]
+    if: ${{ inputs.dry_run != true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.preflight.outputs.checkout_ref }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download all platform release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-asset-*
+          path: dist/assets
+          merge-multiple: true
+
+      - name: Unpack platform binaries into @vestige/mcp-* packages
+        run: |
+          set -euo pipefail
+          unpack_tar() {
+            archive="$1"
+            pkg_dir="$2"
+            mkdir -p "${pkg_dir}/bin"
+            tar -xzf "${archive}" -C "${pkg_dir}/bin"
+            chmod +x "${pkg_dir}/bin/"*
+          }
+          unpack_tar "dist/assets/vestige-mcp-aarch64-apple-darwin.tar.gz" "packages/mcp-darwin-arm64"
+          unpack_tar "dist/assets/vestige-mcp-x86_64-apple-darwin.tar.gz" "packages/mcp-darwin-x64"
+          unpack_tar "dist/assets/vestige-mcp-x86_64-unknown-linux-gnu.tar.gz" "packages/mcp-linux-x64"
+          unpack_tar "dist/assets/vestige-mcp-aarch64-unknown-linux-gnu.tar.gz" "packages/mcp-linux-arm64"
+          mkdir -p "packages/mcp-win32-x64/bin"
+          unzip -qo "dist/assets/vestige-mcp-x86_64-pc-windows-msvc.zip" -d "packages/mcp-win32-x64/bin"
+
+      - name: Publish @vestige/mcp-* platform packages and vestige-mcp-server
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "NPM_TOKEN secret is not configured; skipping npm publish."
+            exit 0
+          fi
+          publish_if_missing() {
+            pkg_dir="$1"
+            pkg_name="$(node -p "require('./${pkg_dir}/package.json').name")"
+            pkg_ver="$(node -p "require('./${pkg_dir}/package.json').version")"
+            if [ "${pkg_ver}" != "${RELEASE_VERSION}" ]; then
+              echo "Version mismatch in ${pkg_dir}: ${pkg_ver} != ${RELEASE_VERSION}"
+              exit 1
+            fi
+            if npm view "${pkg_name}@${pkg_ver}" version >/dev/null 2>&1; then
+              echo "${pkg_name}@${pkg_ver} already published on npm; skipping."
+              return 0
+            fi
+            (cd "${pkg_dir}" && npm publish --provenance --access public)
+          }
+          for dir in             packages/mcp-darwin-arm64             packages/mcp-darwin-x64             packages/mcp-linux-x64             packages/mcp-linux-arm64             packages/mcp-win32-x64
+          do
+            publish_if_missing "${dir}"
+          done
+          node packages/vestige-mcp-npm/scripts/inject-platform-deps.js
+          publish_if_missing "packages/vestige-mcp-npm"
+
   publish-mcp-registry:
     name: Publish server.json to Official MCP Registry (OIDC)
     needs: [preflight, github-release, publish-ghcr]

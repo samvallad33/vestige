@@ -108,11 +108,11 @@ fn catalog_and_full_schemas_cover_hook_envelopes() {
     assert_eq!(
         names,
         [
-            "retrotrace",
             "curate",
-            "precedent",
             "exhume",
             "fossilize",
+            "precedent",
+            "retrotrace",
             "session"
         ]
     );
@@ -377,7 +377,7 @@ fn reflex_fold_guidance_unfolds_full_bytes_through_recall() {
     }
     assert_eq!(reads[0]["nodes"][0]["content"], body);
     let folded = reads[1]["nodes"][0]["content"].as_str().unwrap();
-    assert!(folded.contains("recall(id="), "{folded}");
+    assert!(folded.contains("exhume(id="), "{folded}");
     assert!(folded.contains("detail_level='full'"), "{folded}");
     assert_eq!(reads[2]["nodes"][0]["content"], body);
     assert!(reads[2].get("reflexFold").is_none());
@@ -393,7 +393,7 @@ fn unsupported_walk_actions_are_not_advertised_or_silently_executed() {
     );
     assert_eq!(
         guide["tools"][0]["inputSchema"]["properties"]["action"]["enum"],
-        json!(["walk", "fence", "prove"])
+        json!(["walk", "blast", "fence", "why_not", "prove"])
     );
     for action in ["ingest_repo", "verify", "typo"] {
         let error = s.tool_error("retrotrace", json!({"action":action}));

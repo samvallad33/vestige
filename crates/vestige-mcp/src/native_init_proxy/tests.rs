@@ -171,3 +171,71 @@ fn windows_hook_path_quoting_is_safe_for_core_runtimes() {
         assert_eq!(quote_hook_path(raw, rt_id, true), expected, "{rt_id}");
     }
 }
+
+#[test]
+fn all_eight_flagship_engines_wire_cleanly_with_no_stale_tool_names() -> Result<(), Box<dyn Error>> {
+    let catalog = build_catalog(Path::new("home"), true);
+    let flagship = [
+        "claude-code",
+        "codex",
+        "cursor",
+        "gemini-cli",
+        "antigravity",
+        "copilot",
+        "opencode",
+        "cline",
+    ];
+    let dir = tempfile::tempdir()?;
+    let hook_bin = Path::new("vestige-hook");
+    let data_dir = Path::new("data");
+
+    for rt_id in flagship {
+        let rt = catalog
+            .iter()
+            .find(|r| r.id == rt_id)
+            .ok_or_else(|| format!("missing flagship runtime {rt_id}"))?;
+        let rendered = match rt.hook_shape {
+            HookShape::AntigravityPlugin => {
+                Value::Object(build_antigravity_hooks_doc(hook_bin, data_dir)).to_string()
+            }
+            HookShape::OpenCodePlugin => {
+                let plugin = dir.path().join("vestige-opencode.js");
+                install_opencode_plugin(&plugin, hook_bin, data_dir, false, &mut Vec::new())?;
+                fs::read_to_string(&plugin)?
+            }
+            HookShape::ClineScripts => {
+                let hooks_dir = dir.path().join("cline-hooks");
+                install_cline_hook_scripts(&hooks_dir, hook_bin, data_dir, false, &mut Vec::new())?;
+                fs::read_to_string(hooks_dir.join("PreToolUse"))?
+            }
+            _ => generated(rt).to_string(),
+        };
+        assert!(
+            rendered.contains("vestige-hook"),
+            "{rt_id}: generated hooks missing vestige-hook command"
+        );
+        for stale in ["mcp__vestige__remember", "mcp__vestige__recall", "mcp__vestige__archaeology"] {
+            assert!(
+                !rendered.contains(stale),
+                "{rt_id}: generated hooks still reference stale tool name {stale}"
+            );
+        }
+    }
+
+    let raw_win = r"C:\Users\dev name\.vestige\bin\vestige-hook.exe";
+    for rt_id in ["claude-code", "codex", "cursor", "gemini-cli", "antigravity", "cline"] {
+        assert_eq!(
+            quote_hook_path(raw_win, rt_id, true),
+            "\"C:/Users/dev name/.vestige/bin/vestige-hook.exe\"",
+            "{rt_id}"
+        );
+    }
+    for rt_id in ["copilot", "opencode"] {
+        assert_eq!(
+            quote_hook_path(raw_win, rt_id, true),
+            "'C:/Users/dev name/.vestige/bin/vestige-hook.exe'",
+            "{rt_id}"
+        );
+    }
+    Ok(())
+}
