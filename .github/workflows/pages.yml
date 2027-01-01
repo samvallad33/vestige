@@ -4,8 +4,9 @@ on:
   push:
     branches: [main]
     paths:
-      - "apps/dashboard/**"
-      - "docs/**"
+      - "site/**"
+      - "llms.txt"
+      - "apps/dashboard/static/robots.txt"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -23,7 +24,7 @@ env:
 
 jobs:
   build-and-deploy:
-    name: Build Dashboard Assets & Deploy Pages
+    name: Deploy Landing Page
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -33,38 +34,17 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-    env:
-      VESTIGE_BASE_PATH: /vestige
-      VESTIGE_PUBLIC_SITE: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-        with:
-          version: 10
-
-      - name: Setup Node 24
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: "24"
-
-      - name: Build dashboard & assemble _site
+      - name: Assemble _site
         run: |
           set -euo pipefail
-          if [ -f apps/dashboard/package.json ]; then
-            pnpm install --frozen-lockfile
-            pnpm --filter @vestige/dashboard check
-            pnpm --filter @vestige/dashboard test
-            pnpm --filter @vestige/dashboard build
-          else
-            mkdir -p apps/dashboard/build/wasm
-            cp -r apps/dashboard/static/wasm/* apps/dashboard/build/wasm/
-          fi
           rm -rf _site
-          mkdir -p _site
-          cp -r apps/dashboard/build/* _site/
+          cp -r site _site
+          cp llms.txt _site/llms.txt
+          sed '/^Sitemap:/d' apps/dashboard/static/robots.txt > _site/robots.txt
 
       - name: Smoke-check built HTML
         run: |

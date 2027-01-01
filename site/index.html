@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Vestige: memory that can say no</title>
+<meta name="description" content="Cross-session memory for AI coding agents. Vestige saves what you decided and why, brings it up in the next session and the next app, and can stop the AI before it repeats the mistake. Local, open source, no vectors.">
+<link rel="canonical" href="https://vestigereflex.com/">
+<link rel="icon" href="favicon.svg">
+<meta property="og:title" content="Vestige: memory that can say no">
+<meta property="og:description" content="One AI learns the lesson. The next one acts on it. Local, open-source memory for Claude Code, Antigravity, Codex, Cursor and more.">
+<meta property="og:url" content="https://vestigereflex.com/">
+<meta property="og:image" content="https://vestigereflex.com/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<style>
+:root{color-scheme:dark;--bg:#07100d;--up:#0e1c17;--ink:#eef7f2;--soft:#a9bfb5;--go:#2ef2a6;--no:#ff7a66}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.55 "Hanken Grotesk","Segoe UI",system-ui,-apple-system,sans-serif;overflow-x:clip}
+a{color:var(--go)}:focus-visible{outline:2px solid var(--go);outline-offset:3px}
+.band{padding:clamp(40px,6vw,88px) max(5vw,16px)}.in{max-width:1180px;margin:auto}
+nav{display:flex;flex-wrap:wrap;gap:8px 28px;align-items:center;padding:16px max(5vw,16px)}
+nav b{display:flex;gap:10px;align-items:center;margin-right:auto;font-size:20px}nav img{width:26px}
+nav a{color:var(--ink);text-decoration:none;padding:10px 0}nav a:hover{color:var(--go)}
+.hero{padding-top:clamp(24px,4vw,56px)}.hero .in{display:grid;grid-template-columns:1fr 1.05fr;gap:clamp(28px,5vw,72px);align-items:center}
+h1{font-size:clamp(40px,6vw,72px);line-height:1.02;letter-spacing:-.03em;margin:0 0 20px;font-weight:700;text-wrap:balance}
+h2{font-size:clamp(28px,3.6vw,44px);line-height:1.1;letter-spacing:-.02em;margin:0 0 16px;text-wrap:balance}
+h3{font-size:20px;margin:0 0 6px}p{margin:0 0 16px;max-width:66ch}.soft{color:var(--soft)}
+pre,code{font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace}
+.cmd{display:flex;background:var(--up);border-radius:10px;margin:20px 0 10px}
+.cmd pre{margin:0;padding:16px;overflow-x:auto;font-size:14px;flex:1}
+button{font:inherit;font-weight:700;background:var(--go);color:#04140d;border:0;border-radius:0 10px 10px 0;padding:0 20px;min-height:48px;cursor:pointer}
+.run{display:grid}.run>div{background:var(--up);border-radius:14px;padding:20px 22px}.run p{margin:0 0 8px;font-size:15px}.run b{display:block;font-size:17px}
+.wire{justify-self:center;width:2px;height:34px;background:linear-gradient(var(--go),var(--no))}
+.run .stop{background:#2b1210}.stop strong{color:var(--no);font-size:22px;display:block;margin:4px 0 8px}
+.del{color:var(--soft);font-size:14px;overflow-wrap:anywhere}
+.alt{background:#eef7f2;color:#0a1a14}.alt .soft{color:#47605a}.alt a{color:#006b45}
+.three{display:grid;grid-template-columns:repeat(3,1fr);gap:clamp(20px,3vw,44px);margin-top:32px}.three p{margin:0}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:clamp(24px,5vw,72px)}
+ul{padding:0;margin:0;list-style:none}li{padding:14px 0;border-bottom:1px solid #24382f}li code{color:var(--go);font-size:14px;overflow-wrap:anywhere}li span{display:block;color:var(--soft)}
+footer{display:flex;flex-wrap:wrap;gap:8px 28px;color:var(--soft);font-size:15px}
+@media(max-width:860px){.hero .in,.three,.two{grid-template-columns:minmax(0,1fr)}}
+</style>
+</head>
+<body>
+<nav><b><img src="favicon.svg" alt="">Vestige</b><a href="#how">How it works</a><a href="#proof">Proof</a><a href="https://github.com/samvallad33/vestige">GitHub</a></nav>
+<main>
+<section class="band hero"><div class="in">
+<div>
+<h1>Memory that can say no.</h1>
+<p>Most AI memory hands the model a note and hopes it reads it. Vestige saves what you decided and why, brings it up at the moment it matters, and can stop the AI before it repeats the mistake.</p>
+<div class="cmd"><pre id="cmd">curl -fsSL https://raw.githubusercontent.com/samvallad33/vestige/main/scripts/install.sh | sh</pre><button id="copy" type="button">Copy</button></div>
+<p class="soft">macOS and Linux. <a href="https://github.com/samvallad33/vestige#install-in-10-seconds">Windows and other installs</a>. Free, AGPL-3.0, runs on your machine.</p>
+</div>
+<div class="run" aria-label="A decision saved in Claude Code stops an edit in Antigravity">
+<div><p class="soft">Claude Code, one session</p><b>Saves a decision and its reason</b><p>Never retry a charge after a timeout. The payment may already have gone through, and the customer pays twice.</p></div>
+<i class="wire"></i>
+<div class="stop"><p class="soft">Antigravity, a new session in the same project</p><b>Tries to add the obvious retry</b><strong>Stopped</strong><p>Avoid <code>withRetry</code> because: charged customers twice.</p><div class="del">mem-0000000000000009, the decision Claude Code saved</div></div>
+</div>
+</div></section>
+
+<section class="band alt" id="how"><div class="in">
+<h2>A lesson outlives the chat, the app and the AI that learned it.</h2>
+<p class="soft">Claude Code, Antigravity, Codex, Cursor, Gemini CLI, Copilot, OpenCode and Cline read and write one local memory.</p>
+<div class="three">
+<div><h3>It saves the why</h3><p>A decision is stored with its cause, the rule that follows, and the fixes you already ruled out.</p></div>
+<div><h3>It comes up on its own</h3><p>A new session that touches that file is shown the decision. Nobody has to remember to search.</p></div>
+<div><h3>It can refuse</h3><p>If an edit brings back a fix you rejected, Vestige stops it before it is written and says which decision it breaks.</p></div>
+</div></div></section>
+
+<section class="band" id="proof"><div class="in two">
+<div><h2>Not a vector database. A proof engine.</h2>
+<p>An agent should never be able to quietly delete or rewrite its own record. Vestige keeps memory in Strata, a signed log that only grows. A new decision can replace an old one, and the old one stays on the record.</p>
+<p>Each answer names the memory it came from, and the recorded links behind it can be followed back to the cause. There are no embeddings and no similarity guesses.</p>
+<p class="soft">Vestige runs inside your coding tools. It is not a sandbox against hostile software on the same account. <a href="https://github.com/samvallad33/vestige/blob/main/docs/KNOWN_LIMITS.md">Read the known limits</a>.</p></div>
+<ul>
+<li>Agent looks for a delete tool<span>There isn't one. Agents can read, trace and add.</span></li>
+<li><code>rm -rf</code> on the memory folder<span>Blocked before it runs.</span></li>
+<li><code>sed -i</code> or an edit to the log<span>Blocked before it runs.</span></li>
+<li>One byte changed in a copy of the log<span><code>vestige strata-verify</code> fails and names the spot.</span></li>
+</ul></div></section>
+
+<section class="band alt"><div class="in"><h2>Try it on a decision you are tired of repeating.</h2>
+<p>Install it, tell your agent the decision and why, then open a new session in any supported app and ask for the thing you ruled out.</p>
+<p><a href="https://github.com/samvallad33/vestige">Star or read the code on GitHub</a>, or <a href="https://github.com/samvallad33/vestige/discussions">tell Sam what happened</a>.</p></div></section>
+</main>
+<footer class="band"><span>Vestige by Sam Valladares</span><a href="https://github.com/samvallad33/vestige/blob/main/docs/STORAGE.md">Storage</a><a href="https://github.com/samvallad33/vestige/blob/main/benchmarks/README.md">Benchmarks</a><a href="https://github.com/samvallad33/vestige/blob/main/COMMERCIAL-LICENSE.md">Commercial license</a></footer>
+<script>
+{const b=document.getElementById('copy');b.onclick=async()=>{try{await navigator.clipboard.writeText(document.getElementById('cmd').textContent);b.textContent='Copied'}catch{b.textContent='Select it'}setTimeout(()=>b.textContent='Copy',1600)}}
+</script>
+</body></html>

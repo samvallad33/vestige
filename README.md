@@ -1,8 +1,12 @@
 # Vestige
 
-**Stop AI coding agents from forgetting your rules, breaking old fixes, or running destructive commands.**
+**Memory that can say no.**
 
-Vestige is a local Rust control plane for **Claude Code, Codex CLI, Cursor, Gemini CLI, Antigravity, GitHub Copilot, OpenCode, and Cline**. It runs 100% on your computer (`$0` API cost, zero cloud uploads, zero vector databases), blocks dangerous commands before they execute, remembers *why* your code was written, and proves what changed across context resets.
+Most AI memory hands the model a note and hopes it reads it. Vestige saves what you decided and why, brings it up in the next session and the next app, and can stop the AI before it repeats the mistake.
+
+Claude Code learns that retrying a charge bills customers twice. Later, Antigravity tries to add that retry. Vestige stops the edit and names the decision Claude Code saved. Works with **Claude Code, Codex CLI, Cursor, Gemini CLI, Antigravity, GitHub Copilot, OpenCode, and Cline**.
+
+It is not a vector database. It is a proof engine: memory lives in a signed, append-only log on your computer, agents get no tool to delete or rewrite it, and any changed byte fails verification.
 
 [![Rust](https://img.shields.io/badge/Rust-000000)](https://github.com/samvallad33/vestige)
 [![License: AGPL-3.0](https://img.shields.io/github/license/samvallad33/vestige)](LICENSE)
@@ -29,20 +33,16 @@ powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/sam
 
 # Windows (Command Prompt / CMD)
 curl -fsSL https://raw.githubusercontent.com/samvallad33/vestige/main/scripts/install.cmd -o install.cmd && install.cmd && del install.cmd
-
-# npm (global CLI + hooks, or zero-install via npx)
-npm install -g vestige-mcp-server && vestige init --guard
-
-# macOS / Linux via Homebrew
-brew install samvallad33/tap/vestige
-
-# Any OS via uvx (PyPI binary wheels)
-uvx vestige-mcp
 ```
 
-<details>
-<summary>More install options (Scoop, Docker, Nix, manual MCP JSON, GitHub Actions, Uninstall)</summary>
+The installer also runs `vestige init --guard`, which connects Vestige to the coding tools it finds. Restart any open editor once.
 
+<details>
+<summary>More install options (npm, Homebrew, uvx, Scoop, Docker, Nix, manual MCP JSON, GitHub Actions, Uninstall)</summary>
+
+- **npm:** `npm install -g vestige-mcp-server && vestige init --guard`
+- **Homebrew:** `brew install samvallad33/tap/vestige && vestige init --guard`
+- **uvx (MCP server only, no hooks):** `uvx vestige-mcp`
 - **Scoop (Windows):** `scoop install vestige`
 - **Mise / Aqua:** `mise use -g aqua:samvallad33/vestige`
 - **Docker OCI:** `docker run -i --rm ghcr.io/samvallad33/vestige:7.3.0`
@@ -66,8 +66,8 @@ Vestige sits between your agent and your repo as a fast native Rust hook + local
 1. You tell your agent once:  "Never force-push main or skip pre-commit hooks."
    Vestige automatically:     Locks that rule into Strata so it survives every compaction.
 
-2. Agent tries to run:        git reset --hard HEAD~1
-   Vestige blocks it first:   BLOCKED (OP-004): wipes uncommitted work. Never reaches your shell.
+2. Agent tries to run:        git push --force origin main
+   Vestige blocks it first:   BLOCKED (OP-004): needs owner approval. Never reaches your shell.
 
 3. Agent opens a guarded file:
    Vestige injects context:   Hands the agent the exact past fix & invariant before it edits a line.
@@ -106,9 +106,9 @@ Also supports **Windsurf**, **Zed**, **Roo Code**, **Kilo Code**, **VS Code**, *
 
 ## Why teams trust it in production
 
-- **102 deterministic local safety rules:** Stops `git reset --hard`, `git clean -fdx`, `terraform destroy`, unguarded `npm install`, `|| true` test masking, `.env` leaks, and hidden Unicode attacks locally in milliseconds — no LLM judge, no cloud round-trips.
+- **102 deterministic local safety rules:** Stops force-pushes to main, `terraform destroy`, `curl | sh`, `.env` reads, and edits to its own memory locally in milliseconds, with no LLM judge and no cloud round-trips. Set `VESTIGE_STRICT=1` to also block `git reset --hard`, unscoped `git clean -fdx`, installs of packages missing from your manifest, and `|| true` test masking.
 - **Zero-friction fail-safe hooks:** Hot-path `PreToolUse` and `PostToolUse` hooks never lock your terminal over a stale spool or transient timeout. Want strict fail-closed CI mode? Set `VESTIGE_STRICT=1`.
-- **Tamper-evident audit trail & Proof-Carrying PRs:** Every decision, commit, and blocked command is hash-chained with BLAKE3 and signed with Ed25519 in-toto DSSE envelopes so CI can verify AI-authored PRs offline via [`proof-carrying-pr-action`](https://github.com/samvallad33/proof-carrying-pr-action) for SOC 2 and EU AI Act compliance.
+- **Tamper-evident audit trail & Proof-Carrying PRs:** Every decision, commit, and blocked command is hash-chained with BLAKE3 and signed with Ed25519 in-toto DSSE envelopes so CI can verify AI-authored PRs offline via [`proof-carrying-pr-action`](https://github.com/samvallad33/proof-carrying-pr-action). It can support a SOC 2 or EU AI Act audit, and it is not a certification.
 - **100% local, zero embeddings:** Pure Rust binary, single local data directory (`~/.vestige`), zero external model calls, zero subscription fees.
 
 ## Benchmarks
@@ -125,12 +125,7 @@ Every score below runs locally on a single CPU in pure fixed-point Rust at `$0.0
 | **LongMemEval-S** · 470 queries · v7.1.0 | Session Any@5 / Any@10 | **97.66%** / **99.57%** |
 | **ConvoMem** · 100 queries · v7.1.0 | Turn Exact R@5 / Sess@5 | **93.0%** / **100.0%** |
 
-Reproduce every number locally with `bash benchmarks/run_all.sh`, read the full tables in [benchmarks/README.md](benchmarks/README.md), browse the [Documentation Site](https://samvallad33.github.io/vestige/), or try the [Live WebGPU Demo](https://stara-companion.pages.dev/?v=pro-reset).
-
-## Comparisons and security guides
-
-- [All Comparisons Matrix](https://samvallad33.github.io/vestige/vs/) · [Vestige vs Mem0](https://samvallad33.github.io/vestige/vs/mem0/) · [Vestige vs Cognee MCP](https://samvallad33.github.io/vestige/vs/cognee/) · [Vestige vs claude-mem](https://samvallad33.github.io/vestige/vs/claude-mem/) · [Vestige vs Zep and Graphiti](https://samvallad33.github.io/vestige/vs/zep/) · [Vestige vs Supermemory](https://samvallad33.github.io/vestige/vs/supermemory/) · [Vestige vs Letta and MemGPT](https://samvallad33.github.io/vestige/vs/letta/) · [Vestige vs MCP Security Scanners](https://samvallad33.github.io/vestige/vs/mcp-security/)
-- [Native Rust PreToolUse Hooks](https://samvallad33.github.io/vestige/hooks/) · [Offline in-toto DSSE Proof-Carrying PRs](https://samvallad33.github.io/vestige/proof-carrying-pr/) · [SOC 2 and EU AI Act Coding Agent Audit Logs](https://samvallad33.github.io/vestige/audit-log/) · [Machine-Readable llms.txt](https://samvallad33.github.io/vestige/llms.txt)
+Reproduce every number locally with `bash benchmarks/run_all.sh`, read the full tables in [benchmarks/README.md](benchmarks/README.md), browse the [website](https://vestigereflex.com/), or try the [Live WebGPU Demo](https://stara-companion.pages.dev/?v=pro-reset).
 
 ## Docs and license
 
